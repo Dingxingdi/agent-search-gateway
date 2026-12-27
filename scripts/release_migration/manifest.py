@@ -234,6 +234,11 @@ def release_event(env: Mapping[str, str]) -> dict[str, str]:
     operation = _release_operation(env)
     rows = load_manifest()
     target = next((row for row in rows if tag == row.target_tag), None)
+    recover = env.get("RECOVER_ARCHIVE", "false")
+    if recover != "false" and not (
+        recover == "true" and operation == "publish-history" and target and target.mode == "rebuild"
+    ):
+        raise ValueError("archive recovery requires an approved rebuild")
     oid, commit = _identity(tag)
     control = _git("rev-parse", "--verify", "HEAD^{commit}")
     if event == "push":

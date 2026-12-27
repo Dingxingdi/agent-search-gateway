@@ -105,10 +105,13 @@ def published(
         for name, conclusion in (
             ("Verify archived historical publication", "success"),
             ("Publish GitHub Release", "skipped" if retain else "success"),
+            ("Inspect retained release catalog", "success" if retain else "skipped"),
             ("Publish to PyPI", "success"),
         )
     ]
     title = "Release v0.4.0" if fault == "wrong-run" else f"Release {tag}"
+    if fault == "skipped-catalog":
+        jobs[2]["conclusion"] = "skipped"
     if fault == "wrong-receipt":
         receipt["name"] = f"Verified history {tag} 19 {digest}"
     routes = {
@@ -398,5 +401,13 @@ def test_untrusted_history_is_rejected_before_install(
         path.write_text(json.dumps(pub))
     elif fault not in ("wrong-run", "wrong-receipt"):
         release[fault] = True if fault in {"draft", "prerelease"} else "other"
+    assert accept(tmp_path, service) == 1
+    assert not calls
+
+
+def test_retained_acceptance_requires_successful_catalog_inspection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, calls = installation(tmp_path, monkeypatch, retain=True, fault="skipped-catalog")
     assert accept(tmp_path, service) == 1
     assert not calls

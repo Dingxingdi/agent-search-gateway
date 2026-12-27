@@ -101,8 +101,24 @@ sha256sum "$M/target/$TAG/manifest.json"
 gh workflow run release.yml --repo "$repo" --ref main -f operation=publish-history -f tag_name="$TAG" -f prepare_run_id="$RUN_ID" -f manifest_sha256="$MANIFEST_SHA256"
 ```
 
+- [ ] 每次 GitHub 写入前核对完整标签对象和剥离提交。新建 Release 后再核对一次并重新计算缺件。保留行跳过 GitHub 发布作业，另由 `Inspect retained release catalog` 用可见草稿的身份只读核对完整目录、原 Release ID、两个附件 ID 及摘要。审批 `pypi` 前由有权查看草稿的维护者再次排除同标签草稿和并发改动。审批期间有变化或查不清则拒绝审批，从头复核。PyPI 作业只有 OIDC 权限，审批后还会重新核对公开标签、剥离提交和两包，保留行任一原 ID 改变均停止。
 - [ ] 若请求结果未知，先读取在途任务、草稿、两端实际字节及摘要。部分成功只补缺件。禁止直接重跑旧写作业。需要恢复时重新核对当前阶段和审批，从受保护 `main` 重新调度并绑定已核实的准备运行和原始摘要。暂存过期时优先从已验证的端点或保全原件恢复，不能取得相同字节就暂停并报告。不要重建覆盖、强移标签、上传未核实的私有副本或换用个人凭据。
 - [ ] 每个新标签从 B 恢复的精确附注对象写入。只读回查时同时核对 `refs/tags/$TAG` 和剥离目标。已存在且相同的标签不得重新推送。首次出现的发布证明、运行 ID、两包摘要和双端状态均写入本次执行记录。
+
+### C.1 · 暂存过期且两端都缺件时恢复重建包
+
+仅适用于已合并、已获授权的 `rebuild` 行。例如只传成 wheel，准备运行的两份 Actions 制品均已过期或不再列出，不能从任一端读回完整两包。保留行始终从原 Release 恢复。仍有可用制品时按 C 的正常路径处理。以下操作不得在本地演练阶段执行。
+
+1. 再次排除待回查写入和草稿，确认两端现有文件均与原始清单相符。重跑 C 的只读 `archive-run` 验证已存档的原件、签名和原始清单摘要。到同一次成功准备运行的 `History receipt` 核实 `Verified pair` 的 ID 与摘要，`Recovery blobs` 的两个完整 Git 对象 ID 必须与下列只读计算结果逐个相同，顺序为 wheel、sdist。任一证据缺失、过期不可查或不一致就停止。
+
+   ```bash
+   git hash-object --no-filters -- \
+     "$M/target/$TAG/dist/agent_search_gateway-${TAG#v}-py3-none-any.whl" \
+     "$M/target/$TAG/dist/agent_search_gateway-${TAG#v}.tar.gz"
+   ```
+
+2. 仅在维护者明确批准这两个文件的原始字节可立即公开后，才可由获授权维护者单独使用官方仓库 `Dingxingdi/agent-search-gateway` 的 Git Blobs 接口逐件创建对应的无引用对象（`POST /repos/Dingxingdi/agent-search-gateway/git/blobs`）。只提交上一步逐个核实的两个发行文件的内容，核对返回的 `sha` 与回执一致。不得上传私有备份、目录、清单、签名、其他文件或凭据，不能创建树、提交或引用。无引用对象也可能长期公开，不能依赖自动清除。工作流不会代为写入。无法确认授权、对象可取性或原始字节时停止。
+3. 只在 C 的同一次获准投递命令末尾附加 `-f recover_archive=true`，保留原 `RUN_ID`、`TAG`、`MANIFEST_SHA256` 和受保护的 `main`。这是一次新调度。只读作业从原回执取两个对象 ID，限定同仓库 GET，复算 Git ID、文件长度、SHA-256、包内元数据、签名来源和完整准备清单。检查通过后仍走 C 的双端核对、只补缺件和审批。无法取回匹配文件就暂停，不接受任意 URL、外部仓库或替代 ID。
 
 ## D · 清理前的真实安装与基线回归
 

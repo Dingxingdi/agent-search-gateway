@@ -88,6 +88,8 @@ Before authorizing the [migration](20261227-release-and-instance-rollout.md), ve
 
 Only dispatch `prepare-history` and `publish-history` from protected `main`. Restrict management of the repository Actions variable `ASG_RELEASE_TRANSITION` to authorized maintainers. Leave it unset outside the approved windows. Use `history:<CONTROL_SHA>` for migration with the full reviewed merge SHA. Confirm the setting and current workflow commit before each dispatch. Clear the setting, read it back and check for queued, running and pending approval jobs before cleanup. This variable grants no permissions and replaces no deployment approvals.
 
+For retained historical releases, confirm the fixed `Inspect retained release catalog` job can see drafts. This job uses `contents: write` only for draft visibility. It must perform only authenticated GET requests with the embedded verifier, without checkout or other actions. Confirm no new same-tag draft exists at approval time. The separate `pypi` job still has only `id-token: write` and rechecks the public tag and asset identities after approval.
+
 ### Activate PyPI Trusted Publishing
 
 Complete these steps **before the first release tag push or manual publishing run** with this workflow. The repository changes alone do not configure the accounts.

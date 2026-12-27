@@ -165,6 +165,7 @@ def test_release_job_privileges_and_success_dependencies() -> None:
         "history-verify": {"contents: read", "actions: read", "attestations: read"},
         "build": {"contents: read"},
         "provenance": {"attestations: write", "contents: read", "id-token: write"},
+        "history-catalog": {"contents: write"},
         "publish": {"contents: write"},
         "pypi-publish": {"id-token: write"},
     }
@@ -184,7 +185,9 @@ def test_release_job_privileges_and_success_dependencies() -> None:
             needs = {
                 "provenance": "build",
                 "publish": "[route, build, provenance, history-verify]",
-                "pypi-publish": "[route, build, provenance, history-verify, publish]",
+                "pypi-publish": (
+                    "[route, build, provenance, history-verify, publish, history-catalog]"
+                ),
             }[name]
             assert f"    needs: {needs}\n" in job
             assert ACTION_REFERENCE.findall(job)[0] == (
@@ -283,14 +286,18 @@ def test_github_release_rechecks_the_original_bytes_before_create_or_update() ->
     assert "GH_TOKEN: ${{ github.token }}" in publish
     assert "GH_REPO: ${{ github.repository }}" in publish
     assert publish.partition("run: | ")[2] == (
-        f"set -eu result=$({VERIFIER} stage-github {IDENTITY} --destination github-upload) "
+        f"set -eu stage_release() {{ {VERIFIER} stage-github {IDENTITY} "
+        '--target "$TARGET_OID:$TARGET_COMMIT" --destination "$1" } '
+        'directory=github-upload result=$(stage_release "$directory") '
         'create=$(jq -r .release_missing <<< "$result") '
-        'upload=$(jq -r .has_missing <<< "$result") '
         'if [[ "$create" == true ]]; then '
         'release_args=(--generate-notes --title "$TAG_NAME" --verify-tag) '
         'if [[ "$TAG_NAME" == *-* ]]; then release_args+=(--prerelease) fi '
-        'gh release create "$TAG_NAME" "${release_args[@]}" fi '
-        'if [[ "$upload" == true ]]; then gh release upload "$TAG_NAME" github-upload/* fi '
+        'gh release create "$TAG_NAME" "${release_args[@]}" '
+        'directory=github-created result=$(stage_release "$directory") '
+        '[[ $(jq -r .release_missing <<< "$result") == false ]] fi '
+        'upload=$(jq -r .has_missing <<< "$result") '
+        'if [[ "$upload" == true ]]; then gh release upload "$TAG_NAME" "$directory"/* fi '
         f"{VERIFIER} verify-github {IDENTITY}"
     )
 
@@ -306,10 +313,12 @@ def test_pypi_uses_only_fixed_verification_and_missing_file_publishing() -> None
         "REQUIRED_GITHUB: ${{ needs.build.outputs.artifact_id && 'complete' || "
         "needs.history-verify.outputs.release_id }}" in job
     )
+    assert "EXPECTED_ASSET_IDS: ${{ needs.history-verify.outputs.asset_ids }}" in job
     assert job.count("shell: bash") == 2
     assert "id: stage " in stage
     assert stage.partition("run: | ")[2] == (
-        f'result=$({VERIFIER} stage {IDENTITY} --require-github "$REQUIRED_GITHUB" '
+        f'result=$({VERIFIER} stage {IDENTITY} --target "$TARGET_OID:$TARGET_COMMIT" '
+        '--require-github "$REQUIRED_GITHUB" --asset-ids "$EXPECTED_ASSET_IDS" '
         "--destination pypi-upload) "
         'has_missing=$(jq -r .has_missing <<< "$result") '
         'printf \'has_missing=%s\\n\' "$has_missing" >> "$GITHUB_OUTPUT"'
@@ -746,6 +755,9 @@ def read(repo, tag, **kwargs):
         return None
     return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in server.iterdir()}
 verifier.fetch_github = read
+def check_target(repo, tag, target, token):
+    assert target == os.environ["TARGET_OID"] + ":" + os.environ["TARGET_COMMIT"]
+verifier._check_target = check_target
 raise SystemExit(verifier.main(lookup=lambda version: None))
 """
     for attempt in range(3):
@@ -765,6 +777,8 @@ raise SystemExit(verifier.main(lookup=lambda version: None))
                 "EXPECTED_VERSION": tag[1:],
                 "EXPECTED_MANIFEST": json.dumps(hashes),
                 "PYPI_VERIFIER_SOURCE": transport,
+                "TARGET_OID": event["target_oid"],
+                "TARGET_COMMIT": event["target_commit"],
             },
             text=True,
             capture_output=True,
@@ -799,7 +813,7 @@ def test_publish_history_uses_a_fresh_read_only_verification_job() -> None:
         "actions/upload-artifact@"
     )
     assert "path: delivery/dist/\n          if-no-files-found: error" in job
-    for name in ("version", "manifest", "release_id"):
+    for name in ("version", "manifest", "release_id", "asset_ids"):
         assert f"{name}: ${{{{ steps.checked.outputs.{name} }}}}" in job
     assert "artifact_id: ${{ steps.delivery.outputs.artifact-id }}" in job
     receipt = jobs["history-receipt"]
@@ -830,7 +844,84 @@ def test_publishers_require_one_verified_path_and_skip_retained_github_writes() 
         f"{common}(({normal}) || ({history} && needs.route.outputs.mode == 'rebuild'))"
     )
     assert condition("pypi-publish") == (
-        f"{common}(({normal} && needs.publish.result == 'success') || ({history} && "
-        "((needs.route.outputs.mode == 'rebuild' && needs.publish.result == 'success') || "
-        "(needs.route.outputs.mode == 'retain' && needs.publish.result == 'skipped'))))"
+        f"{common}(({normal} && needs.publish.result == 'success' && "
+        f"needs.history-catalog.result == 'skipped') || ({history} && "
+        "((needs.route.outputs.mode == 'rebuild' && needs.publish.result == 'success' && "
+        "needs.history-catalog.result == 'skipped') || "
+        "(needs.route.outputs.mode == 'retain' && needs.publish.result == 'skipped' && "
+        "needs.history-catalog.result == 'success'))))"
+    )
+
+
+def test_consumers_recheck_the_exact_tag_at_each_write_boundary() -> None:
+    jobs = release_jobs()
+    for name, mode in (("publish", "stage-github"), ("pypi-publish", "stage")):
+        job = jobs[name]
+        assert "TARGET_OID: ${{ needs.route.outputs.target_oid }}" in job
+        assert "TARGET_COMMIT: ${{ needs.route.outputs.target_commit }}" in job
+        command = job.split(f"{VERIFIER} {mode} ", 1)[1].split(")", 1)[0]
+        assert '--target "$TARGET_OID:$TARGET_COMMIT"' in command
+    script = release_step("Create or update GitHub Release")
+    create = script.index("gh release create ")
+    assert create < script.index("stage_release", create) < script.index("gh release upload ")
+
+
+def test_retained_catalog_only_reads_the_inventory_and_gates_pypi() -> None:
+    jobs = release_jobs()
+    assert "history-catalog" in jobs, "retained tags must not bypass authenticated draft checks"
+    job = jobs["history-catalog"]
+    assert "needs: [route, history-verify]" in job
+    assert "    if: >-\n" in job
+    condition = " ".join(job.partition("    if: >-")[2].partition("    runs-on:")[0].split())
+    assert condition == (
+        "needs.route.outputs.operation == 'publish-history' && github.run_attempt == 1 && "
+        "needs.route.outputs.mode == 'retain'"
+    )
+    assert job.count("run:") == 1 and "uses:" not in job and "environment:" not in job
+    assert "GH_TOKEN: ${{ github.token }}" in job
+    for name, source in (
+        ("TAG_NAME", "inputs.tag_name"),
+        ("REQUIRED_GITHUB", "needs.history-verify.outputs.release_id"),
+        ("EXPECTED_ASSET_IDS", "needs.history-verify.outputs.asset_ids"),
+        ("EXPECTED_MANIFEST", "needs.history-verify.outputs.manifest"),
+    ):
+        assert f"{name}: ${{{{ {source} }}}}" in job
+    assert " ".join(job.split("run: |")[1].replace("\\\n", "").split()) == (
+        f'{VERIFIER} catalog --tag "$TAG_NAME" {REPOSITORY} '
+        '--require-github "$REQUIRED_GITHUB" --asset-ids "$EXPECTED_ASSET_IDS" '
+        '--manifest "$EXPECTED_MANIFEST"'
+    )
+    assert "needs.history-catalog.result == 'success'" in jobs["pypi-publish"]
+
+
+def test_local_archive_recovery_is_explicit_and_only_for_approved_rebuilds(
+    release_repo: Path, tmp_path: Path
+) -> None:
+    publish = {
+        "OPERATION": "publish-history",
+        "PREPARE_RUN_ID": "43",
+        "MANIFEST_SHA256": "a" * 64,
+        "RECOVER_ARCHIVE": "true",
+    }
+    output = tmp_path / "output"
+    assert run_release_event(release_repo, output, "v0.5.0", **publish)
+    assert not run_release_event(release_repo, output, "v0.1.0", **publish)
+    assert not run_release_event(release_repo, output, "v1.2.3", RECOVER_ARCHIVE="true")
+    assert not run_release_event(
+        release_repo, output, "v0.5.0", OPERATION="prepare-history", RECOVER_ARCHIVE="true"
+    )
+    for value in ("other", "https://example.invalid", "a" * 40, "true\n"):
+        invalid = dict(publish, RECOVER_ARCHIVE=value)
+        assert not run_release_event(release_repo, output, "v0.5.0", **invalid)
+
+    jobs = release_jobs()
+    for job in ("route", "history-verify"):
+        assert "RECOVER_ARCHIVE: ${{ inputs.recover_archive" in jobs[job]
+    assert "blob_oids: ${{ steps.seal.outputs.blob_oids }}" in jobs["history-prepare"]
+    receipt = jobs["history-receipt"]
+    assert "Recovery blobs ${{ needs.history-prepare.outputs.blob_oids }}" in receipt
+    assert "uses:" not in receipt
+    assert all(
+        "recover_archive" not in jobs[name]
+        for name in ("publish", "history-catalog", "pypi-publish")
     )

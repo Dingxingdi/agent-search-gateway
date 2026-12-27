@@ -80,6 +80,7 @@ def _publication(row: Row, control: str, publication: Record, run: str) -> None:
     for name, result in (
         (verify, "success"),
         ("Publish GitHub Release", "success" if row.mode == "rebuild" else "skipped"),
+        ("Inspect retained release catalog", "success" if row.mode == "retain" else "skipped"),
         ("Publish to PyPI", "success"),
     ):
         (job,) = [item for item in jobs if item["name"] == name]

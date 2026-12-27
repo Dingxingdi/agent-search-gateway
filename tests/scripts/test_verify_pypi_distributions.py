@@ -4,6 +4,7 @@ import io
 import json
 import ssl
 import stat
+import subprocess
 import tarfile
 import textwrap
 import zipfile
@@ -20,7 +21,7 @@ from scripts import verify_pypi_distributions as verifier
 from scripts.release_migration import manifest, preparation, snapshot
 from scripts.release_migration.manifest import Row
 from scripts.verify_release_version import expected_package_version
-from tests.scripts.test_migration_history import _preparation
+from tests.scripts.test_migration_history import PreparationService, _archive, _preparation
 
 
 @pytest.mark.parametrize(
@@ -1297,14 +1298,19 @@ def test_expired_preparation_requires_original_receipt_and_signed_public_bytes(
 def test_pypi_release_waits_for_complete_matching_github_identity(
     source: Path, capsys: pytest.CaptureFixture[str], required: str
 ) -> None:
-    assets = [asset(n, digest) for n, digest in hashes(source).items()]
+    ids = {WHEEL: 101, SDIST: 102}
+    assets: list[dict[str, object]] = [
+        dict(asset(n, digest), id=ids[n]) for n, digest in hashes(source).items()
+    ]
     args = command(source, "stage") + ["--require-github", required]
+    if required == "17":
+        args.extend(["--asset-ids", json.dumps(ids)])
     with patch("http.client.HTTPSConnection", autospec=True) as connect:
 
-        def stage(number: int, files: list[dict[str, str]]) -> int:
+        def stage(number: int, files: list[dict[str, object]]) -> int:
             connect.return_value.getresponse.return_value.__enter__.side_effect = [
                 json_reply(PUBLIC),
-                json_reply(RELEASE | {"id": number}),
+                json_reply(RELEASE | {"id": number, "assets": files}),
                 json_reply(files),
             ]
             return verifier.main(args, lookup=Mock(return_value=None))
@@ -1313,17 +1319,14 @@ def test_pypi_release_waits_for_complete_matching_github_identity(
         assert capsys.readouterr().err == "incomplete GitHub release\n"
         if required == "17":
             assert stage(18, assets) != 0
+            assert stage(17, [dict(assets[0], id=48), assets[1]]) != 0
         assert not (source.parent / "upload").exists()
         assert stage(17, assets) == 0
         assert hashes(source.parent / "upload") == hashes(source)
 
 
-@pytest.mark.parametrize("mode", ["concurrent", "stale", "unapproved", "retain", "rebuild"])
-def test_delivery_rechecks_the_dispatch_and_in_flight_runs_before_transfer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str
-) -> None:
+def _delivery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> PreparationService:
     service = _preparation(tmp_path, monkeypatch, mode == "retain")
-    capsys.readouterr()
     monkeypatch.chdir(service.repo)
     rows = (service.row,)
     monkeypatch.setattr(preparation, "load_manifest", lambda: rows)
@@ -1361,6 +1364,16 @@ def test_delivery_rechecks_the_dispatch_and_in_flight_runs_before_transfer(
         return dict(total_count=len(runs), workflow_runs=runs)
 
     monkeypatch.setattr(preparation, "github", read)
+    return service
+
+
+@pytest.mark.parametrize("mode", ["concurrent", "stale", "unapproved", "retain", "rebuild"])
+def test_delivery_rechecks_the_dispatch_and_in_flight_runs_before_transfer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str
+) -> None:
+    service = _delivery(tmp_path, monkeypatch, mode)
+    tag = service.row.target_tag
+    capsys.readouterr()
     if mode == "stale":
         monkeypatch.setenv("ASG_RELEASE_TRANSITION", "")
     if mode in {"concurrent", "stale", "unapproved"}:
@@ -1374,3 +1387,179 @@ def test_delivery_rechecks_the_dispatch_and_in_flight_runs_before_transfer(
     assert outputs["version"] == tag[1:]
     assert json.loads(outputs["manifest"]) == hashes(service.repo / "delivery" / "dist")
     assert outputs["release_id"] == ("1" if mode == "retain" else "complete")
+    assets = service.metadata[0]["assets"] if mode == "retain" else []
+    assert json.loads(outputs["asset_ids"]) == {a["name"]: a["id"] for a in assets}
+
+
+@pytest.mark.parametrize("mode", ["stage", "stage-github"])
+@pytest.mark.parametrize("drift", ["oid", "commit", "name", "nested", "deleted", "none"])
+def test_write_boundaries_reject_a_moved_or_unknown_tag(
+    source: Path, mode: str, drift: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    oid, commit = RETAIN.target_oid, RETAIN.target_commit
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    monkeypatch.setattr(verifier, "fetch_github", lambda *args, **kwargs: hashes(source))
+    args = command(source, mode) + ["--target", f"{oid}:{commit}"]
+    ref = {"type": "tag", "sha": "c" * 40 if drift == "oid" else oid}
+    obj = {
+        "type": "tag" if drift == "nested" else "commit",
+        "sha": "d" * 40 if drift == "commit" else commit,
+    }
+    tag = "another" if drift == "name" else TAG
+    with patch("http.client.HTTPSConnection", autospec=True) as connect:
+        conn = connect.return_value
+        conn.getresponse.return_value.__enter__.side_effect = [
+            json_reply(
+                dict(ref=f"refs/tags/{TAG}", object=ref), 404 if drift == "deleted" else 200
+            ),
+            json_reply(dict(sha=oid, tag=tag, object=obj)),
+        ]
+        result = verifier.main(args, lookup=lambda version: None)
+    if drift == "none":
+        assert result == 0
+        assert [call.args for call in conn.request.call_args_list] == [
+            ("GET", f"/repos/{REPO}/git/ref/tags/{TAG}"),
+            ("GET", f"/repos/{REPO}/git/tags/{oid}"),
+        ]
+        for call in conn.request.call_args_list:
+            assert ("Authorization" in call.kwargs["headers"]) == (mode == "stage-github")
+    else:
+        assert result != 0 and not (source.parent / "upload").exists()
+        assert conn.request.called
+
+
+@pytest.mark.parametrize("fault", ["none", "draft", "visibility", "release-id", "asset-id", "hash"])
+def test_retained_catalog_gets_only_the_approved_public_pair_and_checks_drafts(
+    source: Path, fault: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    ids = {WHEEL: 101, SDIST: 102}
+    expected = hashes(source)
+    assets = [dict(asset(n, digest), id=ids[n]) for n, digest in expected.items()]
+    public = dict(RELEASE, assets=assets)
+    inventory = [public]
+    if fault == "draft":
+        inventory.append(dict(public, id=42, draft=True))
+    elif fault == "release-id":
+        public["id"] = 61
+    elif fault == "asset-id":
+        assets[0]["id"] = 201
+    elif fault == "hash":
+        expected[SDIST] = "e" * 64
+    args = ["catalog", "--tag", TAG, "--repository", REPO, "--require-github", "17"]
+    args += ["--asset-ids", json.dumps(ids), "--manifest", json.dumps(expected)]
+    with patch("http.client.HTTPSConnection", autospec=True) as connect:
+        conn = connect.return_value
+        conn.getresponse.return_value.__enter__.side_effect = [
+            json_reply(PUBLIC if fault == "visibility" else WRITE_REPO),
+            json_reply(public),
+            json_reply(inventory),
+            json_reply(assets),
+        ]
+        result = verifier.main(args, lookup=Mock(side_effect=AssertionError))
+    assert (result == 0) == (fault == "none")
+    assert conn.request.called
+    for call in conn.request.call_args_list:
+        assert call.args[0] == "GET" and call.args[1].startswith(f"/repos/{REPO}")
+        assert call.kwargs["headers"]["Authorization"] == "Bearer test-token"
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "not-expired",
+        "no-approval",
+        "missing-receipt",
+        "wrong-receipt",
+        "wrong-archive",
+        "wrong-oid",
+        "untrusted-path",
+        "changed-bytes",
+        "wrong-run",
+        "signature",
+    ],
+)
+def test_only_the_archived_pair_can_resume_a_single_wheel_after_expiry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fault: str,
+) -> None:
+    service = _delivery(tmp_path, monkeypatch, "rebuild")
+    assert _archive(tmp_path, service) == 0
+    sealed = tmp_path / "target" / service.row.target_tag
+    data = snapshot._read(sealed / "manifest.json")
+    outputs = capsys.readouterr().out.splitlines()
+    (oids,) = [line.split("=", 1)[1] for line in outputs if line.startswith("blob_oids=")]
+    pair = dict(zip(oids.split(), data["dist"], strict=True))
+    wheel, sdist = data["dist"]
+    service.metadata[0].update(
+        tag_name=service.row.target_tag,
+        assets=[
+            dict(
+                id=101,
+                name=wheel["filename"],
+                digest="sha256:" + wheel["sha256"],
+                size=wheel["size"],
+            )
+        ],
+    )
+    service.files[101] = (sealed / "dist" / wheel["filename"]).read_bytes()
+    witness = dict(name=f"Recovery blobs {oids}", conclusion="success")
+    service.jobs[0]["steps"] = [
+        dict(name=f"Verified pair 11 {data['artifact_sha256']}", conclusion="success"),
+        witness,
+    ]
+    if fault != "not-expired":
+        service.artifacts.clear()
+    monkeypatch.setenv("RECOVER_ARCHIVE", "false" if fault == "no-approval" else "true")
+    if fault == "missing-receipt":
+        service.jobs[0]["steps"].pop()
+    if fault == "wrong-receipt":
+        witness["conclusion"] = "skipped"
+    if fault == "wrong-archive":
+        service.jobs[0]["steps"][0]["name"] = f"Verified pair 12 {data['artifact_sha256']}"
+    if fault == "untrusted-path":
+        witness["name"] = "Recovery blobs https://example.invalid " + "d" * 40
+    if fault == "signature":
+        service.authorized = False
+    if fault == "wrong-run":
+        service.invocation = "42"
+
+    read = service.api
+    requests: list[str] = []
+
+    def github(path: str) -> object:
+        if not path.startswith("git/blobs/"):
+            return read(path)
+        oid = path.removeprefix("git/blobs/")
+        requests.append(oid)
+        file = pair[oid]
+        payload = (sealed / "dist" / file["filename"]).read_bytes()
+        if fault == "changed-bytes":
+            payload += b"changed"
+        return dict(
+            sha="0" * 40 if fault == "wrong-oid" else oid,
+            encoding="base64",
+            size=len(payload),
+            content=base64.encodebytes(payload).decode(),
+        )
+
+    monkeypatch.setattr(service, "api", github)
+    service.verified.clear()
+    if fault != "none":
+        with pytest.raises((ValueError, subprocess.CalledProcessError)):
+            preparation.main("delivery")
+        assert not capsys.readouterr().out
+        if fault not in ("wrong-run", "signature", "wrong-oid", "changed-bytes"):
+            assert not requests
+        return
+
+    preparation.main("delivery")
+    assert requests == list(pair)
+    dist = service.repo / "delivery" / "dist"
+    assert sorted(service.verified) == sorted(service.payloads)
+    assert {p.name: p.read_bytes() for p in dist.iterdir()} == service.payloads
+    existing = {wheel["filename"]: hashlib.sha256(service.files[101]).hexdigest()}
+    assert verifier.missing_distributions(hashes(dist), existing) == (sdist["filename"],)

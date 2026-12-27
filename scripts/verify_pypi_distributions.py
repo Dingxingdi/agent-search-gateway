@@ -340,6 +340,39 @@ def _github_get(
         raise ValueError("GitHub lookup failed") from None
 
 
+def _check_target(repository: str, tag: str, target: str, token: str | None) -> None:
+    """Read the exact ref and peel one annotated tag immediately before staging."""
+    if not re.fullmatch(r"[0-9a-f]{40}:[0-9a-f]{40}", target):
+        raise ValueError("invalid release target")
+    oid, commit = target.split(":")
+    root = f"/repos/{repository}/git"
+    status, ref, _ = _github_get(f"{root}/ref/tags/{tag}", token)
+    obj = ref.get("object") if isinstance(ref, dict) else None
+    if (
+        status != 200
+        or not isinstance(ref, dict)
+        or ref.get("ref") != f"refs/tags/{tag}"
+        or not isinstance(obj, dict)
+        or obj.get("sha") != oid
+        or obj.get("type") != ("commit" if oid == commit else "tag")
+    ):
+        raise ValueError("changed release reference")
+    if oid == commit:
+        return  # Regular releases may use lightweight tags.
+    status, annotation, _ = _github_get(f"{root}/tags/{oid}", token)
+    obj = annotation.get("object") if isinstance(annotation, dict) else None
+    if (
+        status != 200
+        or not isinstance(annotation, dict)
+        or annotation.get("sha") != oid
+        or annotation.get("tag") != tag
+        or not isinstance(obj, dict)
+        or obj.get("type") != "commit"
+        or obj.get("sha") != commit
+    ):
+        raise ValueError("changed release commit")
+
+
 def _catalog_links(header: str | None, root: str, repo_id: object) -> dict[str, int]:
     # GitHub may spell the same repository with its numeric ID. Never request a returned URL.
     links: dict[str, int] = {}
@@ -417,6 +450,7 @@ def fetch_github(
     preflight: bool = False,
     token: str | None = None,
     required_id: str | None = None,
+    required_assets: dict[str, object] | None = None,
 ) -> dict[str, str] | None:
     """Check public assets. Writes also need an authenticated inventory including drafts."""
     allowed = _filenames(package_version(tag))
@@ -477,13 +511,17 @@ def fetch_github(
     )
     if status != 200:
         raise ValueError("GitHub asset lookup failed")
-    result = _github_assets(assets, allowed)
-    if "assets" in release and _github_assets(release["assets"], allowed) != result:
+    result = _github_assets(assets, allowed, required_assets)
+    if (required_assets is not None or "assets" in release) and (
+        _github_assets(release.get("assets"), allowed, required_assets) != result
+    ):
         raise ValueError("inconsistent GitHub assets")
     return result
 
 
-def _github_assets(assets: object, allowed: tuple[str, str]) -> dict[str, str]:
+def _github_assets(
+    assets: object, allowed: tuple[str, str], required: dict[str, object] | None = None
+) -> dict[str, str]:
     if not isinstance(assets, list):
         raise ValueError("invalid GitHub assets")
     result: dict[str, str] = {}
@@ -499,6 +537,10 @@ def _github_assets(assets: object, allowed: tuple[str, str]) -> dict[str, str]:
             or not digest.startswith("sha256:")
         ):
             raise ValueError("invalid GitHub asset identity")
+        if required is not None and (
+            type(asset.get("id")) is not int or asset["id"] != required.get(name)
+        ):
+            raise ValueError("changed original asset identity")
         result[name] = _digest(digest.removeprefix("sha256:"))
     return result
 
@@ -516,15 +558,17 @@ def main(
 ) -> int:
     parser = _Parser(allow_abbrev=False, add_help=False)
     parser.add_argument(
-        "mode", choices=("preflight", "stage", "verify", "stage-github", "verify-github")
+        "mode", choices=("preflight", "stage", "verify", "stage-github", "verify-github", "catalog")
     )
     parser.add_argument("--tag", required=True)
     parser.add_argument("--repository", required=True)
-    parser.add_argument("--directory", type=Path, required=True)
+    parser.add_argument("--directory", type=Path)
     parser.add_argument("--expected-version")
     parser.add_argument("--manifest")
     parser.add_argument("--destination", type=Path)
     parser.add_argument("--require-github")
+    parser.add_argument("--target")
+    parser.add_argument("--asset-ids")
 
     failure = "invalid verifier arguments"
     try:
@@ -533,12 +577,42 @@ def main(
         staging = args.mode in ("stage", "stage-github")
         required = args.require_github
         if required is not None and (
-            args.mode != "stage" or not re.fullmatch("complete|[1-9][0-9]*", required)
+            args.mode not in ("stage", "catalog")
+            or not re.fullmatch("complete|[1-9][0-9]*", required)
         ):
             raise ValueError(failure)
-        if staging != (args.destination is not None):
+        ids = _json_object((args.asset_ids or "{}").encode())
+        retained = required is not None and required != "complete"
+        if retained:
+            if (
+                set(ids) != set(_filenames(version))
+                or any(type(value) is not int or value <= 0 for value in ids.values())
+                or len(set(ids.values())) != 2
+            ):
+                raise ValueError(failure)
+        elif ids:
+            raise ValueError(failure)
+        if staging != (args.destination is not None) or (args.target is not None and not staging):
             raise ValueError(failure)
 
+        if args.mode == "catalog":
+            if not retained or args.directory is not None or not args.manifest:
+                raise ValueError(failure)
+            failure = "unverified retained release catalog"
+            approved = _json_object(args.manifest.encode())
+            published = fetch_github(
+                args.repository,
+                args.tag,
+                token=os.getenv("GH_TOKEN", ""),
+                required_id=required,
+                required_assets=ids,
+            )
+            if not published or set(published) != set(ids) or published != approved:
+                raise ValueError(failure)
+            return 0
+
+        if args.directory is None:
+            raise ValueError(failure)
         failure = "invalid local distributions"
         expected = inspect_distributions(args.directory, expected_version=version)
         # Only the build's first preflight establishes a new identity.
@@ -555,14 +629,16 @@ def main(
             ):
                 raise ValueError(failure)
 
+        token = os.getenv("GH_TOKEN", "") if args.mode == "stage-github" else None
         if args.mode != "verify":
             failure = "GitHub release lookup failed"
             published = fetch_github(
                 args.repository,
                 args.tag,
                 preflight=args.mode == "preflight",
-                required_id=None if required == "complete" else required,
-                token=os.getenv("GH_TOKEN", "") if args.mode == "stage-github" else None,
+                required_id=required if retained else None,
+                required_assets=ids if retained else None,
+                token=token,
             )
             failure = "incompatible GitHub distributions"
             github_missing = missing_distributions(expected, published)
@@ -579,6 +655,9 @@ def main(
         github = args.mode in ("stage-github", "verify-github")
         missing = github_missing if github else pypi_missing
         if staging:
+            if args.target is not None:
+                failure = "GitHub target mismatch"
+                _check_target(args.repository, args.tag, args.target, token)
             failure = "could not stage verified distributions"
             stage_missing(args.directory, args.destination, expected=expected, missing=missing)
         elif args.mode in ("verify", "verify-github") and missing:

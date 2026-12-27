@@ -179,7 +179,15 @@ def _release(row: Row) -> Record:
 
 
 def _origin(release: Record, proofs: Record, builder: str) -> Record:
+    assets = {asset["name"]: asset["id"] for asset in release["assets"]}
+    if (
+        len(assets) != 2
+        or any(type(value) is not int or value <= 0 for value in assets.values())
+        or len(set(assets.values())) != 2
+    ):
+        raise ValueError("invalid original asset identities")
     return {
+        "asset_ids": assets,
         "release_id": release["id"],
         "release_sha256": fingerprint(release),
         "proofs_sha256": fingerprint(proofs),
@@ -208,6 +216,15 @@ def prepare(stage: Path, row: Row, run: str, control: str, repo: Path, remote: R
     snapshot._save(stage / "checked.json", {"dist": files, "origin": origin})
 
 
+def _blob_oids(dist: Path, version: str) -> str:
+    # hash-object without -w computes identifiers only. The manifest still binds SHA-256.
+    names = _filenames(version)
+    oids = snapshot._git(dist, "hash-object", "--no-filters", "--", *names).splitlines()
+    if len(set(oids)) != 2 or not re.fullmatch(r"[0-9a-f]{40} [0-9a-f]{40}", " ".join(oids)):
+        raise ValueError("invalid recovery identifiers")
+    return " ".join(oids)
+
+
 def seal(stage: Path, row: Row, run: str, control: str, pair_id: str, digest: str) -> None:
     checked = snapshot._read(stage / "checked.json")
     files = snapshot._files(stage / "dist", row.target_tag[1:])
@@ -219,6 +236,8 @@ def seal(stage: Path, row: Row, run: str, control: str, pair_id: str, digest: st
     raw = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     with (stage / "manifest.json").open("xb") as output:
         output.write(raw)
+    if row.mode == "rebuild":
+        print("blob_oids=" + _blob_oids(stage / "dist", row.target_tag[1:]))
     print("sha256=" + hashlib.sha256(raw).hexdigest())
     print(
         "hashes=" + json.dumps({f["filename"]: f["sha256"] for f in files}, separators=(",", ":"))
@@ -305,10 +324,48 @@ def _check_pair(
     return expected
 
 
+def _restore_archive(dist: Path, version: str, job: Record) -> None:
+    """Only GET the two public Git blobs named by the successful preparation."""
+    (witness,) = [s for s in job["steps"] if s["name"].startswith("Recovery blobs ")]
+    oids = witness["name"].removeprefix("Recovery blobs ")
+    if (
+        witness["conclusion"] != "success"
+        or not re.fullmatch(r"[0-9a-f]{40} [0-9a-f]{40}", oids)
+        or len(set(oids.split())) != 2
+    ):
+        raise ValueError("missing approved recovery identifiers")
+    dist.mkdir(mode=0o700, parents=True)
+    for name, oid in zip(_filenames(version), oids.split(), strict=True):
+        blob = github(f"git/blobs/{oid}")
+        if (
+            not isinstance(blob, dict)
+            or blob["sha"] != oid
+            or blob["encoding"] != "base64"
+            or type(blob["size"]) is not int
+            or not 0 < blob["size"] <= 64 * 1024**2
+            or not isinstance(blob["content"], str)
+        ):
+            raise ValueError("invalid recovery blob")
+        payload = base64.b64decode(blob["content"].replace("\n", ""), validate=True)
+        if len(payload) != blob["size"]:
+            raise ValueError("incomplete recovery blob")
+        with (dist / name).open("xb") as output:
+            output.write(payload)
+    if _blob_oids(dist, version) != oids:
+        raise ValueError("changed recovery blobs")
+
+
 def _recover_pair(
-    stage: Path, row: Row, remote: Remote, job: Record, manifest_id: int, archives: list[Record]
+    stage: Path,
+    row: Row,
+    remote: Remote,
+    job: Record,
+    manifest_id: int,
+    archives: list[Record],
+    *,
+    recover_archive: bool,
 ) -> Record:
-    """Recreate the original manifest only from a successful receipt and published bytes."""
+    """Recover the exact pair. Its signatures and manifest are rechecked by _check_pair."""
     (step,) = [s for s in job["steps"] if s["name"].startswith("Verified pair ")]
     _, _, number, value = step["name"].split(" ")
     digest = _digest(value.removeprefix("sha256:"))
@@ -326,8 +383,9 @@ def _recover_pair(
             raise ValueError("replaced expired artifact")
         seen.add(item["id"])
     version = row.target_tag[1:]
-    index = remote.index().get(version, []) if row.mode == "rebuild" else []
-    if len(index) == 2:
+    if recover_archive:
+        _restore_archive(stage / "dist", version, job)
+    elif row.mode == "rebuild" and len(index := remote.index().get(version, [])) == 2:
         snapshot._download(remote, stage / "pypi", version, index)
         (stage / "pypi").rename(stage / "dist")
     else:
@@ -345,6 +403,7 @@ def download_run(
     remote: Remote,
     expected_digest: str | None = None,
     original: Record | None = None,
+    recover_archive: bool = False,
 ) -> Record:
     """Download only by IDs from the exact successful preparation. Verify before any use."""
     manifest_id, digest, job = _receipt(row, run, control)
@@ -353,8 +412,13 @@ def download_run(
     entries = _list(run, "artifacts")
     names = {f"history-pair-{run}", f"history-manifest-{run}"}
     archives = [a for a in entries if a["name"] in names]
-    if expected_digest is not None and all(a["expired"] is True for a in archives):
-        recovered = _recover_pair(stage, row, remote, job, manifest_id, archives)
+    expired = all(a["expired"] is True for a in archives)
+    if recover_archive and (expected_digest is None or row.mode != "rebuild" or not expired):
+        raise ValueError("unexpected archive recovery")
+    if expected_digest is not None and expired:
+        recovered = _recover_pair(
+            stage, row, remote, job, manifest_id, archives, recover_archive=recover_archive
+        )
         return _check_pair(
             stage, row, run, control, digest, remote, original, existing=False, recovered=recovered
         )
@@ -452,12 +516,15 @@ def main(action: str) -> None:
             control,
             remote=Remote(),
             expected_digest=os.environ["MANIFEST_SHA256"],
+            recover_archive=os.environ.get("RECOVER_ARCHIVE") == "true",
         )
         hashes = {f["filename"]: f["sha256"] for f in data["dist"]}
         release_id = data["original"]["release_id"] if row.mode == "retain" else "complete"
         print("version=" + data["version"])
         print("manifest=" + json.dumps(hashes, separators=(",", ":")))
         print(f"release_id={release_id}")
+        ids = data["original"]["asset_ids"] if row.mode == "retain" else {}
+        print("asset_ids=" + json.dumps(ids, separators=(",", ":")))
     elif action == "seal":
         seal(stage, row, run, control, os.environ["PAIR_ID"], os.environ["PAIR_DIGEST"])
     else:

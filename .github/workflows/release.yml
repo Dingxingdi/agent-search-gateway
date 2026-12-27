@@ -26,6 +26,10 @@ on:
       manifest_sha256:
         description: Archived manifest SHA-256 (publish-history only)
         type: string
+      recover_archive:
+        description: Read both approved blobs from the original receipt after expiry (rebuilt history only)
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -379,6 +383,39 @@ env:
             raise ValueError("GitHub lookup failed") from None
 
 
+    def _check_target(repository: str, tag: str, target: str, token: str | None) -> None:
+        """Read the exact ref and peel one annotated tag immediately before staging."""
+        if not re.fullmatch(r"[0-9a-f]{40}:[0-9a-f]{40}", target):
+            raise ValueError("invalid release target")
+        oid, commit = target.split(":")
+        root = f"/repos/{repository}/git"
+        status, ref, _ = _github_get(f"{root}/ref/tags/{tag}", token)
+        obj = ref.get("object") if isinstance(ref, dict) else None
+        if (
+            status != 200
+            or not isinstance(ref, dict)
+            or ref.get("ref") != f"refs/tags/{tag}"
+            or not isinstance(obj, dict)
+            or obj.get("sha") != oid
+            or obj.get("type") != ("commit" if oid == commit else "tag")
+        ):
+            raise ValueError("changed release reference")
+        if oid == commit:
+            return  # Regular releases may use lightweight tags.
+        status, annotation, _ = _github_get(f"{root}/tags/{oid}", token)
+        obj = annotation.get("object") if isinstance(annotation, dict) else None
+        if (
+            status != 200
+            or not isinstance(annotation, dict)
+            or annotation.get("sha") != oid
+            or annotation.get("tag") != tag
+            or not isinstance(obj, dict)
+            or obj.get("type") != "commit"
+            or obj.get("sha") != commit
+        ):
+            raise ValueError("changed release commit")
+
+
     def _catalog_links(header: str | None, root: str, repo_id: object) -> dict[str, int]:
         # GitHub may spell the same repository with its numeric ID. Never request a returned URL.
         links: dict[str, int] = {}
@@ -456,6 +493,7 @@ env:
         preflight: bool = False,
         token: str | None = None,
         required_id: str | None = None,
+        required_assets: dict[str, object] | None = None,
     ) -> dict[str, str] | None:
         """Check public assets. Writes also need an authenticated inventory including drafts."""
         allowed = _filenames(package_version(tag))
@@ -516,13 +554,17 @@ env:
         )
         if status != 200:
             raise ValueError("GitHub asset lookup failed")
-        result = _github_assets(assets, allowed)
-        if "assets" in release and _github_assets(release["assets"], allowed) != result:
+        result = _github_assets(assets, allowed, required_assets)
+        if (required_assets is not None or "assets" in release) and (
+            _github_assets(release.get("assets"), allowed, required_assets) != result
+        ):
             raise ValueError("inconsistent GitHub assets")
         return result
 
 
-    def _github_assets(assets: object, allowed: tuple[str, str]) -> dict[str, str]:
+    def _github_assets(
+        assets: object, allowed: tuple[str, str], required: dict[str, object] | None = None
+    ) -> dict[str, str]:
         if not isinstance(assets, list):
             raise ValueError("invalid GitHub assets")
         result: dict[str, str] = {}
@@ -538,6 +580,10 @@ env:
                 or not digest.startswith("sha256:")
             ):
                 raise ValueError("invalid GitHub asset identity")
+            if required is not None and (
+                type(asset.get("id")) is not int or asset["id"] != required.get(name)
+            ):
+                raise ValueError("changed original asset identity")
             result[name] = _digest(digest.removeprefix("sha256:"))
         return result
 
@@ -555,15 +601,17 @@ env:
     ) -> int:
         parser = _Parser(allow_abbrev=False, add_help=False)
         parser.add_argument(
-            "mode", choices=("preflight", "stage", "verify", "stage-github", "verify-github")
+            "mode", choices=("preflight", "stage", "verify", "stage-github", "verify-github", "catalog")
         )
         parser.add_argument("--tag", required=True)
         parser.add_argument("--repository", required=True)
-        parser.add_argument("--directory", type=Path, required=True)
+        parser.add_argument("--directory", type=Path)
         parser.add_argument("--expected-version")
         parser.add_argument("--manifest")
         parser.add_argument("--destination", type=Path)
         parser.add_argument("--require-github")
+        parser.add_argument("--target")
+        parser.add_argument("--asset-ids")
 
         failure = "invalid verifier arguments"
         try:
@@ -572,12 +620,42 @@ env:
             staging = args.mode in ("stage", "stage-github")
             required = args.require_github
             if required is not None and (
-                args.mode != "stage" or not re.fullmatch("complete|[1-9][0-9]*", required)
+                args.mode not in ("stage", "catalog")
+                or not re.fullmatch("complete|[1-9][0-9]*", required)
             ):
                 raise ValueError(failure)
-            if staging != (args.destination is not None):
+            ids = _json_object((args.asset_ids or "{}").encode())
+            retained = required is not None and required != "complete"
+            if retained:
+                if (
+                    set(ids) != set(_filenames(version))
+                    or any(type(value) is not int or value <= 0 for value in ids.values())
+                    or len(set(ids.values())) != 2
+                ):
+                    raise ValueError(failure)
+            elif ids:
+                raise ValueError(failure)
+            if staging != (args.destination is not None) or (args.target is not None and not staging):
                 raise ValueError(failure)
 
+            if args.mode == "catalog":
+                if not retained or args.directory is not None or not args.manifest:
+                    raise ValueError(failure)
+                failure = "unverified retained release catalog"
+                approved = _json_object(args.manifest.encode())
+                published = fetch_github(
+                    args.repository,
+                    args.tag,
+                    token=os.getenv("GH_TOKEN", ""),
+                    required_id=required,
+                    required_assets=ids,
+                )
+                if not published or set(published) != set(ids) or published != approved:
+                    raise ValueError(failure)
+                return 0
+
+            if args.directory is None:
+                raise ValueError(failure)
             failure = "invalid local distributions"
             expected = inspect_distributions(args.directory, expected_version=version)
             # Only the build's first preflight establishes a new identity.
@@ -594,14 +672,16 @@ env:
                 ):
                     raise ValueError(failure)
 
+            token = os.getenv("GH_TOKEN", "") if args.mode == "stage-github" else None
             if args.mode != "verify":
                 failure = "GitHub release lookup failed"
                 published = fetch_github(
                     args.repository,
                     args.tag,
                     preflight=args.mode == "preflight",
-                    required_id=None if required == "complete" else required,
-                    token=os.getenv("GH_TOKEN", "") if args.mode == "stage-github" else None,
+                    required_id=required if retained else None,
+                    required_assets=ids if retained else None,
+                    token=token,
                 )
                 failure = "incompatible GitHub distributions"
                 github_missing = missing_distributions(expected, published)
@@ -618,6 +698,9 @@ env:
             github = args.mode in ("stage-github", "verify-github")
             missing = github_missing if github else pypi_missing
             if staging:
+                if args.target is not None:
+                    failure = "GitHub target mismatch"
+                    _check_target(args.repository, args.tag, args.target, token)
                 failure = "could not stage verified distributions"
                 stage_missing(args.directory, args.destination, expected=expected, missing=missing)
             elif args.mode in ("verify", "verify-github") and missing:
@@ -670,6 +753,7 @@ jobs:
           OPERATION: ${{ github.event_name == 'push' && 'normal' || inputs.operation }}
           PREPARE_RUN_ID: ${{ inputs.prepare_run_id }}
           MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+          RECOVER_ARCHIVE: ${{ inputs.recover_archive && 'true' || 'false' }}
           ASG_RELEASE_TRANSITION: ${{ vars.ASG_RELEASE_TRANSITION }}
           PUSH_DELETED: ${{ github.event.deleted }}
           PUSH_AFTER: ${{ github.event.after }}
@@ -742,6 +826,7 @@ jobs:
       manifest_id: ${{ steps.manifest.outputs.artifact-id }}
       manifest_sha256: ${{ steps.seal.outputs.sha256 }}
       hashes: ${{ steps.seal.outputs.hashes }}
+      blob_oids: ${{ steps.seal.outputs.blob_oids }}
     env:
       TAG_NAME: ${{ inputs.tag_name }}
     steps:
@@ -800,6 +885,9 @@ jobs:
     steps:
       - name: Verified pair ${{ needs.history-prepare.outputs.artifact_id }} ${{ needs.history-prepare.outputs.artifact_sha256 }}
         run: echo 'Check the receipt and attestations before dispatching publication.'
+      - name: Recovery blobs ${{ needs.history-prepare.outputs.blob_oids }}
+        if: needs.history-prepare.outputs.blob_oids != ''
+        run: echo 'These are Git object IDs for the exact wheel and sdist, in order.'
 
   history-provenance:
     name: Attest the verified historical build
@@ -844,6 +932,7 @@ jobs:
       version: ${{ steps.checked.outputs.version }}
       manifest: ${{ steps.checked.outputs.manifest }}
       release_id: ${{ steps.checked.outputs.release_id }}
+      asset_ids: ${{ steps.checked.outputs.asset_ids }}
       artifact_id: ${{ steps.delivery.outputs.artifact-id }}
     steps:
       - name: Check out current release controls
@@ -860,6 +949,7 @@ jobs:
           OPERATION: ${{ inputs.operation }}
           PREPARE_RUN_ID: ${{ inputs.prepare_run_id }}
           MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+          RECOVER_ARCHIVE: ${{ inputs.recover_archive && 'true' || 'false' }}
           ASG_RELEASE_TRANSITION: ${{ vars.ASG_RELEASE_TRANSITION }}
           PUSH_DELETED: ${{ github.event.deleted }}
         run: python3 -m scripts.release_migration.preparation delivery >> "$GITHUB_OUTPUT"
@@ -1004,6 +1094,8 @@ jobs:
       contents: write # required to create the GitHub Release and upload assets
     env:
       TAG_NAME: ${{ inputs.tag_name || github.ref_name }}
+      TARGET_OID: ${{ needs.route.outputs.target_oid }}
+      TARGET_COMMIT: ${{ needs.route.outputs.target_commit }}
       EXPECTED_VERSION: ${{ needs.build.outputs.version || needs.history-verify.outputs.version }}
       EXPECTED_MANIFEST: ${{ needs.build.outputs.manifest || needs.history-verify.outputs.manifest }}
     steps:
@@ -1020,45 +1112,81 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -eu
-          result=$(python3 -I -c "$PYPI_VERIFIER_SOURCE" stage-github --tag "$TAG_NAME" --directory dist \
-            --expected-version "$EXPECTED_VERSION" --repository "$GITHUB_REPOSITORY" --manifest "$EXPECTED_MANIFEST" \
-            --destination github-upload)
+          stage_release() {
+            python3 -I -c "$PYPI_VERIFIER_SOURCE" stage-github --tag "$TAG_NAME" --directory dist \
+              --expected-version "$EXPECTED_VERSION" --repository "$GITHUB_REPOSITORY" --manifest "$EXPECTED_MANIFEST" \
+              --target "$TARGET_OID:$TARGET_COMMIT" --destination "$1"
+          }
+          directory=github-upload
+          result=$(stage_release "$directory")
           create=$(jq -r .release_missing <<< "$result")
-          upload=$(jq -r .has_missing <<< "$result")
           if [[ "$create" == true ]]; then
             release_args=(--generate-notes --title "$TAG_NAME" --verify-tag)
             if [[ "$TAG_NAME" == *-* ]]; then
               release_args+=(--prerelease)
             fi
             gh release create "$TAG_NAME" "${release_args[@]}"
+            directory=github-created
+            result=$(stage_release "$directory")
+            [[ $(jq -r .release_missing <<< "$result") == false ]]
           fi
+          upload=$(jq -r .has_missing <<< "$result")
           if [[ "$upload" == true ]]; then
-            gh release upload "$TAG_NAME" github-upload/*
+            gh release upload "$TAG_NAME" "$directory"/*
           fi
           python3 -I -c "$PYPI_VERIFIER_SOURCE" verify-github --tag "$TAG_NAME" --directory dist \
             --expected-version "$EXPECTED_VERSION" --repository "$GITHUB_REPOSITORY" --manifest "$EXPECTED_MANIFEST"
 
+  history-catalog:
+    # Only push-capable credentials can see drafts. This job runs only fixed GETs.
+    name: Inspect retained release catalog
+    needs: [route, history-verify]
+    if: >-
+      needs.route.outputs.operation == 'publish-history' && github.run_attempt == 1 &&
+      needs.route.outputs.mode == 'retain'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Rule out hidden drafts for the original release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ inputs.tag_name }}
+          REQUIRED_GITHUB: ${{ needs.history-verify.outputs.release_id }}
+          EXPECTED_ASSET_IDS: ${{ needs.history-verify.outputs.asset_ids }}
+          EXPECTED_MANIFEST: ${{ needs.history-verify.outputs.manifest }}
+        run: |
+          python3 -I -c "$PYPI_VERIFIER_SOURCE" catalog --tag "$TAG_NAME" --repository "$GITHUB_REPOSITORY" \
+            --require-github "$REQUIRED_GITHUB" --asset-ids "$EXPECTED_ASSET_IDS" \
+            --manifest "$EXPECTED_MANIFEST"
+
   pypi-publish:
     name: Publish to PyPI
-    needs: [route, build, provenance, history-verify, publish]
+    needs: [route, build, provenance, history-verify, publish, history-catalog]
     if: >-
       !cancelled() && needs.route.result == 'success' &&
       ((needs.route.outputs.operation == 'normal' && needs.build.result == 'success' &&
       needs.provenance.result == 'success' && needs.history-verify.result == 'skipped' &&
-      needs.publish.result == 'success') ||
+      needs.publish.result == 'success' && needs.history-catalog.result == 'skipped') ||
       (needs.route.outputs.operation == 'publish-history' && github.run_attempt == 1 &&
       needs.build.result == 'skipped' && needs.provenance.result == 'skipped' &&
       needs.history-verify.result == 'success' &&
-      ((needs.route.outputs.mode == 'rebuild' && needs.publish.result == 'success') ||
-      (needs.route.outputs.mode == 'retain' && needs.publish.result == 'skipped'))))
+      ((needs.route.outputs.mode == 'rebuild' && needs.publish.result == 'success' &&
+      needs.history-catalog.result == 'skipped') ||
+      (needs.route.outputs.mode == 'retain' && needs.publish.result == 'skipped' &&
+      needs.history-catalog.result == 'success'))))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: pypi
     permissions:
       id-token: write # PyPI Trusted Publishing and distribution attestations
     env:
+      EXPECTED_ASSET_IDS: ${{ needs.history-verify.outputs.asset_ids }}
       REQUIRED_GITHUB: ${{ needs.build.outputs.artifact_id && 'complete' || needs.history-verify.outputs.release_id }}
       TAG_NAME: ${{ inputs.tag_name || github.ref_name }}
+      TARGET_OID: ${{ needs.route.outputs.target_oid }}
+      TARGET_COMMIT: ${{ needs.route.outputs.target_commit }}
       EXPECTED_VERSION: ${{ needs.build.outputs.version || needs.history-verify.outputs.version }}
       EXPECTED_MANIFEST: ${{ needs.build.outputs.manifest || needs.history-verify.outputs.manifest }}
     steps:
@@ -1074,7 +1202,8 @@ jobs:
         run: |
           result=$(python3 -I -c "$PYPI_VERIFIER_SOURCE" stage --tag "$TAG_NAME" --directory dist \
             --expected-version "$EXPECTED_VERSION" --repository "$GITHUB_REPOSITORY" --manifest "$EXPECTED_MANIFEST" \
-            --require-github "$REQUIRED_GITHUB" --destination pypi-upload)
+            --target "$TARGET_OID:$TARGET_COMMIT" --require-github "$REQUIRED_GITHUB" \
+            --asset-ids "$EXPECTED_ASSET_IDS" --destination pypi-upload)
           has_missing=$(jq -r .has_missing <<< "$result")
           printf 'has_missing=%s\n' "$has_missing" >> "$GITHUB_OUTPUT"
       - name: Upload missing distributions through Trusted Publishing

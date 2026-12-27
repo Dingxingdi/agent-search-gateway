@@ -705,3 +705,17 @@ def test_preparation_rejects_untrusted_runner_output(
         )
     assert not (stage / "checked.json").exists()
     assert not (tmp_path / "runner.py").exists()
+
+
+def test_preparation_receipt_fixes_the_git_blob_ids_without_writing_objects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    service = _preparation(tmp_path, monkeypatch, False)
+    output = capsys.readouterr().out.splitlines()
+    names = sorted(service.payloads)
+    assert names[0].endswith(".whl")
+    expected = [
+        git(service.repo, "hash-object", "--no-filters", str(tmp_path / "runner/dist" / name))
+        for name in names
+    ]
+    assert "blob_oids=" + " ".join(expected) in output
