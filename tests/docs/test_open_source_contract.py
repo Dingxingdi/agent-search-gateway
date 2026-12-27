@@ -63,7 +63,7 @@ def test_governance_markdown_has_no_broken_local_links() -> None:
 
 def test_v10_provider_options_breaking_change() -> None:
     changelog = (ROOT / "CHANGELOG.md").read_text()
-    notice = changelog.split("## [10.0.0]", 1)[1].split("\n## ", 1)[0]
+    notice = changelog.split("## [0.23.0]", 1)[1].split("\n## ", 1)[0]
     assert "(README.md#migrating-provider-request-options)" in notice
     for term in ("breaking", "omitted", "asg doctor", "restart"):
         assert term in notice.lower()
@@ -71,7 +71,7 @@ def test_v10_provider_options_breaking_change() -> None:
 
 def test_v9_release_links_to_unified_search_migration() -> None:
     changelog = (ROOT / "CHANGELOG.md").read_text()
-    release = changelog.split("## [9.0.0]", 1)[1].split("\n## ", 1)[0]
+    release = changelog.split("## [0.22.0]", 1)[1].split("\n## ", 1)[0]
     assert "(README.md#unified-search-migration)" in release
     readme = (ROOT / "README.md").read_text()
     migration = readme.split("### Unified search migration\n", 1)[1].split("\n### ", 1)[0]
@@ -219,7 +219,7 @@ def test_release_build_gates_and_artifact_identity() -> None:
     assert build.count("actions/upload-artifact@") == 1
     assert "name: distributions\n          path: dist/" in build
     assert "if-no-files-found: error\n          retention-days: 1" in build
-    assert "if:" not in build
+    assert build.startswith("    if: ${{ false }}\n") and build.count("if:") == 1
 
 
 def consumer_steps(name: str) -> list[str]:

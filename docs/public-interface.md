@@ -1,10 +1,12 @@
 # Public interface and compatibility policy
 
+> This archive maps the original v11.2.0 to v0.27.0. Dates and compatibility commitments refer to the original release series.
+
 `agent-search-gateway` retains its alpha development status. Starting with `1.0.0`, the project commits to compatibility for its documented user-facing interfaces.
 
 ## Supported user-facing interfaces
 
-This policy covers the v11.2.0 interfaces below. For earlier versions, see the [v11.1.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.1.0/docs/public-interface.md), [v11.0.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.0.0/docs/public-interface.md), [v10.1.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v10.1.0/docs/public-interface.md), or [v9.0.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v9.0.0/docs/public-interface.md).
+This policy covers the v0.27.0 interfaces below. For earlier versions, see the [v0.26.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v0.26.0/docs/public-interface.md), [v0.25.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v0.25.0/docs/public-interface.md), [v0.24.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v0.24.0/docs/public-interface.md), or [v0.22.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v0.22.0/docs/public-interface.md).
 
 - the `agent-search-gateway` executable and the commands documented in the README and `--help` output;
 - the optional `agent-search-gateway-mcp` command, documented tool arguments and MCP text/error contracts;
@@ -37,7 +39,7 @@ Selection follows provider declaration order, then array order, then Web before 
 
 Enabled Linkup Search requires `providers.linkup.web.extra_body.depth` at startup, for example `"standard"`. Enabled academic alphaXiv requires `providers.alphaxiv.academic.extra_body.difficulty` at startup. Output type remains adapter-controlled. Enable each desired interface with `enabled = true`. Every enabled LLM interface needs a nonblank `model` and accepts protocol-specific `extra_body`. Antigravity accepts an optional model and no native options. An entry’s top-level `model` overrides the LLM or Agent model for that invocation. It can name a model absent from configuration. The provider may reject it. The gateway never discovers models or retries with a substitute.
 
-**Breaking migration in v9.0.0.** The previous family-specific CLI and MCP operations, old Fetch names, `query`, `prompt`, `scope`, flat Search `provider` and `model`, Search `options` and the `search_llm` and `search_agent` tables are rejected. See [all replacements and deployment steps](../README.md#unified-search-migration).
+**Breaking migration in v0.22.0.** The previous family-specific CLI and MCP operations, old Fetch names, `query`, `prompt`, `scope`, flat Search `provider` and `model`, Search `options` and the `search_llm` and `search_agent` tables are rejected. See [all replacements and deployment steps](../README.md#unified-search-migration).
 
 Search waits for every scheduled invocation. One successful batch, even an empty one, suffices. Search publishes one `search-<request_id>.jsonl` file. An empty success is a zero-byte file. Every row has a `type`. Native and generated Web calls produce `web` rows containing only `type`, `url` and `abstract`. A generated record does not establish that retrieval occurred. Native and generated academic results supply `paper` rows, aggregated together after discovery and emitted last. Suppress a Web row only for a duplicate normalized Web URL or an exact normalized paper landing URL match. Keep admitted body candidates for Fetch, including those from suppressed rows. See [exact row examples](../README.md#fetch-and-results).
 
@@ -178,9 +180,9 @@ Unknown tools and schema violations (including extra fields and wrong types) pro
 
 ### Provider options
 
-**Breaking request change in v10.0.0.** Optional Web, academic and OA fields absent from configuration and the call are omitted upstream. Review [how to restore v9 requests](../README.md#migrating-provider-request-options) and [supplier defaults and costs](provider-rate-limits.md#native-request-options-and-costs). Upgrades preserve explicit values and never rewrite the installed file.
+**Breaking request change in v0.23.0.** Optional Web, academic and OA fields absent from configuration and the call are omitted upstream. Review [how to restore v9 requests](../README.md#migrating-provider-request-options) and [supplier defaults and costs](provider-rate-limits.md#native-request-options-and-costs). Upgrades preserve explicit values and never rewrite the installed file.
 
-**Breaking TOML change in v8.0.0.** Use the documentation and sample for your installed version. Migrate the [11 removed settings](../README.md#provider-options-migration) in Parallel, Firecrawl, open-webSearch and arXiv by hand, including disabled providers. Use matching versions of the CLI, daemon, MCP server and sample. Run `asg doctor` after editing and restart the daemon and MCP server.
+**Breaking TOML change in v0.21.0.** Use the documentation and sample for your installed version. Migrate the [11 removed settings](../README.md#provider-options-migration) in Parallel, Firecrawl, open-webSearch and arXiv by hand, including disabled providers. Use matching versions of the CLI, daemon, MCP server and sample. Run `asg doctor` after editing and restart the daemon and MCP server.
 
 Use an entry’s `extra_body` for native Search fields. Fetch accepts a single CLI `--options` JSON object or MCP `options` object. See the [runnable examples](../README.md#provider-options).
 
@@ -416,7 +418,7 @@ These endpoints accept synchronous, single-turn calls and return terminal text t
 
 ### Fetch LLM pools and Search invocations
 
-**v4.0.0 introduces a breaking configuration change.** Fetch
+**v0.13.0 introduces a breaking configuration change.** Fetch
 uses ordered `fetch_llm.providers` and `fetch_llm.<stage>.providers` arrays, for
 `judge`, `safety`, `content_clean` and `focus_summary`. Each entry refers to a custom LLM in `providers` and shares its ordered credential pool.
 Every Fetch invocation requires a `provider` alias and a nonempty

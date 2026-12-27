@@ -1,3 +1,3 @@
 """Agent Search Gateway package."""
 
-__version__ = "11.2.0"
+__version__ = "0.27.0"
