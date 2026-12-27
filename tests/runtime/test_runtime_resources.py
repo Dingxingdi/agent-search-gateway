@@ -180,19 +180,30 @@ async def test_two_credentials_allocate_one_executor_each_for_all_active_pairs(
 
 
 @pytest.mark.parametrize("cancel", [False, True], ids=["second-adapter", "cancel-build"])
+@pytest.mark.parametrize("close_failure", [False, True], ids=["closed", "close-error"])
 async def test_multi_protocol_build_closes_each_allocated_client_once(
-    monkeypatch: pytest.MonkeyPatch, cancel: bool
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    cancel: bool,
+    close_failure: bool,
 ) -> None:
     provider = _multi_protocol_provider()
     clients: list[CountingAsyncClient] = []
     failure = ValueError("second member adapter failed")
 
+    class FailingClose(CountingAsyncClient):
+        async def aclose(self) -> None:
+            await super().aclose()
+            raise RuntimeError("private cleanup detail")
+
     def factory(**kwargs: object) -> CountingAsyncClient:
-        clients.append(CountingAsyncClient())
+        # Fail on the first close, even if another member still needs releasing.
+        last = cancel or bool(clients)
+        clients.append(FailingClose() if close_failure and last else CountingAsyncClient())
         if cancel:
             task = asyncio.current_task()
             assert task is not None
-            task.cancel()
+            task.cancel("startup interrupted")
         return clients[-1]
 
     adapter = Mock(wraps=AnthropicMessagesClient, side_effect=[DEFAULT, failure])
@@ -205,7 +216,7 @@ async def test_multi_protocol_build_closes_each_allocated_client_once(
             await builder.build_llm(provider, 4096)
 
     if cancel:
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError, match="startup interrupted"):
             await asyncio.create_task(build())
         assert len(clients) == 1
     else:
@@ -214,6 +225,14 @@ async def test_multi_protocol_build_closes_each_allocated_client_once(
         assert caught.value is failure
         assert len(clients) == 2
     assert all(client.is_closed and client.close_calls == 1 for client in clients)
+    errors = [
+        record
+        for record in caplog.records
+        if getattr(record, "gateway_event", None) == "runtime_client_close_failed"
+    ]
+    assert len(errors) == int(close_failure)
+    assert all(not record.exc_info and not vars(record)["gateway_fields"] for record in errors)
+    assert "private cleanup detail" not in caplog.text
 
 
 @pytest.mark.parametrize("endpoint", [None, "unsupported"])

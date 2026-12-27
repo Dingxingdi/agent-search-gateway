@@ -43,6 +43,7 @@ from agent_search_gateway.fetch.sources import FetchOutcome, FetchScheduler
 from agent_search_gateway.fetch.workflow import FetchWorkflow
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.observability import SecretValue
+from agent_search_gateway.observability.context import instance_context
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.providers.native.parallel.extract import ParallelExtract
@@ -414,6 +415,93 @@ async def test_scheduler_releases_an_opaque_non_web_reservation(
     assert (await scheduler.fetch_until_accepted(url, prepared={})).kind == "accepted"
     assert len(issued) == 2 and received == issued
     assert gate.in_use == 0
+
+
+@asynccontextmanager
+async def _llm_fetch_pair(sent: list[str]) -> AsyncIterator[RuntimeBindings]:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    local = data["providers"]["local"]
+    local["credentials"][0]["max_concurrency"] = 1
+    local["credentials"][0]["min_interval_seconds"] = 10
+    for name, endpoint in (("reader", "responses"), ("other", "chat_completions")):
+        local["instances"].append(
+            dict(name=name, model=name, interface="fetch", protocol="openai", endpoint=endpoint)
+        )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return llm_text_response(request, "## Content\nbody")
+
+    async with _fetch_bindings(data, httpx.MockTransport(respond)) as bindings:
+        yield bindings
+
+
+@pytest.mark.parametrize("reason", ["another instance", "another pool"])
+async def test_llm_fetch_rejects_unowned_tickets_before_preparing(
+    reason: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = normalize_url("https://example.test/page")
+    sent: list[str] = []
+
+    owner_key = InstanceKey("local", "reader")
+    foreign = reason == "another pool"
+    other_key = owner_key if foreign else InstanceKey("local", "other")
+    async with (
+        _llm_fetch_pair(sent) as bindings,
+        _llm_fetch_pair(sent) if foreign else nullcontext(bindings) as other,
+    ):
+        original = bindings.fetch_view[owner_key]
+        owner = original.fetch_provider()
+        assert isinstance(original.target, PooledLLMClient)
+        gate = original.target._pool._members[0].capacity
+        assert gate is not None
+        recipient = other.fetch_view[other_key]
+        assert isinstance(recipient.target, PooledLLMClient)
+        prepare = create_autospec(recipient.target.prepare_request)
+        monkeypatch.setattr(recipient.target, "prepare_request", prepare)
+        with instance_context(owner_key, "fetch"):
+            ticket = await owner.try_reserve_fetch()
+            assert ticket is not None
+            try:
+                with instance_context(other_key, "fetch"), pytest.raises(ValueError, match=reason):
+                    await recipient.fetch_provider().fetch_reserved(url, ticket, SelectionBudget(1))
+                prepare.assert_not_called()
+                assert not sent and gate.in_use == 1
+                result = await owner.fetch_reserved(url, ticket, SelectionBudget(1))
+                assert result.raw_content == "body"
+            finally:
+                await ticket.release()
+        assert sent == ["/v1/responses"] and gate.in_use == 0
+
+
+async def test_llm_fetch_preparation_failure_frees_the_slot_for_another_pair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    url = normalize_url("https://example.test/page")
+    owner_key, other_key = InstanceKey("local", "reader"), InstanceKey("local", "other")
+    sent: list[str] = []
+
+    async with _llm_fetch_pair(sent) as bindings:
+        original = bindings.fetch_view[owner_key]
+        assert isinstance(original.target, PooledLLMClient)
+        failure = ExecutionFailure(ErrorCode.LLM_STAGE_FAILED, "preparation failed")
+        prepare = create_autospec(original.target.prepare_request, side_effect=failure)
+        monkeypatch.setattr(original.target, "prepare_request", prepare)
+        with instance_context(owner_key, "fetch"):
+            owner = original.fetch_provider()
+            ticket = await owner.try_reserve_fetch()
+            assert ticket is not None
+            with pytest.raises(ExecutionFailure) as caught:
+                await owner.fetch_reserved(url, ticket, SelectionBudget(1))
+            assert caught.value is failure and not sent
+
+        with instance_context(other_key, "fetch"):
+            sibling = bindings.fetch_view[other_key].fetch_provider()
+            fresh = await sibling.try_reserve_fetch()
+            assert fresh is not None
+            result = await sibling.fetch_reserved(url, fresh, SelectionBudget(1))
+            assert result.raw_content == "body"
+        assert sent == ["/v1/chat/completions"]
 
 
 async def test_fetch_rejects_foreign_pool_before_preparing_options() -> None:
