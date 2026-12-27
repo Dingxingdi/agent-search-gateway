@@ -6,12 +6,176 @@ from unittest.mock import Mock
 
 import pytest
 
+from agent_search_gateway.config.declarations import parse_instance_tables
 from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
 from agent_search_gateway.contracts.execution import AgentInvocation, LLMInvocation
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML, connect, declare
+
+
+def test_explicit_disabled_row_reserves_its_name() -> None:
+    data = tomllib.loads("""
+        [[providers.linkup.instances]]
+        name = "shared"
+        interface = "web"
+        endpoint = "search"
+        enabled = false
+
+        [[providers.linkup.instances]]
+        name = "shared"
+        interface = "fetch"
+        endpoint = "fetch"
+    """)
+    with pytest.raises(ConfigFailure) as caught:
+        parse_instance_tables(data, builtin_definitions())
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
+    assert "providers.linkup.instances[0]" in caught.value.message
+    assert "providers.linkup.instances[1]" in caught.value.message
+
+
+def test_explicit_name_is_case_sensitive_and_not_trimmed() -> None:
+    data = tomllib.loads("""
+        [[providers.linkup.instances]]
+        name = "Page"
+        interface = "fetch"
+        endpoint = "fetch"
+
+        [[providers.linkup.instances]]
+        name = "page"
+        interface = "fetch"
+        endpoint = "fetch"
+
+        [[providers.linkup.instances]]
+        name = " page "
+        interface = "fetch"
+        endpoint = "fetch"
+    """)
+    (provider,) = parse_instance_tables(data, builtin_definitions())
+    assert [(row.key.instance, row.order) for row in provider.instances] == [
+        ("Page", 0),
+        ("page", 1),
+        (" page ", 2),
+    ]
+
+
+def test_explicit_name_is_scoped_to_provider() -> None:
+    data = tomllib.loads("""
+        [[providers.linkup.instances]]
+        name = "page"
+        interface = "fetch"
+        endpoint = "fetch"
+
+        [[providers.antigravity.instances]]
+        name = "page"
+        interface = "fetch"
+    """)
+    providers = parse_instance_tables(data, builtin_definitions())
+    assert [(row.key, row.order) for p in providers for row in p.instances] == [
+        (InstanceKey("linkup", "page"), 0),
+        (InstanceKey("antigravity", "page"), 0),
+    ]
+
+
+def test_instances_requires_an_array_of_tables() -> None:
+    data = tomllib.loads("[providers.linkup.instances]")
+    with pytest.raises(ConfigFailure) as caught:
+        parse_instance_tables(data, builtin_definitions())
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
+    assert "[[providers.linkup.instances]]" in caught.value.message
+
+
+def test_instances_reports_non_table_index() -> None:
+    data = tomllib.loads("""
+        [providers.linkup]
+        instances = [{ name = "page", interface = "fetch", endpoint = "fetch" }, "PRIVATE"]
+    """)
+    with pytest.raises(ConfigFailure) as caught:
+        parse_instance_tables(data, builtin_definitions())
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
+    assert "providers.linkup.instances[1] must be a table" in caught.value.message
+    assert "PRIVATE" not in caught.value.message
+
+
+_INSTANCE_CASES = pytest.mark.parametrize(
+    ("name", "settings", "fields"),
+    [
+        ("linkup", {}, {"endpoint": "fetch"}),
+        (
+            "local",
+            {"type": "llm"},
+            {"protocol": "openai", "endpoint": "responses", "model": "m"},
+        ),
+        ("antigravity", {}, {}),
+    ],
+)
+
+
+@_INSTANCE_CASES
+@pytest.mark.parametrize("enabled", [1, "false"], ids=["number", "string"])
+def test_explicit_switch_rejects_non_booleans(
+    name: str, settings: dict[str, object], fields: dict[str, object], enabled: object
+) -> None:
+    row = {**fields, "name": "page", "interface": "fetch", "enabled": enabled}
+    table = {**settings, "instances": [row]}
+    with pytest.raises(ConfigFailure) as caught:
+        parse_instance_tables({"providers": {name: table}}, builtin_definitions())
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
+    assert f"providers.{name}.instances[0].enabled must be a boolean" in caught.value.message
+
+
+@_INSTANCE_CASES
+def test_only_omitted_switch_defaults_to_enabled(
+    name: str, settings: dict[str, object], fields: dict[str, object]
+) -> None:
+    base = {**fields, "interface": "fetch"}
+    rows = [
+        {**base, "name": "omitted"},
+        {**base, "name": "off", "enabled": False},
+        {**base, "name": "on", "enabled": True},
+    ]
+    data = {"providers": {name: {**settings, "instances": rows}}}
+    (provider,) = parse_instance_tables(data, builtin_definitions())
+    assert [(row.key.instance, row.enabled) for row in provider.instances] == [
+        ("omitted", True),
+        ("off", False),
+        ("on", True),
+    ]
+    assert "enabled" not in rows[0]
+
+
+@_INSTANCE_CASES
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("invalid", [None, "  ", 7], ids=["missing", "blank", "number"])
+@pytest.mark.parametrize("field", ["name", "interface"])
+def test_explicit_identity_and_interface_are_required_even_when_disabled(
+    name: str,
+    settings: dict[str, object],
+    fields: dict[str, object],
+    enabled: bool,
+    invalid: object,
+    field: str,
+) -> None:
+    row = {**fields, "name": "page", "interface": "fetch", "enabled": enabled}
+    if invalid is None:
+        del row[field]
+    else:
+        row[field] = invalid
+    table = {**settings, "instances": [row]}
+    with pytest.raises(ConfigFailure) as caught:
+        parse_instance_tables({"providers": {name: table}}, builtin_definitions())
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
+    assert f"providers.{name}.instances[0].{field}" in caught.value.message
+
+
+@pytest.mark.parametrize("field", ["name", "interface", "endpoint"])
+def test_misplaced_instance_fields_report_known_paths_without_values(field: str) -> None:
+    with pytest.raises(ConfigFailure) as caught:
+        declare({"providers": {"antigravity": {field: "PRIVATE"}}})
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
+    assert f"providers.antigravity.{field}" in caught.value.message
+    assert "PRIVATE" not in caught.value.message
 
 
 @pytest.mark.parametrize("second", [{}, {"interface": "academic"}, {"name": "search"}])

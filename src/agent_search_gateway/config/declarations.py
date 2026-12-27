@@ -1,7 +1,7 @@
 """Pure, ordered provider declarations, including disabled instances."""
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import Literal, cast
@@ -96,8 +96,8 @@ class ProviderDeclaration:
         return any(instance.enabled for instance in self.instances)
 
 
-def _enabled(table: Mapping[str, object], label: str) -> bool:
-    value = table.get("enabled", False)
+def _enabled(table: Mapping[str, object], label: str, *, default: bool = False) -> bool:
+    value = table.get("enabled", default)
     if not isinstance(value, bool):
         raise _config_error(f"{label}.enabled must be a boolean")
     return value
@@ -203,6 +203,68 @@ def _instance_key(
     return key
 
 
+def _provider_tables(
+    data: Mapping[str, object], catalog: Mapping[str, ProviderDefinition]
+) -> Iterator[tuple[str, Mapping[str, object], ProviderKind]]:
+    check_roots(data)
+    providers = _require_mapping(data.get("providers", {}), "providers")
+    for index, (name, raw) in enumerate(providers.items()):
+        if (
+            name not in catalog
+            and name != ANTIGRAVITY
+            and (not isinstance(raw, dict) or raw.get("type") != "llm")
+        ):
+            raise _config_error(f'providers[{index}] must be a known provider or type "llm"')
+        table = _require_mapping(raw, f"providers.{name}")
+        kind = _provider_kind(name, table, catalog)
+        yield name, table, kind
+
+
+def _instance_entries(
+    table: Mapping[str, object], label: str
+) -> Iterator[tuple[int, str, Mapping[str, object]]]:
+    rows = table.get("instances", [])
+    if not isinstance(rows, list):
+        raise _config_error(f"{label}.instances must be an array. Use [[{label}.instances]].")
+    for index, raw in enumerate(rows):
+        path = f"{label}.instances[{index}]"
+        yield index, path, _require_mapping(raw, path)
+
+
+@dataclass(frozen=True, slots=True)
+class _InstanceRow:
+    key: InstanceKey
+    interface: str
+    order: int
+    path: str
+    enabled: bool
+    fields: Mapping[str, object] = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class _ProviderTable:
+    name: str
+    kind: ProviderKind
+    instances: tuple[_InstanceRow, ...]
+
+
+def parse_instance_tables(
+    data: Mapping[str, object], catalog: Mapping[str, ProviderDefinition]
+) -> tuple[_ProviderTable, ...]:
+    """Index explicit instance names before binding provider-specific fields."""
+    providers = []
+    for name, table, kind in _provider_tables(data, catalog):
+        sources: dict[InstanceKey, str] = {}
+        rows = []
+        for index, path, row in _instance_entries(table, f"providers.{name}"):
+            key = _instance_key(name, row.get("name"), path, sources)
+            interface = _required_string(row, "interface", path)
+            enabled = _enabled(row, path, default=True)
+            rows.append(_InstanceRow(key, interface, index, path, enabled, row))
+        providers.append(_ProviderTable(name, kind, tuple(rows)))
+    return tuple(providers)
+
+
 def _native_declaration(
     provider: str, table: Mapping[str, object], definition: ProviderDefinition
 ) -> ProviderDeclaration:
@@ -284,14 +346,9 @@ def _generated_declaration(
         allowed.add("extra_body")
         interfaces = (*PUBLIC_INTERFACES, "processing")
 
-    rows = table.get("instances", [])
-    if not isinstance(rows, list):
-        raise _config_error(f"{label}.instances must be an array. Use [[{label}.instances]].")
     sources: dict[InstanceKey, str] = {}
     instances: list[ResolvedInstance] = []
-    for index, raw in enumerate(rows):
-        path = f"{label}.instances[{index}]"
-        row = _require_mapping(raw, path)
+    for index, path, row in _instance_entries(table, label):
         for field_name in row:
             if field_name in settings:
                 raise _config_error(f"{path}.{field_name} belongs in {label}.")
@@ -337,18 +394,8 @@ def _generated_declaration(
 def parse_declarations(
     data: Mapping[str, object], catalog: Mapping[str, ProviderDefinition]
 ) -> tuple[ProviderDeclaration, ...]:
-    check_roots(data)
-    providers = _require_mapping(data.get("providers", {}), "providers")
     declarations = []
-    for index, (name, raw) in enumerate(providers.items()):
-        if (
-            name not in catalog
-            and name != ANTIGRAVITY
-            and (not isinstance(raw, dict) or raw.get("type") != "llm")
-        ):
-            raise _config_error(f'providers[{index}] must be a known provider or type "llm"')
-        table = _require_mapping(raw, f"providers.{name}")
-        kind = _provider_kind(name, table, catalog)
+    for name, table, kind in _provider_tables(data, catalog):
         if kind == "native":
             declarations.append(_native_declaration(name, table, catalog[name]))
         else:

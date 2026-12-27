@@ -18,6 +18,10 @@ _DIAGNOSTIC_FIELDS = (
     | {
         "alias",
         "search",
+        "instances",
+        "name",
+        "interface",
+        "endpoint",
         "enabled",
         "model",
         "extra_body",
