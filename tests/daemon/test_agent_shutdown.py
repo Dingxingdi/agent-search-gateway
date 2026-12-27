@@ -12,7 +12,12 @@ from agent_search_gateway.providers.agent import antigravity_cli as adapter
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
-from tests.providers.agent.test_antigravity_lifecycle import assert_clean, hanging_cli
+from tests.providers.agent.test_antigravity_lifecycle import (
+    assert_clean,
+    assert_pipes_drained,
+    hanging_cli,
+    track_processes,
+)
 from tests.runtime.test_agent_runtime_assembly import _web_runner, agent_config
 from tests.support.agent_cli import force_cleanup, wait_for_json
 from tests.support.instance_config import runtime_environment as _environment
@@ -33,6 +38,7 @@ async def test_agent_shutdown_awaits_process_group_cleanup_before_stopping(
         paths,
         http_client_factory=_CountingAsyncClient,
     )
+    processes = track_processes(monkeypatch)
     close_calls = 0
     original_close = runtime.aclose
 
@@ -84,6 +90,7 @@ async def test_agent_shutdown_awaits_process_group_cleanup_before_stopping(
             gate = _web_runner(runtime)._capacity
             assert gate is not None
             assert_clean(state, gate)
+            assert_pipes_drained(processes)
             assert close_calls == 1
             assert not paths.socket_file.exists()
             assert not list(paths.results_dir.glob("*.jsonl"))
