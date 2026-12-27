@@ -1,5 +1,7 @@
 # agent-search-gateway
 
+> This archive maps the original v4.1.0 to v0.14.0. Dates and compatibility commitments refer to the original release series.
+
 [![CI](https://github.com/Dingxingdi/agent-search-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/Dingxingdi/agent-search-gateway/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -490,7 +492,7 @@ For a smoke test, start the daemon with `--debug` and correlate the result filen
 
 ### Fetch LLM configuration migration
 
-Before starting v4.0.0 with an existing configuration, migrate any `global_default_llm` or direct Fetch invocation settings using the examples below.
+Before starting v0.13.0 with an existing configuration, migrate any `global_default_llm` or direct Fetch invocation settings using the examples below.
 
 The `llm_providers.<alias>` definitions and their ordered `credentials` arrays stay unchanged. In each LLM invocation, `provider` is that exact alias, `model` is required, and `extra_body` is optional with default `{}`. Each invocation is complete: fields are never inherited or merged from a public invocation, another stage, or a Search entry. Preserve the old **resolved** provider, model and complete extra body when migrating; copying only an old stage override can change its meaning.
 
