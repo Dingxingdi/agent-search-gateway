@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 from scripts.verify_pypi_distributions import NAME as NAME
 from scripts.verify_pypi_distributions import inspect_distributions
@@ -144,13 +145,31 @@ class Installation:
         self.install(f"{NAME}{extra} @ git+{_REPO}@{tag}")
         self.check_tag(version, mcp=mcp)
 
-    def check_tag(self, version: str, *, mcp: bool) -> None:
-        self.check(version, mcp=mcp)
+    def _direct_url(self) -> dict[str, Any]:
         probe = (
             "from importlib.metadata import distribution\n"
             f"print(distribution({NAME!r}).read_text('direct_url.json'))"
         )
         metadata = json.loads(self.run(self.python, "-I", "-c", probe))
+        assert isinstance(metadata, dict)
+        return metadata
+
+    def install_candidate(self, source: Path, *, mcp: bool) -> None:
+        extra = "[mcp]" if mcp else ""
+        source = source.resolve()
+        if source.is_dir():
+            self.install(f".{extra}", cwd=source)
+        else:
+            self.install(f"{NAME}{extra} @ {source.as_uri()}")
+        self.check(VERSION, mcp=mcp)
+        metadata = self._direct_url()
+        assert metadata["url"].removesuffix("/") == source.as_uri(), "wrong candidate source"
+        kind = "dir_info" if source.is_dir() else "archive_info"
+        assert isinstance(metadata.get(kind), dict), "wrong candidate source type"
+
+    def check_tag(self, version: str, *, mcp: bool) -> None:
+        self.check(version, mcp=mcp)
+        metadata = self._direct_url()
         assert metadata["url"] == _REPO
         assert metadata["vcs_info"]["commit_id"] == _COMMITS[version]
         assert metadata["vcs_info"]["requested_revision"] == f"v{version}"

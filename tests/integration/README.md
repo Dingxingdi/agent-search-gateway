@@ -99,10 +99,14 @@ responses remain failures. Never paste credentials into test code.
 ## Installation checks
 
 Start with a clean `dist/` directory and build only the current candidate.
-Before publication, select the candidate tests. They install the wheel, sdist
-and checkout under temporary homes. The README downloader uses the installed
-CLI with local responses from the checkout's metadata and template. Dependency
-installation can require network access.
+Before publication, select the seven candidate tests. Each wheel, sdist and
+checkout install runs in a fresh temporary home, once in base mode and once
+with the MCP extra. The tests verify the installed source, version and script
+paths, exercise the CLI and check the missing-SDK message or the MCP handshake
+and tool list. A separate template test runs the README downloader with the
+installed CLI and local responses from the checkout's metadata and template.
+Dependency installation can require network access. The candidate tests never
+query release tags.
 
 ```bash
 uv build

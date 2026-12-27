@@ -167,8 +167,10 @@ class Services(Service):
         names = [
             "test_candidate_wheel[base]",
             "test_candidate_wheel[mcp]",
-            "test_candidate_sdist",
-            "test_candidate_checkout",
+            "test_candidate_sdist[base]",
+            "test_candidate_sdist[mcp]",
+            "test_candidate_checkout[base]",
+            "test_candidate_checkout[mcp]",
             "test_candidate_template_install",
             "test_official_tag_upgrade_and_uninstall",
             "test_official_legacy_template_is_rejected",
@@ -178,7 +180,7 @@ class Services(Service):
             for name in names
         )
         (self.repo / "installation.xml").write_text(
-            '<testsuites><testsuite tests="7" failures="0" errors="0" skipped="0">'
+            f'<testsuites><testsuite tests="{len(names)}" failures="0" errors="0" skipped="0">'
             f"{body}</testsuite></testsuites>"
         )
         modules = [
@@ -365,6 +367,21 @@ def test_exact_formal_rows_required(service: Services, fault: str) -> None:
 def test_real_regression_cannot_be_omitted(service: Services) -> None:
     (service.repo / "baseline.json").unlink()
     with pytest.raises(cleanup.Blocked, match="baseline"):
+        cleanup.gate(service.repo, remote=service)
+    assert not service.writes
+
+
+@pytest.mark.parametrize("source", ["sdist", "checkout"])
+def test_old_unparameterized_installation_cannot_replace_base(
+    service: Services, source: str
+) -> None:
+    report = service.repo / "installation.xml"
+    name = f"test_candidate_{source}"
+    report.write_text(report.read_text().replace(f"{name}[base]", name))
+    gate = snapshot._read(service.repo / "gate.json")
+    gate["installation_sha256"] = snapshot._hash(report)
+    _write(service.repo / "gate.json", gate)
+    with pytest.raises(cleanup.Blocked, match="installation"):
         cleanup.gate(service.repo, remote=service)
     assert not service.writes
 

@@ -1,4 +1,4 @@
-"""Exercise one installed wheel using its tool environment's Python and exposed scripts."""
+"""Exercise an installed wheel, sdist or checkout with its tool Python and exposed scripts."""
 
 import argparse
 import asyncio

@@ -78,8 +78,10 @@ def _regressions(root: Path, rows: tuple[Row, ...], control: str) -> str:
         required = {
             "test_candidate_wheel[base]",
             "test_candidate_wheel[mcp]",
-            "test_candidate_sdist",
-            "test_candidate_checkout",
+            "test_candidate_sdist[base]",
+            "test_candidate_sdist[mcp]",
+            "test_candidate_checkout[base]",
+            "test_candidate_checkout[mcp]",
             "test_candidate_template_install",
             "test_official_tag_upgrade_and_uninstall",
             "test_official_legacy_template_is_rejected",

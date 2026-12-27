@@ -134,16 +134,32 @@ request_timeout_seconds = 180.0
     assert not destination.parent.exists() or not list(destination.parent.iterdir())
 
 
+@pytest.mark.parametrize(
+    ("provider", "reason"),
+    [
+        ("tavily", "Obsolete endpoint array"),
+        ("openai_main", "Obsolete provider settings"),
+    ],
+)
 def test_installer_rejects_previous_instance_template(
-    destination: Path, cli: Mock, download: Mock
+    destination: Path, cli: Mock, download: Mock, provider: str, reason: str
 ) -> None:
     legacy = (_ROOT / "tests/fixtures/instance_config/legacy.toml").read_bytes()
+    template = legacy[legacy.index(f"[providers.{provider}]".encode()) :]
+    if provider == "openai_main":
+        # Neither Native arrays nor api_endpoint may mask a provider-level protocol.
+        template = template.replace(b'api_endpoint = "chat_completions"\n', b"", 1)
+        assert b'protocol = "openai"' in template and b"api_endpoint" not in template
     cli.return_value = "agent-search-gateway 0.28.0\n"
-    download.side_effect = [_project("0.28.0"), _Response(legacy)]
-    with pytest.raises(ValueError, match="Obsolete endpoint array"):
+    download.side_effect = [_project("0.28.0"), _Response(template, length=len(template))]
+    with pytest.raises(ValueError) as exc:
         _run()
-    assert not os.path.lexists(destination)
-    assert download.call_args.args[0] == f"{_RAW}/v0.28.0/config.example.toml"
+    assert exc.type is ValueError and exc.value.args == (reason,)
+    assert [call.args[0] for call in download.call_args_list] == [
+        f"{_RAW}/v0.28.0/pyproject.toml",
+        f"{_RAW}/v0.28.0/config.example.toml",
+    ]
+    assert not destination.parent.exists() or not list(destination.parent.iterdir())
 
 
 def test_installer_accepts_omitted_enabled_flags(destination: Path, download: Mock) -> None:

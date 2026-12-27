@@ -20,6 +20,85 @@ def _check_official_pins() -> None:
     assert installation_smoke._TAG_OIDS.keys() == set(versions)
 
 
+def test_sdist_matrix_covers_base_and_mcp_with_migrated_tags() -> None:
+    import subprocess
+    import sys
+
+    _check_official_pins()
+    path = "tests/integration/test_installation_smoke.py"
+    collected = subprocess.check_output(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", path],
+        cwd=_ROOT,
+        env={"WEB_SEARCH_RUN_INTEGRATION": "0", "ASG_RUN_INSTALLATION_SMOKE": "0"},
+        text=True,
+        timeout=30,
+    )
+    prefix = f"{path}::"
+    names = [
+        line.removeprefix(prefix) for line in collected.splitlines() if line.startswith(prefix)
+    ]
+    candidates = [
+        f"test_candidate_{source}[{mode}]"
+        for source in ("wheel", "sdist", "checkout")
+        for mode in ("base", "mcp")
+    ]
+    expected = [
+        *candidates,
+        "test_candidate_template_install",
+        "test_official_tag_upgrade_and_uninstall",
+        "test_official_legacy_template_is_rejected",
+    ]
+    assert sorted(names) == sorted(expected)
+
+
+@pytest.mark.parametrize("source", ["wheel", "sdist", "checkout"])
+@pytest.mark.parametrize("mode", ["base", "mcp"])
+def test_candidate_checks_installed_source_and_mode(
+    source: str, mode: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import runpy
+    from unittest.mock import Mock
+
+    smoke = runpy.run_path(str(_ROOT / "tests/integration/test_installation_smoke.py"))
+    tool = installation_smoke.Installation(tmp_path, tmp_path / "uv")
+    wheel, sdist = tmp_path / "candidate.whl", tmp_path / "candidate.tar.gz"
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    monkeypatch.setattr(type(tool), "copy_checkout", lambda self: checkout)
+    run, install, check = Mock(), Mock(), Mock()
+    monkeypatch.setattr(type(tool), "run", run)
+    monkeypatch.setattr(type(tool), "install", install)
+    monkeypatch.setattr(type(tool), "check", check)
+    test = smoke[f"test_candidate_{source}"]
+    args = (tool, mode) if source == "checkout" else (tool, (wheel, sdist), mode)
+    origin = {"wheel": wheel, "sdist": sdist, "checkout": checkout}[source]
+    kind = "dir_info" if source == "checkout" else "archive_info"
+    run.return_value = json.dumps({"url": (tmp_path / "other").as_uri(), kind: {}})
+    with pytest.raises(AssertionError, match="source"):
+        test(*args)
+
+    install.reset_mock()
+    check.reset_mock()
+    run.return_value = json.dumps({"url": origin.as_uri(), kind: {}})
+    test(*args)
+    extra = "[mcp]" if mode == "mcp" else ""
+    if source == "checkout":
+        install.assert_called_once_with(f".{extra}", cwd=checkout)
+    else:
+        install.assert_called_once_with(f"agent-search-gateway{extra} @ {origin.as_uri()}")
+    check.assert_called_once_with(installation_smoke.VERSION, mcp=mode == "mcp")
+    run.assert_called_with(
+        tool.python,
+        "-I",
+        _ROOT / "tests/mcp/wheel_smoke.py",
+        "--mode",
+        mode,
+        "--bin-dir",
+        tool.bin_dir,
+    )
+
+
 def test_official_installation_pins_use_migrated_commits() -> None:
     _check_official_pins()
 
@@ -91,11 +170,27 @@ def test_official_template_rejection_requires_pinned_download(
     download.side_effect = [docs["_project"](version), OSError("network")]
     with pytest.raises(OSError, match="network"):
         exec(probe, {})
-    download.side_effect = [docs["_project"](version, name="other")]
-    with pytest.raises(ValueError, match="does not declare"):
+    for invalid in (docs["_project"](version, name="other"), docs["_project"]("0.28.0")):
+        download.side_effect = [invalid]
+        with pytest.raises(ValueError, match="does not declare"):
+            exec(probe, {})
+    # Even a matching exception from the network cannot stand in for a parsed template.
+    download.side_effect = [docs["_project"](version), ValueError("Obsolete provider settings")]
+    with pytest.raises(AssertionError):
         exec(probe, {})
+    wrong_format = b"[[providers.tavily.search]]\n"
+    download.side_effect = [docs["_project"](version), docs["_Response"](wrong_format)]
+    with pytest.raises(ValueError, match="Obsolete endpoint array"):
+        exec(smoke["_official_template_script"](version, wrong_format), {})
+
+    download.reset_mock()
     download.side_effect = [docs["_project"](version), docs["_Response"](expected)]
     exec(probe, {})
+    root = f"https://raw.githubusercontent.com/Dingxingdi/agent-search-gateway/refs/tags/v{version}"
+    assert [call.args[0] for call in download.call_args_list] == [
+        f"{root}/pyproject.toml",
+        f"{root}/config.example.toml",
+    ]
     assert not list(tmp_path.iterdir())
 
 

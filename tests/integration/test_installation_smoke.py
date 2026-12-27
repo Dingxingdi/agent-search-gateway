@@ -38,12 +38,8 @@ def artifacts() -> Iterator[tuple[Path, Path]]:
         yield files
 
 
-@pytest.mark.parametrize("mode", ["base", "mcp"])
-def test_candidate_wheel(tool: Installation, artifacts: tuple[Path, Path], mode: str) -> None:
-    wheel, _ = artifacts
-    extra = "[mcp]" if mode == "mcp" else ""
-    tool.install(f"{NAME}{extra} @ {wheel.as_uri()}")
-    tool.check(VERSION, mcp=bool(extra))
+def _check_candidate(tool: Installation, source: Path, mode: str) -> None:
+    tool.install_candidate(source, mcp=mode == "mcp")
     print(
         tool.run(
             tool.python,
@@ -57,18 +53,21 @@ def test_candidate_wheel(tool: Installation, artifacts: tuple[Path, Path], mode:
     )
 
 
-def test_candidate_sdist(tool: Installation, artifacts: tuple[Path, Path]) -> None:
+@pytest.mark.parametrize("mode", ["base", "mcp"])
+def test_candidate_wheel(tool: Installation, artifacts: tuple[Path, Path], mode: str) -> None:
+    wheel, _ = artifacts
+    _check_candidate(tool, wheel, mode)
+
+
+@pytest.mark.parametrize("mode", ["base", "mcp"])
+def test_candidate_sdist(tool: Installation, artifacts: tuple[Path, Path], mode: str) -> None:
     _, sdist = artifacts
-    tool.install(f"{NAME}[mcp] @ {sdist.as_uri()}")
-    tool.check(VERSION, mcp=True)
+    _check_candidate(tool, sdist, mode)
 
 
-def test_candidate_checkout(tool: Installation) -> None:
-    checkout = tool.copy_checkout()
-    tool.install(".", cwd=checkout)
-    tool.check(VERSION, mcp=False)
-    tool.install(".[mcp]", "--reinstall", cwd=checkout)
-    tool.check(VERSION, mcp=True)
+@pytest.mark.parametrize("mode", ["base", "mcp"])
+def test_candidate_checkout(tool: Installation, mode: str) -> None:
+    _check_candidate(tool, tool.copy_checkout(), mode)
 
 
 def _template_script() -> str:
@@ -158,8 +157,7 @@ def test_official_legacy_template_is_rejected() -> None:
 
 def test_candidate_template_install(tool: Installation, artifacts: tuple[Path, Path]) -> None:
     wheel, _ = artifacts
-    tool.install(f"{NAME} @ {wheel.as_uri()}")
-    tool.check(VERSION, mcp=False)
+    tool.install_candidate(wheel, mcp=False)
     # This checkout can share a version number with a pre-migration release.
     # Exercise the real installed CLI and README script, serving only the two
     # candidate files locally in place of the not-yet-published GitHub responses.
