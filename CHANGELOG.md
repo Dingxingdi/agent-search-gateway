@@ -1,5 +1,7 @@
 # Changelog
 
+> This archive maps the original v2.0.0 to v0.8.0. Dates and compatibility commitments refer to the original release series.
+
 All notable changes to this project are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Starting with 1.0.0, breaking changes to documented public interfaces require a major release.
@@ -8,7 +10,7 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
-## [2.0.0] - 2026-11-24
+## [0.8.0] - 2026-11-24
 
 ### Changed
 
@@ -17,7 +19,7 @@ The first public release is `v0.1.0`.
 - arXiv queries combine title/abstract fields with OR and terms with AND, preserve quoted phrases, and support bounded result and sorting options. Unrepresentable literal queries fail only that provider without rewriting the user's meaning.
 - HTTP Web, academic, OA and LLM providers support per-provider `use_proxy`, defaulting to environment proxies; direct mode retains TLS verification and configured CA sources. The Zhihu example uses direct mode.
 
-## [1.2.0] - 2026-11-24
+## [0.7.0] - 2026-11-24
 
 ### Added
 
@@ -28,13 +30,13 @@ The first public release is `v0.1.0`.
 
 - Clarify Zhihu rate limits. Zhihu has no published uniform fixed QPS, so the gateway leaves the request window and minimum interval unset by default.
 
-## [1.1.0] - 2026-11-24
+## [0.6.0] - 2026-11-24
 
 ### Added
 
 - Use [You.com's keyless free MCP Search and Extract endpoint](docs/youcom-free-mcp.md) through the existing `youcom` provider by replacing its configuration table and omitting `api_key_env`. The default keyed REST configuration remains available; free MCP failures follow existing provider fallback behavior without switching to paid You.com REST.
 
-## [1.0.0] - 2026-11-20
+## [0.5.0] - 2026-11-20
 
 ### Added
 
