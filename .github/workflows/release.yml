@@ -19,6 +19,7 @@ concurrency:
 
 jobs:
   build:
+    if: ${{ false }}
     name: Verify and build distributions
     runs-on: ubuntu-latest
     timeout-minutes: 30

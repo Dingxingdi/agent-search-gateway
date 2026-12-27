@@ -1,5 +1,7 @@
 # Public interface and compatibility policy
 
+> This archive maps the original v5.0.0 to v0.15.0. Dates and compatibility commitments refer to the original release series.
+
 `agent-search-gateway` retains its alpha development status. Starting with `1.0.0`, the project commits to compatibility for its documented user-facing interfaces.
 
 ## Supported user-facing interfaces
@@ -108,7 +110,7 @@ These endpoints accept synchronous, single-turn calls and return terminal text t
 
 ### Fetch LLM pools and Search invocations
 
-**v4.0.0 introduces a breaking configuration change.** Fetch
+**v0.13.0 introduces a breaking configuration change.** Fetch
 uses ordered `fetch_llm.providers` and `fetch_llm.<stage>.providers` arrays, for
 `judge`, `safety`, `content_clean` and `focus_summary`. The existing
 `llm_providers.<alias>` definitions and ordered `credentials` arrays are unchanged.
