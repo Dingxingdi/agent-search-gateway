@@ -84,13 +84,13 @@ def test_official_tag_upgrade_and_uninstall(tool: Installation) -> None:
     config.parent.mkdir(parents=True)
     config.write_bytes(b"# private config\n")
 
-    tool.install_tag("7.0.0", mcp=False)
+    tool.install_tag("0.18.0", mcp=False)
     tool.upgrade()
-    tool.check_tag("7.0.0", mcp=False)
+    tool.check_tag("0.18.0", mcp=False)
     assert config.read_bytes() == b"# private config\n"
     assert result.read_bytes() == b"{}\n"
 
-    tool.install_tag("7.1.0", mcp=True)
+    tool.install_tag("0.19.0", mcp=True)
     assert tool.run(tool.python, "-I", "-c", _template_script()).startswith("Keeping ")
     assert config.read_bytes() == b"# private config\n"
     tool.uninstall()
@@ -101,7 +101,7 @@ def test_official_tag_upgrade_and_uninstall(tool: Installation) -> None:
 
 def test_official_legacy_template_is_rejected(tool: Installation) -> None:
     # Use the real tagged downloads. A network error must not satisfy this check.
-    tool.install_tag("7.1.0", mcp=True)
+    tool.install_tag("0.19.0", mcp=True)
     config = RuntimePaths.from_home(tool.home).config_file
     check = f"""
 try:
@@ -115,7 +115,7 @@ else:
     tool.run(tool.python, "-I", "-c", check)
     assert not list(config.parent.iterdir())
     # A manually installed historical template must still survive uninstall.
-    expected = tool.tag_template("7.1.0")
+    expected = tool.tag_template("0.19.0")
     config.write_bytes(expected)
     tool.uninstall()
     assert config.read_bytes() == expected
