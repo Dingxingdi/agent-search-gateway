@@ -17,9 +17,10 @@ from unittest.mock import Mock, patch
 import pytest
 
 from scripts import verify_pypi_distributions as verifier
-from scripts.release_migration import snapshot
+from scripts.release_migration import manifest, preparation, snapshot
 from scripts.release_migration.manifest import Row
 from scripts.verify_release_version import expected_package_version
+from tests.scripts.test_migration_history import _preparation
 
 
 @pytest.mark.parametrize(
@@ -1223,3 +1224,153 @@ def test_release_workflow_embeds_the_exact_standalone_verifier() -> None:
     block = workflow.partition(marker)[2].partition("\njobs:\n")[0]
     assert "${{" not in block
     assert textwrap.dedent(block) == Path(verifier.__file__).read_text(encoding="utf-8")
+
+
+def test_publication_rechecks_retained_bytes_even_with_a_matching_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = _preparation(tmp_path, monkeypatch, True)
+    digest = snapshot._hash(tmp_path / "runner" / "manifest.json")
+    service.files[service.metadata[0]["assets"][0]["id"]] = b"changed"
+    with pytest.raises(ValueError, match="distribution"):
+        preparation.download_run(
+            tmp_path / "delivery",
+            service.row,
+            "17",
+            service.control,
+            remote=service,
+            expected_digest=digest,
+        )
+
+
+@pytest.mark.parametrize("endpoint", ["retain", "github", "pypi"])
+def test_expired_preparation_requires_original_receipt_and_signed_public_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    service = _preparation(tmp_path, monkeypatch, endpoint == "retain")
+    version = service.row.target_tag[1:]
+    sealed = tmp_path / "runner" / "manifest.json"
+    sha = snapshot._hash(sealed)
+    pair_digest = json.loads(sealed.read_bytes())["artifact_sha256"]
+    service.jobs[0]["steps"] = [
+        {"name": f"Verified pair 11 {pair_digest}", "conclusion": "success"}
+    ]
+    service.artifacts.clear()
+    if endpoint != "retain":
+        record = service.metadata[0]
+        record.update(tag_name=service.row.target_tag, assets=[])
+        for number, (name, payload) in enumerate(service.payloads.items(), 1):
+            service.files[number] = payload
+            digest = hashlib.sha256(payload).hexdigest()
+            if endpoint == "pypi":
+                service.pypi.setdefault(version, []).append(
+                    dict(
+                        filename=name,
+                        size=len(payload),
+                        digests={"sha256": digest},
+                        yanked=False,
+                        number=number,
+                    )
+                )
+            else:
+                record["assets"].append(
+                    dict(id=number, name=name, size=len(payload), digest="sha256:" + digest)
+                )
+
+    def recover(stage: Path) -> snapshot.Record:
+        return preparation.download_run(
+            stage, service.row, "17", service.control, remote=service, expected_digest=sha
+        )
+
+    recovered = tmp_path / "recovered"
+    assert recover(recovered) == json.loads(sealed.read_bytes())
+    assert {p.name: p.read_bytes() for p in (recovered / "dist").iterdir()} == service.payloads
+    service.jobs[0]["steps"][0]["name"] = f"Verified pair 99 {pair_digest}"
+    with pytest.raises(ValueError):
+        recover(tmp_path / "replaced")
+    service.jobs[0]["steps"].clear()
+    with pytest.raises(ValueError):
+        recover(tmp_path / "unauthorized")
+
+
+@pytest.mark.parametrize("required", ["17", "complete"])
+def test_pypi_release_waits_for_complete_matching_github_identity(
+    source: Path, capsys: pytest.CaptureFixture[str], required: str
+) -> None:
+    assets = [asset(n, digest) for n, digest in hashes(source).items()]
+    args = command(source, "stage") + ["--require-github", required]
+    with patch("http.client.HTTPSConnection", autospec=True) as connect:
+
+        def stage(number: int, files: list[dict[str, str]]) -> int:
+            connect.return_value.getresponse.return_value.__enter__.side_effect = [
+                json_reply(PUBLIC),
+                json_reply(RELEASE | {"id": number}),
+                json_reply(files),
+            ]
+            return verifier.main(args, lookup=Mock(return_value=None))
+
+        assert stage(17, assets[:1]) != 0
+        assert capsys.readouterr().err == "incomplete GitHub release\n"
+        if required == "17":
+            assert stage(18, assets) != 0
+        assert not (source.parent / "upload").exists()
+        assert stage(17, assets) == 0
+        assert hashes(source.parent / "upload") == hashes(source)
+
+
+@pytest.mark.parametrize("mode", ["concurrent", "stale", "unapproved", "retain", "rebuild"])
+def test_delivery_rechecks_the_dispatch_and_in_flight_runs_before_transfer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode: str
+) -> None:
+    service = _preparation(tmp_path, monkeypatch, mode == "retain")
+    capsys.readouterr()
+    monkeypatch.chdir(service.repo)
+    rows = (service.row,)
+    monkeypatch.setattr(preparation, "load_manifest", lambda: rows)
+    monkeypatch.setattr(manifest, "load_manifest", lambda: rows)
+    repository = "Dingxingdi/agent-search-gateway"
+    digest = snapshot._hash(tmp_path / "runner" / "manifest.json")
+    tag = service.row.target_tag
+    for name, value in dict(
+        OPERATION="publish-history",
+        TAG_NAME=tag,
+        GITHUB_RUN_ID="36",
+        PREPARE_RUN_ID="17",
+        GITHUB_REPOSITORY=repository,
+        GITHUB_RUN_ATTEMPT="1",
+        GITHUB_EVENT_NAME="workflow_dispatch",
+        GITHUB_WORKFLOW_REF=f"{repository}/.github/workflows/release.yml@refs/heads/main",
+        GITHUB_WORKFLOW_SHA=service.control,
+        GITHUB_REF_PROTECTED="true",
+        GITHUB_SHA=service.control,
+        GITHUB_REF="refs/heads/main",
+        PUSH_DELETED="",
+        ASG_RELEASE_TRANSITION=f"history:{service.control}",
+        MANIFEST_SHA256=("a" * 64 if mode == "unapproved" else digest),
+    ).items():
+        monkeypatch.setenv(name, value)
+
+    def read(path: str) -> object:
+        if not path.startswith("actions/workflows/release.yml/runs?"):
+            return service.api(path)
+        runs = []
+        if "status=in_progress" in path:
+            runs.append({"id": 36, "display_title": f"Release {tag}"})
+        if mode == "concurrent" and "status=waiting" in path:
+            runs.append({"id": 33, "display_title": f"Release {tag}"})
+        return dict(total_count=len(runs), workflow_runs=runs)
+
+    monkeypatch.setattr(preparation, "github", read)
+    if mode == "stale":
+        monkeypatch.setenv("ASG_RELEASE_TRANSITION", "")
+    if mode in {"concurrent", "stale", "unapproved"}:
+        with pytest.raises(ValueError):
+            preparation.main("delivery")
+        assert not capsys.readouterr().out and not (service.repo / "delivery").exists()
+        return
+
+    preparation.main("delivery")
+    outputs = dict(line.split("=", 1) for line in capsys.readouterr().out.splitlines())
+    assert outputs["version"] == tag[1:]
+    assert json.loads(outputs["manifest"]) == hashes(service.repo / "delivery" / "dist")
+    assert outputs["release_id"] == ("1" if mode == "retain" else "complete")

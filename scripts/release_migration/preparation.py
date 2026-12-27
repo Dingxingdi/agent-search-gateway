@@ -21,7 +21,14 @@ from scripts.verify_pypi_distributions import _digest, _filenames, _json_object
 
 from . import history, snapshot
 from .ledger import REPOSITORY, fingerprint, github
-from .manifest import Row, load_manifest, positive_id, preparation_manifest, reviewed_target
+from .manifest import (
+    Row,
+    load_manifest,
+    positive_id,
+    preparation_manifest,
+    release_event,
+    reviewed_target,
+)
 from .snapshot import Record, Remote
 
 WORKFLOW = ".github/workflows/release.yml"
@@ -165,8 +172,8 @@ def _verify_signatures(
 
 
 def _release(row: Row) -> Record:
-    response = github("releases/tags/" + row.source_tag)
-    if not isinstance(response, dict) or response["tag_name"] != row.source_tag:
+    response = github("releases/tags/" + row.target_tag)
+    if not isinstance(response, dict) or response["tag_name"] != row.target_tag:
         raise ValueError("wrong release")
     return snapshot._release(response)
 
@@ -218,7 +225,7 @@ def seal(stage: Path, row: Row, run: str, control: str, pair_id: str, digest: st
     )
 
 
-def _receipt(row: Row, run: str, control: str) -> tuple[int, str]:
+def _receipt(row: Row, run: str, control: str) -> tuple[int, str, Record]:
     data = github(f"actions/runs/{positive_id(run)}")
     if (
         not isinstance(data, dict)
@@ -246,7 +253,7 @@ def _receipt(row: Row, run: str, control: str) -> tuple[int, str]:
     if not receipt["name"].startswith(prefix):
         raise ValueError("wrong preparation receipt")
     number, digest = receipt["name"][len(prefix) :].split(" ")
-    return positive_id(number), _digest(digest)
+    return positive_id(number), _digest(digest), receipt
 
 
 def _read_manifest(stage: Path, digest: str) -> Record:
@@ -269,8 +276,9 @@ def _check_pair(
     original: Record | None,
     *,
     existing: bool,
+    recovered: Record | None = None,
 ) -> Record:
-    manifest = _read_manifest(stage, digest)
+    manifest = recovered if recovered is not None else _read_manifest(stage, digest)
     dist = stage / "dist"
     files = snapshot._files(dist, row.target_tag[1:])
     proofs = snapshot._read(stage / "provenance.json") if existing else _proofs(files, remote)
@@ -279,6 +287,12 @@ def _check_pair(
     if row.mode == "retain":
         release = _release(row)
         origin = _origin(release, proofs, builder)
+        if original is None and not existing and recovered is None:
+            live = snapshot._download(
+                remote, stage / "github", row.target_tag[1:], release["assets"]
+            )
+            if live != files:
+                raise ValueError("changed retained distributions")
         if original is not None:
             snapshot.retained_pair(dist, row, original=original, release=release, provenance=proofs)
     expected = preparation_manifest(
@@ -289,6 +303,37 @@ def _check_pair(
     if not existing:
         snapshot._save(stage / "provenance.json", proofs)
     return expected
+
+
+def _recover_pair(
+    stage: Path, row: Row, remote: Remote, job: Record, manifest_id: int, archives: list[Record]
+) -> Record:
+    """Recreate the original manifest only from a successful receipt and published bytes."""
+    (step,) = [s for s in job["steps"] if s["name"].startswith("Verified pair ")]
+    _, _, number, value = step["name"].split(" ")
+    digest = _digest(value.removeprefix("sha256:"))
+    pair_id = positive_id(number)
+    seen: set[int] = set()
+    if step["conclusion"] != "success" or pair_id == manifest_id:
+        raise ValueError("unverified pair receipt")
+    for item in archives:
+        pair = item["name"].startswith("history-pair-")
+        if (
+            item["id"] != (pair_id if pair else manifest_id)
+            or item["id"] in seen
+            or (pair and item["digest"] != f"sha256:{digest}")
+        ):
+            raise ValueError("replaced expired artifact")
+        seen.add(item["id"])
+    version = row.target_tag[1:]
+    index = remote.index().get(version, []) if row.mode == "rebuild" else []
+    if len(index) == 2:
+        snapshot._download(remote, stage / "pypi", version, index)
+        (stage / "pypi").rename(stage / "dist")
+    else:
+        release = _release(row)
+        snapshot._download(remote, stage / "dist", version, release["assets"])
+    return {"artifact_id": pair_id, "artifact_sha256": digest}
 
 
 def download_run(
@@ -302,10 +347,17 @@ def download_run(
     original: Record | None = None,
 ) -> Record:
     """Download only by IDs from the exact successful preparation. Verify before any use."""
-    manifest_id, digest = _receipt(row, run, control)
+    manifest_id, digest, job = _receipt(row, run, control)
     if expected_digest is not None and digest != expected_digest:
         raise ValueError("unapproved preparation digest")
     entries = _list(run, "artifacts")
+    names = {f"history-pair-{run}", f"history-manifest-{run}"}
+    archives = [a for a in entries if a["name"] in names]
+    if expected_digest is not None and all(a["expired"] is True for a in archives):
+        recovered = _recover_pair(stage, row, remote, job, manifest_id, archives)
+        return _check_pair(
+            stage, row, run, control, digest, remote, original, existing=False, recovered=recovered
+        )
     receipt = _artifact(entries, run, "manifest", control)
     if receipt["id"] != manifest_id:
         raise ValueError("replaced manifest artifact")
@@ -349,11 +401,29 @@ def archive_run(root: Path, rows: tuple[Row, ...], tag: str, run: str) -> str:
                 data = download_run(stage, row, run, control, remote=remote, original=original)
                 _read_manifest(stage, fingerprint(data))
                 stage.rename(target)
-        _, digest = _receipt(row, run, control)
+        _, digest, _ = _receipt(row, run, control)
         _check_pair(target, row, run, control, digest, remote, original, existing=True)
         return digest
     finally:
         os.close(descriptor)
+
+
+def _check_in_flight(tag: str, run: str) -> None:
+    """A retry is a new dispatch. Check the workflow queue as well as the tag lock."""
+    active: set[int] = set()
+    for status in ("queued", "in_progress", "requested", "pending", "waiting"):
+        data = github(f"actions/workflows/release.yml/runs?status={status}&per_page=100")
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data["workflow_runs"], list)
+            or len(data["workflow_runs"]) != data["total_count"]
+        ):
+            raise ValueError("incomplete release run inventory")
+        for other in data["workflow_runs"]:
+            if other["display_title"] == f"Release {tag}":
+                active.add(positive_id(str(other["id"])))
+    if active != {positive_id(run)}:
+        raise ValueError("unknown or concurrent historical publication")
 
 
 def main(action: str) -> None:
@@ -371,6 +441,23 @@ def main(action: str) -> None:
         build(repo, row, rows)
     elif action == "verify":
         prepare(stage, row, run, control, repo, Remote())
+    elif action == "delivery":
+        if release_event(os.environ)["operation"] != "publish-history":
+            raise ValueError("expected an approved historical dispatch")
+        _check_in_flight(row.target_tag, run)
+        data = download_run(
+            stage / "delivery",
+            row,
+            os.environ["PREPARE_RUN_ID"],
+            control,
+            remote=Remote(),
+            expected_digest=os.environ["MANIFEST_SHA256"],
+        )
+        hashes = {f["filename"]: f["sha256"] for f in data["dist"]}
+        release_id = data["original"]["release_id"] if row.mode == "retain" else "complete"
+        print("version=" + data["version"])
+        print("manifest=" + json.dumps(hashes, separators=(",", ":")))
+        print(f"release_id={release_id}")
     elif action == "seal":
         seal(stage, row, run, control, os.environ["PAIR_ID"], os.environ["PAIR_DIGEST"])
     else:

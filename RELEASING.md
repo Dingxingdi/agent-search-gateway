@@ -48,6 +48,8 @@ sha256sum "$M/target/$TAG/manifest.json"
 
 This command only reads remote services. It checks the workflow, run, job receipt, immutable artifact IDs, signed provenance and both distributions. It saves the original manifest bytes, proofs and `dist/` under `$M/target/$TAG/` and reads them back before reporting the digest. Match it to the receipt and the local SHA-256 before requesting a separate publication approval. Keep the private copy after Actions artifacts expire. Repeating the command verifies the existing archive without replacing it. If verified bytes are unavailable, stop and follow the recovery procedure in step C.
 
+Before requesting `publish-history`, exclude other in-flight runs for this target and inspect both destinations, including drafts. Record the approved run ID and the original manifest digest. The read-only publication check repeats the protected-branch and tag checks on current `main`, checks the release queue, and verifies the successful preparation, receipt, artifact IDs, signatures and both file hashes. It transfers just the two distributions. For a retained release it also downloads the current GitHub files and checks the original Release ID and asset identities. The GitHub write job is skipped for all six retained releases.
+
 ### Publish a regular release
 
 For a regular release, set `TAG` to the approved version tag, then create and push only that annotated tag.
@@ -63,26 +65,28 @@ Use `vX.Y.Z` for a stable release. Release candidates may use `vX.Y.Z-rc.N` with
 
 The read-only build checks out the exact tag, verifies its commit, runs the locked checks above and builds one wheel and one sdist. It validates their metadata, records the version, tag commit and filename-to-SHA-256 manifest, and compares the files with PyPI's version-specific JSON and the public GitHub release for the exact tag before uploading the `distributions` artifact. A conflicting hash, unexpected file, malformed response or failed lookup blocks both destinations.
 
-After provenance attestation, two jobs independently download the same artifact and recheck the files against the build manifest and both public destinations.
+### Deliver the verified files
 
-The GitHub check uses unauthenticated API metadata. It confirms the repository is public before accepting a release lookup that returns `404 Not Found`. Every existing asset must be an expected, uploaded distribution with a matching SHA-256 digest. Missing digests, pagination and rate limits block the run. This check cannot see drafts or private assets. Inspect any unpublished draft left by an interrupted release before retrying. Concurrent changes can still race these checks.
+For regular releases, the attestation job checks the build manifest before signing. Both publishing jobs download the same artifact by ID and use the verifier embedded in the workflow. They never check out the selected tag or run its scripts.
 
-- **GitHub Release** uses `contents: write` to create a release with `--verify-tag` or replace compatible assets with `--clobber`. Prerelease tags are marked automatically.
-- **PyPI** uses only `id-token: write` for OIDC. It stages just the missing distributions for the official publisher, leaving matching files in place. If both files match, it skips upload. Either successful path ends with another check that both filenames and SHA-256 digests match on PyPI.
+1. **GitHub Release** uses only `contents: write`. The `stage-github` check compares both destinations and reads the authenticated release catalog, including drafts and subsequent pages. It permits creation with `--verify-tag` only after confirming absence. Prerelease tags are marked automatically. Only missing assets are uploaded, and `verify-github` checks the complete public pair. A draft collision, unknown state, or conflicting file stops publication.
+2. **PyPI** requires a verified GitHub pair and approval through the protected `pypi` environment. This job has only `id-token: write` for OIDC. It checks the GitHub files again, including the original Release ID for retained releases. It compares PyPI's exact version and hands only missing files to the pinned official publisher. It skips upload if both files match and verifies the full PyPI release in either case.
 
 ## Recover a partial release
 
-Publication is not atomic. A failure at either destination fails the run. Check both destinations and record what is visible before retrying. A duplicate upload race, failed upload or stale index after upload can leave one or both files public even when verification failed.
+Record the outcome at each destination separately. A timeout can occur after a successful upload. Before any retry, check for in-flight runs, drafts, the exact tag, asset IDs, and both sets of downloaded bytes. Wait for pending writes or index updates to settle. Preserve all matching files. Stop on any discrepancy or unresolved request.
+
+For historical targets, use a fresh approved `publish-history` dispatch from protected `main` with the original preparation run ID and manifest digest. Never rerun an old write job. If both preparation artifacts have expired, the read-only check can recover a complete pair from the original GitHub release or, for rebuilt versions, from PyPI or GitHub. The pair ID and digest from the preparation receipt, signatures and reconstructed manifest digest must all match. If this fails, stop and consult the private archive and step C of the runbook. Keep the original bytes for renewed verification. The workflow accepts no download URL or unchecked replacement.
 
 | Observed state | Recovery |
 | --- | --- |
-| GitHub only, or PyPI missing one file | Preserve GitHub assets. Resolve the PyPI error and retry the failed job. It checks the current index and uploads only missing compatible files. |
+| GitHub only, or PyPI missing one file | Preserve GitHub assets. Resolve the PyPI error and use the applicable recovery path to stage only the missing files. |
 | PyPI only | Preserve the immutable PyPI files. Repair the GitHub failure and retry with the same verified artifact. |
-| Both appear complete but verification failed | Confirm the index has settled, compare both hashes and retry verification through the failed job. Investigate any discrepancy before proceeding. |
+| Both appear complete but verification failed | Confirm the index has settled, compare both hashes and verify both destinations independently. Investigate any discrepancy before proceeding. |
 
 For environment approval, OIDC or action policy failures, resolve the [configuration issue](docs/maintainers/repository-settings.md#releases) with an authorized maintainer. Never bypass protection, supply a password or enable `skip-existing`.
 
-For ordinary versions outside the transition, prefer **Re-run failed jobs** on the original Actions run while its verified artifact is retained for **one day**. A manual `workflow_dispatch` from protected `main` with the exact existing `tag_name` rebuilds the distributions. The same version can produce different bytes. Compare against the original manifest and published assets before authorizing a rebuild. A mismatch with either public destination blocks publication, including GitHub asset replacement. If the original compatible bytes cannot be recovered or reproduced, prepare a new version. Never delete remote files, move a release tag or reuse it for another commit.
+For ordinary versions outside the transition, prefer **Re-run failed jobs** on the original Actions run while its verified artifact is retained for **one day**. A manual `workflow_dispatch` from protected `main` with the exact existing `tag_name` rebuilds the distributions. The same version can produce different bytes. Compare against the original manifest and published assets before authorizing a rebuild. A mismatch with either public destination blocks publication. If the original compatible bytes cannot be recovered or reproduced, prepare a new version. Never delete remote files, move a release tag or reuse it for another commit.
 
 ## After publishing
 

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -9,6 +10,8 @@ from pathlib import Path
 from urllib.parse import unquote
 
 import pytest
+
+from tests.scripts.test_migration_snapshot import packages
 
 ROOT = Path(__file__).resolve().parents[2]
 REQUIRED_PATHS = (
@@ -130,7 +133,7 @@ def test_release_and_pages_workflows_preserve_privilege_separation() -> None:
     release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
     pages = (ROOT / ".github/workflows/pages.yml").read_text(encoding="utf-8")
 
-    assert "needs: [build, provenance]" in release
+    assert "needs: [route, build, provenance, history-verify]" in release
     assert "actions/attest-build-provenance@" in release
     assert "contents: write" in release
     assert "enable-cache: false" in release
@@ -159,6 +162,7 @@ def test_release_job_privileges_and_success_dependencies() -> None:
         "history-prepare": {"contents: read", "attestations: read", "actions: read"},
         "history-provenance": {"attestations: write", "contents: read", "id-token: write"},
         "history-receipt": set(),
+        "history-verify": {"contents: read", "actions: read", "attestations: read"},
         "build": {"contents: read"},
         "provenance": {"attestations: write", "contents: read", "id-token: write"},
         "publish": {"contents: write"},
@@ -177,14 +181,37 @@ def test_release_job_privileges_and_success_dependencies() -> None:
         assert "continue-on-error" not in job and "always()" not in job
         assert ("environment:" in job) == (name == "pypi-publish")
         if name in ("publish", "pypi-publish", "provenance"):
-            needs = "build" if name == "provenance" else "[build, provenance]"
+            needs = {
+                "provenance": "build",
+                "publish": "[route, build, provenance, history-verify]",
+                "pypi-publish": "[route, build, provenance, history-verify, publish]",
+            }[name]
             assert f"    needs: {needs}\n" in job
             assert ACTION_REFERENCE.findall(job)[0] == (
                 "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c"
             )
-            assert "name: distributions\n          path: dist/" in job
+            source = "needs.build.outputs.artifact_id"
+            if name != "provenance":
+                source += " || needs.history-verify.outputs.artifact_id"
+            assert (
+                f"artifact-ids: ${{{{ {source} }}}}\n"
+                "          merge-multiple: true\n          path: dist/" in job
+            )
             assert "uv build" not in job and "actions/checkout@" not in job
+            assert "scripts/" not in job and "scripts." not in job
+            assert job.count("run:") == (2 if name == "pypi-publish" else 1)
+            assert job.count("uses:") == (1 if name == "publish" else 2)
     assert 'subject-path: "dist/*"' in jobs["provenance"]
+    assert jobs["provenance"].index(f"{VERIFIER} preflight") < jobs["provenance"].index(
+        "actions/attest-build-provenance@"
+    )
+    assert "    if:" not in jobs["provenance"]
+    assert (
+        release_step("Verify the exact pair before attestation").replace("\\\n", "").strip().split()
+        == f"{VERIFIER} preflight {IDENTITY}".split()
+    )
+    for name in ("version", "manifest"):
+        assert f"needs.build.outputs.{name}" in jobs["provenance"]
     for workflow in ("ci", "pages"):
         other = (ROOT / f".github/workflows/{workflow}.yml").read_text(encoding="utf-8")
         assert "gh-action-pypi-publish" not in other and "environment: pypi" not in other
@@ -229,6 +256,8 @@ def test_release_build_gates_and_artifact_identity() -> None:
         'printf \'version=%s\\nmanifest=%s\\n\' "$version" "$manifest" >> "$GITHUB_OUTPUT"' in build
     )
     assert build.count("actions/upload-artifact@") == 1
+    assert "artifact_id: ${{ steps.distributions.outputs.artifact-id }}" in build
+    assert "id: distributions\n        uses: actions/upload-artifact@" in build
     assert "name: distributions\n          path: dist/" in build
     assert "if-no-files-found: error\n          retention-days: 1" in build
     assert "needs: route" in build
@@ -239,21 +268,31 @@ def test_release_build_gates_and_artifact_identity() -> None:
 def consumer_steps(name: str) -> list[str]:
     job = release_jobs()[name]
     assert "TAG_NAME: ${{ inputs.tag_name || github.ref_name }}" in job
-    assert "EXPECTED_VERSION: ${{ needs.build.outputs.version }}" in job
-    assert "EXPECTED_MANIFEST: ${{ needs.build.outputs.manifest }}" in job
+    for key in ("version", "manifest"):
+        assert (
+            f"EXPECTED_{key.upper()}: ${{{{ needs.build.outputs.{key} || "
+            f"needs.history-verify.outputs.{key} }}}}" in job
+        )
     assert "|| true" not in job
     return [" ".join(step.replace("\\\n", "").split()) for step in job.split("      - name: ")[1:]]
 
 
 def test_github_release_rechecks_the_original_bytes_before_create_or_update() -> None:
-    download, check, publish = consumer_steps("publish")
+    download, publish = consumer_steps("publish")
     assert "actions/download-artifact@" in download
-    assert check.endswith(f"{VERIFIER} preflight {IDENTITY}")
-    assert "if:" not in check
+    assert "GH_TOKEN: ${{ github.token }}" in publish
     assert "GH_REPO: ${{ github.repository }}" in publish
-    assert 'gh release upload "$TAG_NAME" dist/* --clobber' in publish
-    assert 'gh release create "$TAG_NAME" dist/*' in publish
-    assert "--verify-tag" in publish and "--prerelease" in publish
+    assert publish.partition("run: | ")[2] == (
+        f"set -eu result=$({VERIFIER} stage-github {IDENTITY} --destination github-upload) "
+        'create=$(jq -r .release_missing <<< "$result") '
+        'upload=$(jq -r .has_missing <<< "$result") '
+        'if [[ "$create" == true ]]; then '
+        'release_args=(--generate-notes --title "$TAG_NAME" --verify-tag) '
+        'if [[ "$TAG_NAME" == *-* ]]; then release_args+=(--prerelease) fi '
+        'gh release create "$TAG_NAME" "${release_args[@]}" fi '
+        'if [[ "$upload" == true ]]; then gh release upload "$TAG_NAME" github-upload/* fi '
+        f"{VERIFIER} verify-github {IDENTITY}"
+    )
 
 
 def test_pypi_uses_only_fixed_verification_and_missing_file_publishing() -> None:
@@ -262,11 +301,16 @@ def test_pypi_uses_only_fixed_verification_and_missing_file_publishing() -> None
     download, stage, upload, verify = consumer_steps("pypi-publish")
     assert "actions/download-artifact@" in download
     assert job.count("run:") == 2 and job.count("uses:") == 2
-    assert job.count("if:") == 1
+    assert job.count("if:") == 2
+    assert (
+        "REQUIRED_GITHUB: ${{ needs.build.outputs.artifact_id && 'complete' || "
+        "needs.history-verify.outputs.release_id }}" in job
+    )
     assert job.count("shell: bash") == 2
     assert "id: stage " in stage
     assert stage.partition("run: | ")[2] == (
-        f"result=$({VERIFIER} stage {IDENTITY} --destination pypi-upload) "
+        f'result=$({VERIFIER} stage {IDENTITY} --require-github "$REQUIRED_GITHUB" '
+        "--destination pypi-upload) "
         'has_missing=$(jq -r .has_missing <<< "$result") '
         'printf \'has_missing=%s\\n\' "$has_missing" >> "$GITHUB_OUTPUT"'
     )
@@ -298,6 +342,8 @@ def test_release_prerequisites_and_partial_recovery_are_documented() -> None:
     assert "Re-run failed jobs" in guide and "one day" in guide
     assert "GitHub only" in guide and "PyPI only" in guide
     assert "new version" in guide and "SHA-256" in guide
+    assert "--clobber" not in guide and "in-flight" in guide
+    assert "stage-github" in guide and "verify-github" in guide
 
 
 def release_step(name: str) -> str:
@@ -312,6 +358,7 @@ def test_release_workflow_binds_the_selected_tag_before_running_project_code() -
     release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
     assert 'on:\n  push:\n    tags:\n      - "v*.*.*"\n  workflow_dispatch:' in release
     assert "pull_request" not in release
+    assert "run-name: Release ${{ inputs.tag_name || github.ref_name }}" in release
     assert "group: release-${{ inputs.tag_name || github.ref_name }}" in release
     assert "cancel-in-progress: false" in release
     assert (
@@ -641,9 +688,7 @@ def test_history_prepare_cannot_publish_or_rebuild_retained_files(
     )
     assert sum(j.count("actions/attest-build-provenance@") for j in running) == int(rebuild)
     assert "    if: needs.route.outputs.operation == 'normal'\n" in jobs["build"]
-    for job in ("publish", "pypi-publish"):
-        assert "    needs: [build, provenance]\n" in jobs[job]
-        assert "    if:" not in re.split("    steps:", jobs[job])[0]
+    assert "    if: needs.route.outputs.operation == 'publish-history'\n" in jobs["history-verify"]
     proof = jobs["history-provenance"]
     assert "needs: [route, history-prepare]" in proof
     assert "if: needs.route.outputs.mode == 'rebuild'" in proof
@@ -654,3 +699,138 @@ def test_history_prepare_cannot_publish_or_rebuild_retained_files(
     assert "needs: history-prepare" in jobs["history-receipt"]
     assert "needs.history-prepare.outputs.manifest_id" in jobs["history-receipt"]
     assert "needs.history-prepare.outputs.manifest_sha256" in jobs["history-receipt"]
+
+
+def test_history_publish_rechecks_identity_and_never_clobbers(
+    tmp_path: Path, release_repo: Path
+) -> None:
+    tag = "v0.5.0"
+    request = {"OPERATION": "publish-history", "PREPARE_RUN_ID": "43", "MANIFEST_SHA256": "a" * 64}
+    event = run_release_event(release_repo, tmp_path / "output", tag, **request)
+    assert event and event["operation"] == "publish-history" and event["mode"] == "rebuild"
+    job = release_jobs()["publish"]
+    assert "--clobber" not in job and "gh release view" not in job
+    script = release_step("Create or update GitHub Release")
+    # The mock endpoint stores asset IDs as inodes. A lost response after writing
+    # the wheel must leave that exact asset in place on every subsequent dispatch.
+    files = packages(tag[1:])
+    hashes = {name: hashlib.sha256(payload).hexdigest() for name, payload in files.items()}
+    wheel, sdist = sorted(files)
+    server = tmp_path / "release"
+    endpoint = """
+    gh() {
+      [[ "$1" == release && "$3" == "$TAG_NAME" ]]
+      case "$2" in
+        create) mkdir "$SERVER" ;;
+        upload)
+          shift 3
+          for asset in "$@"; do
+            ln "$asset" "$SERVER/"
+            if [[ "$asset" == *.whl ]]; then return 124; fi
+          done ;;
+        *) return 2 ;;
+      esac
+    }
+    jq() {
+      python3 -I -c 'import sys,json; print(str(json.loads(input())[sys.argv[1]]).lower())' "${2#.}"
+    }
+    """
+    transport = """
+import hashlib, os, sys
+from pathlib import Path
+sys.path.insert(0, os.environ["CONTROL"])
+from scripts import verify_pypi_distributions as verifier
+server = Path(os.environ["SERVER"])
+def read(repo, tag, **kwargs):
+    if not server.exists():
+        return None
+    return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in server.iterdir()}
+verifier.fetch_github = read
+raise SystemExit(verifier.main(lookup=lambda version: None))
+"""
+    for attempt in range(3):
+        root = tmp_path / str(attempt)
+        (root / "dist").mkdir(parents=True)
+        for name, data in files.items():
+            (root / "dist" / name).write_bytes(data)
+        result = subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", endpoint + script],
+            cwd=root,
+            env={
+                "PATH": os.environ["PATH"],
+                "CONTROL": str(ROOT),
+                "SERVER": str(server),
+                "TAG_NAME": tag,
+                "GITHUB_REPOSITORY": "Dingxingdi/agent-search-gateway",
+                "EXPECTED_VERSION": tag[1:],
+                "EXPECTED_MANIFEST": json.dumps(hashes),
+                "PYPI_VERIFIER_SOURCE": transport,
+            },
+            text=True,
+            capture_output=True,
+        )
+        assert result.returncode == (124 if not attempt else 0), result.stderr
+        if not attempt:
+            asset_id = (server / wheel).stat().st_ino
+            assert not (server / sdist).exists()
+        else:
+            assert (server / wheel).stat().st_ino == asset_id
+            assert {p.name: p.read_bytes() for p in server.iterdir()} == files
+
+
+def test_publish_history_uses_a_fresh_read_only_verification_job() -> None:
+    jobs = release_jobs()
+    assert "history-verify" in jobs, "publication requires an independent receipt check"
+    job = jobs["history-verify"]
+    assert "    needs: route\n" in job
+    assert "    if: needs.route.outputs.operation == 'publish-history'\n" in job
+    assert job.count("actions/checkout@") == 1
+    assert (
+        "ref: refs/heads/main\n          fetch-depth: 0\n          persist-credentials: false"
+        in job
+    )
+    assert "PREPARE_RUN_ID: ${{ inputs.prepare_run_id }}" in job
+    assert "MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}" in job
+    assert "ASG_RELEASE_TRANSITION: ${{ vars.ASG_RELEASE_TRANSITION }}" in job
+    assert "target_commit" not in job and "uv " not in job
+    assert "GH_TOKEN: ${{ github.token }}" in job
+    assert job.count("run:") == 1
+    assert job.index("scripts.release_migration.preparation delivery") < job.index(
+        "actions/upload-artifact@"
+    )
+    assert "path: delivery/dist/\n          if-no-files-found: error" in job
+    for name in ("version", "manifest", "release_id"):
+        assert f"{name}: ${{{{ steps.checked.outputs.{name} }}}}" in job
+    assert "artifact_id: ${{ steps.delivery.outputs.artifact-id }}" in job
+    receipt = jobs["history-receipt"]
+    assert (
+        "Verified pair ${{ needs.history-prepare.outputs.artifact_id }} "
+        "${{ needs.history-prepare.outputs.artifact_sha256 }}" in receipt
+    )
+
+
+def test_publishers_require_one_verified_path_and_skip_retained_github_writes() -> None:
+    jobs = release_jobs()
+    common = "!cancelled() && needs.route.result == 'success' && "
+    normal = (
+        "needs.route.outputs.operation == 'normal' && needs.build.result == 'success' && "
+        "needs.provenance.result == 'success' && needs.history-verify.result == 'skipped'"
+    )
+    history = (
+        "needs.route.outputs.operation == 'publish-history' && github.run_attempt == 1 && "
+        "needs.build.result == 'skipped' && needs.provenance.result == 'skipped' && "
+        "needs.history-verify.result == 'success'"
+    )
+
+    def condition(name: str) -> str:
+        job = jobs[name]
+        return " ".join(job.partition("    if: >-")[2].partition("    runs-on:")[0].split())
+
+    assert condition("publish") == (
+        f"{common}(({normal}) || ({history} && needs.route.outputs.mode == 'rebuild'))"
+    )
+    assert condition("pypi-publish") == (
+        f"{common}(({normal} && needs.publish.result == 'success') || ({history} && "
+        "((needs.route.outputs.mode == 'rebuild' && needs.publish.result == 'success') || "
+        "(needs.route.outputs.mode == 'retain' && needs.publish.result == 'skipped'))))"
+    )

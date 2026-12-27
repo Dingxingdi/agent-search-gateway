@@ -411,7 +411,12 @@ def _check_catalog(
 
 
 def fetch_github(
-    repository: str, tag: str, *, preflight: bool = False, token: str | None = None
+    repository: str,
+    tag: str,
+    *,
+    preflight: bool = False,
+    token: str | None = None,
+    required_id: str | None = None,
 ) -> dict[str, str] | None:
     """Check public assets. Writes also need an authenticated inventory including drafts."""
     allowed = _filenames(package_version(tag))
@@ -461,6 +466,7 @@ def fetch_github(
         or release.get("draft") is not False
         or type(release_id) is not int
         or release_id <= 0
+        or (required_id is not None and required_id != str(release_id))
     ):
         raise ValueError("invalid GitHub release identity")
 
@@ -518,12 +524,18 @@ def main(
     parser.add_argument("--expected-version")
     parser.add_argument("--manifest")
     parser.add_argument("--destination", type=Path)
+    parser.add_argument("--require-github")
 
     failure = "invalid verifier arguments"
     try:
         args = parser.parse_args(argv)
         version = package_version(args.tag)
         staging = args.mode in ("stage", "stage-github")
+        required = args.require_github
+        if required is not None and (
+            args.mode != "stage" or not re.fullmatch("complete|[1-9][0-9]*", required)
+        ):
+            raise ValueError(failure)
         if staging != (args.destination is not None):
             raise ValueError(failure)
 
@@ -549,10 +561,14 @@ def main(
                 args.repository,
                 args.tag,
                 preflight=args.mode == "preflight",
+                required_id=None if required == "complete" else required,
                 token=os.getenv("GH_TOKEN", "") if args.mode == "stage-github" else None,
             )
             failure = "incompatible GitHub distributions"
             github_missing = missing_distributions(expected, published)
+            if required is not None and github_missing:
+                failure = "incomplete GitHub release"
+                raise ValueError(failure)
 
         if args.mode != "verify-github":
             failure = "PyPI lookup failed"

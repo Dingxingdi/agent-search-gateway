@@ -1,4 +1,5 @@
 name: release
+run-name: Release ${{ inputs.tag_name || github.ref_name }}
 
 on:
   push:
@@ -449,7 +450,12 @@ env:
 
 
     def fetch_github(
-        repository: str, tag: str, *, preflight: bool = False, token: str | None = None
+        repository: str,
+        tag: str,
+        *,
+        preflight: bool = False,
+        token: str | None = None,
+        required_id: str | None = None,
     ) -> dict[str, str] | None:
         """Check public assets. Writes also need an authenticated inventory including drafts."""
         allowed = _filenames(package_version(tag))
@@ -499,6 +505,7 @@ env:
             or release.get("draft") is not False
             or type(release_id) is not int
             or release_id <= 0
+            or (required_id is not None and required_id != str(release_id))
         ):
             raise ValueError("invalid GitHub release identity")
 
@@ -556,12 +563,18 @@ env:
         parser.add_argument("--expected-version")
         parser.add_argument("--manifest")
         parser.add_argument("--destination", type=Path)
+        parser.add_argument("--require-github")
 
         failure = "invalid verifier arguments"
         try:
             args = parser.parse_args(argv)
             version = package_version(args.tag)
             staging = args.mode in ("stage", "stage-github")
+            required = args.require_github
+            if required is not None and (
+                args.mode != "stage" or not re.fullmatch("complete|[1-9][0-9]*", required)
+            ):
+                raise ValueError(failure)
             if staging != (args.destination is not None):
                 raise ValueError(failure)
 
@@ -587,10 +600,14 @@ env:
                     args.repository,
                     args.tag,
                     preflight=args.mode == "preflight",
+                    required_id=None if required == "complete" else required,
                     token=os.getenv("GH_TOKEN", "") if args.mode == "stage-github" else None,
                 )
                 failure = "incompatible GitHub distributions"
                 github_missing = missing_distributions(expected, published)
+                if required is not None and github_missing:
+                    failure = "incomplete GitHub release"
+                    raise ValueError(failure)
 
             if args.mode != "verify-github":
                 failure = "PyPI lookup failed"
@@ -721,6 +738,7 @@ jobs:
       actions: read
     outputs:
       artifact_id: ${{ steps.pair.outputs.artifact-id }}
+      artifact_sha256: ${{ steps.pair.outputs.artifact-digest }}
       manifest_id: ${{ steps.manifest.outputs.artifact-id }}
       manifest_sha256: ${{ steps.seal.outputs.sha256 }}
       hashes: ${{ steps.seal.outputs.hashes }}
@@ -780,7 +798,7 @@ jobs:
     timeout-minutes: 5
     permissions: {}
     steps:
-      - name: Record the preparation receipt
+      - name: Verified pair ${{ needs.history-prepare.outputs.artifact_id }} ${{ needs.history-prepare.outputs.artifact_sha256 }}
         run: echo 'Check the receipt and attestations before dispatching publication.'
 
   history-provenance:
@@ -812,6 +830,48 @@ jobs:
         with:
           subject-path: "dist/*"
 
+  history-verify:
+    name: Verify archived historical publication
+    needs: route
+    if: needs.route.outputs.operation == 'publish-history'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    outputs:
+      version: ${{ steps.checked.outputs.version }}
+      manifest: ${{ steps.checked.outputs.manifest }}
+      release_id: ${{ steps.checked.outputs.release_id }}
+      artifact_id: ${{ steps.delivery.outputs.artifact-id }}
+    steps:
+      - name: Check out current release controls
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the approved receipt, signatures and current target
+        id: checked
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ inputs.tag_name }}
+          OPERATION: ${{ inputs.operation }}
+          PREPARE_RUN_ID: ${{ inputs.prepare_run_id }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+          ASG_RELEASE_TRANSITION: ${{ vars.ASG_RELEASE_TRANSITION }}
+          PUSH_DELETED: ${{ github.event.deleted }}
+        run: python3 -m scripts.release_migration.preparation delivery >> "$GITHUB_OUTPUT"
+      - name: Pass only the two verified distributions to the current run
+        id: delivery
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: delivery-${{ github.run_id }}
+          path: delivery/dist/
+          if-no-files-found: error
+          retention-days: 1
+
   build:
     needs: route
     if: needs.route.outputs.operation == 'normal'
@@ -823,6 +883,7 @@ jobs:
     outputs:
       version: ${{ steps.identity.outputs.version }}
       tag_commit: ${{ steps.checkout_commit.outputs.tag_commit }}
+      artifact_id: ${{ steps.distributions.outputs.artifact-id }}
       manifest: ${{ steps.identity.outputs.manifest }}
     env:
       TAG_NAME: ${{ inputs.tag_name || github.ref_name }}
@@ -890,6 +951,7 @@ jobs:
           manifest=$(jq -c .manifest <<< "$result")
           printf 'version=%s\nmanifest=%s\n' "$version" "$manifest" >> "$GITHUB_OUTPUT"
       - name: Upload verified distributions
+        id: distributions
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: distributions
@@ -910,8 +972,17 @@ jobs:
       - name: Download verified distributions
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: distributions
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
           path: dist/
+      - name: Verify the exact pair before attestation
+        env:
+          TAG_NAME: ${{ inputs.tag_name || github.ref_name }}
+          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
+          EXPECTED_MANIFEST: ${{ needs.build.outputs.manifest }}
+        run: |
+          python3 -I -c "$PYPI_VERIFIER_SOURCE" preflight --tag "$TAG_NAME" --directory dist \
+            --expected-version "$EXPECTED_VERSION" --repository "$GITHUB_REPOSITORY" --manifest "$EXPECTED_MANIFEST"
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -919,58 +990,83 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [build, provenance]
+    needs: [route, build, provenance, history-verify]
+    if: >-
+      !cancelled() && needs.route.result == 'success' &&
+      ((needs.route.outputs.operation == 'normal' && needs.build.result == 'success' &&
+      needs.provenance.result == 'success' && needs.history-verify.result == 'skipped') ||
+      (needs.route.outputs.operation == 'publish-history' && github.run_attempt == 1 &&
+      needs.build.result == 'skipped' && needs.provenance.result == 'skipped' &&
+      needs.history-verify.result == 'success' && needs.route.outputs.mode == 'rebuild'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write # required to create the GitHub Release and upload assets
     env:
       TAG_NAME: ${{ inputs.tag_name || github.ref_name }}
-      EXPECTED_VERSION: ${{ needs.build.outputs.version }}
-      EXPECTED_MANIFEST: ${{ needs.build.outputs.manifest }}
+      EXPECTED_VERSION: ${{ needs.build.outputs.version || needs.history-verify.outputs.version }}
+      EXPECTED_MANIFEST: ${{ needs.build.outputs.manifest || needs.history-verify.outputs.manifest }}
     steps:
       - name: Download attested distributions
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: distributions
+          artifact-ids: ${{ needs.build.outputs.artifact_id || needs.history-verify.outputs.artifact_id }}
+          merge-multiple: true
           path: dist/
-      - name: Recheck distribution identity against GitHub and PyPI
-        shell: bash
-        run: |
-          python3 -I -c "$PYPI_VERIFIER_SOURCE" preflight --tag "$TAG_NAME" --directory dist \
-            --expected-version "$EXPECTED_VERSION" --repository "$GITHUB_REPOSITORY" --manifest "$EXPECTED_MANIFEST"
       - name: Create or update GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" dist/* --clobber
-          else
+          set -eu
+          result=$(python3 -I -c "$PYPI_VERIFIER_SOURCE" stage-github --tag "$TAG_NAME" --directory dist \
+            --expected-version "$EXPECTED_VERSION" --repository "$GITHUB_REPOSITORY" --manifest "$EXPECTED_MANIFEST" \
+            --destination github-upload)
+          create=$(jq -r .release_missing <<< "$result")
+          upload=$(jq -r .has_missing <<< "$result")
+          if [[ "$create" == true ]]; then
             release_args=(--generate-notes --title "$TAG_NAME" --verify-tag)
             if [[ "$TAG_NAME" == *-* ]]; then
               release_args+=(--prerelease)
             fi
-            gh release create "$TAG_NAME" dist/* "${release_args[@]}"
+            gh release create "$TAG_NAME" "${release_args[@]}"
           fi
+          if [[ "$upload" == true ]]; then
+            gh release upload "$TAG_NAME" github-upload/*
+          fi
+          python3 -I -c "$PYPI_VERIFIER_SOURCE" verify-github --tag "$TAG_NAME" --directory dist \
+            --expected-version "$EXPECTED_VERSION" --repository "$GITHUB_REPOSITORY" --manifest "$EXPECTED_MANIFEST"
 
   pypi-publish:
     name: Publish to PyPI
-    needs: [build, provenance]
+    needs: [route, build, provenance, history-verify, publish]
+    if: >-
+      !cancelled() && needs.route.result == 'success' &&
+      ((needs.route.outputs.operation == 'normal' && needs.build.result == 'success' &&
+      needs.provenance.result == 'success' && needs.history-verify.result == 'skipped' &&
+      needs.publish.result == 'success') ||
+      (needs.route.outputs.operation == 'publish-history' && github.run_attempt == 1 &&
+      needs.build.result == 'skipped' && needs.provenance.result == 'skipped' &&
+      needs.history-verify.result == 'success' &&
+      ((needs.route.outputs.mode == 'rebuild' && needs.publish.result == 'success') ||
+      (needs.route.outputs.mode == 'retain' && needs.publish.result == 'skipped'))))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: pypi
     permissions:
       id-token: write # PyPI Trusted Publishing and distribution attestations
     env:
+      REQUIRED_GITHUB: ${{ needs.build.outputs.artifact_id && 'complete' || needs.history-verify.outputs.release_id }}
       TAG_NAME: ${{ inputs.tag_name || github.ref_name }}
-      EXPECTED_VERSION: ${{ needs.build.outputs.version }}
-      EXPECTED_MANIFEST: ${{ needs.build.outputs.manifest }}
+      EXPECTED_VERSION: ${{ needs.build.outputs.version || needs.history-verify.outputs.version }}
+      EXPECTED_MANIFEST: ${{ needs.build.outputs.manifest || needs.history-verify.outputs.manifest }}
     steps:
       - name: Download attested distributions
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: distributions
+          artifact-ids: ${{ needs.build.outputs.artifact_id || needs.history-verify.outputs.artifact_id }}
+          merge-multiple: true
           path: dist/
       - name: Recheck GitHub and PyPI and stage only missing distributions
         id: stage
@@ -978,7 +1074,7 @@ jobs:
         run: |
           result=$(python3 -I -c "$PYPI_VERIFIER_SOURCE" stage --tag "$TAG_NAME" --directory dist \
             --expected-version "$EXPECTED_VERSION" --repository "$GITHUB_REPOSITORY" --manifest "$EXPECTED_MANIFEST" \
-            --destination pypi-upload)
+            --require-github "$REQUIRED_GITHUB" --destination pypi-upload)
           has_missing=$(jq -r .has_missing <<< "$result")
           printf 'has_missing=%s\n' "$has_missing" >> "$GITHUB_OUTPUT"
       - name: Upload missing distributions through Trusted Publishing
