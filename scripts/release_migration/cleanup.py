@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from xml.etree import ElementTree
 
-from . import acceptance, history, ledger, manifest, preparation, snapshot
+from . import acceptance, history, ledger, manifest, preparation, protection, snapshot
 from .ledger import Fact, Intent, Ledger, fingerprint
 from .manifest import Row
 from .snapshot import Record, Remote
@@ -417,3 +417,27 @@ def issue_release(
         result = journal.issue(item, read, once, ledger.Access(writer=True, owner=True))
         if not sent or result.state != "verified":
             raise Blocked(f"read-back/release/{item.tag}")
+
+
+@contextmanager
+def tag_window(
+    root: Path,
+    operator: protection.Operator,
+    recovery: protection.Recovery,
+    *,
+    remote: Remote,
+    seconds: int = 60,
+) -> Iterator[protection.Window]:
+    """Constrain a supervised administrator session to the remaining approved tags."""
+    journal = Ledger(root)
+    with journal._writer():
+        plan = _inspect(root, remote, journal)
+        if plan.remaining["release"] or not plan.remaining["git"]:
+            raise Blocked("verify-remaining-tags")
+        with (
+            _checking("restore-or-escalate"),
+            protection._window(
+                journal, tuple(plan.remaining["git"]), operator, recovery, seconds
+            ) as session,
+        ):
+            yield session

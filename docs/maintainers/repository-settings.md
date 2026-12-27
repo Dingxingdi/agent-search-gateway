@@ -90,6 +90,14 @@ Only dispatch `prepare-history` and `publish-history` from protected `main`. Res
 
 For retained historical releases, confirm the fixed `Inspect retained release catalog` job can see drafts. This job uses `contents: write` only for draft visibility. It must perform only authenticated GET requests with the embedded verifier, without checkout or other actions. Confirm no new same-tag draft exists at approval time. The separate `pypi` job still has only `id-token: write` and rechecks the public tag and asset identities after approval.
 
+### Temporary tag deletion during historical cleanup
+
+Follow [rollout step E](20261227-release-and-instance-rollout.md) only after the old Release IDs are verified absent. Before pinning protection, check that the live policy can express the exception. The supported change adds the independently verified repository administrator role only to active, repository-owned, deletion-only rulesets with no other bypass actors. Their literal `refs/tags/...` includes must partition the remaining old tags exactly, with no excludes. One rule per tag permits any partial restart. A rule that also covers completed tags blocks that restart. Keep separate creation and update controls, parent rules and branch protection unchanged. An overlapping deletion restriction or an unsupported scope stops cleanup. Never disable a ruleset or grant a broad bypass to make the check pass.
+
+Use `cleanup.tag_window` only with an authorized operator and an independently authorized, tested recovery service. Both adapters must read complete, current rules including inherited rules in the same projection as `ledger.rules_fingerprint`, supply the live revision and verify the administrator role ID on site. Require bounded, conditional writes that reject stale revisions and fence late grants after disconnection or expiry. Pass a spawnable recovery adapter that can reconnect independently without storing credentials in the migration directory. Without those capabilities, keep the tags protected and report the blocker.
+
+Before the grant, rehearse recovery in isolation. Confirm the separate observer reads the sealed intent and inverse in `rules/<run>/` and can revoke the exception while the writer is unavailable. Verify the actual effective read-back and restoration receipt against the original protection. Any discrepancy requires immediate administrator review before further writes.
+
 ### Activate PyPI Trusted Publishing
 
 Complete these steps **before the first release tag push or manual publishing run** with this workflow. The repository changes alone do not configure the accounts.
