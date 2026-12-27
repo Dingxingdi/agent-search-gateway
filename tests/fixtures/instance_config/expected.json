@@ -1,0 +1,70 @@
+{
+  "rows": [
+    ["tavily", 0, "fast", "web", true, null, "search", null, {"search_depth": "basic"}],
+    ["tavily", 1, "deep", "web", true, null, "search", null, {"search_depth": "advanced"}],
+    ["tavily", 2, "basic", "fetch", true, null, "extract", null, {"extract_depth": "basic"}],
+    ["tavily", 3, "advanced", "fetch", true, null, "extract", null, {"extract_depth": "advanced"}],
+    ["valyu", 0, "general", "web", true, null, "search", null, {}],
+    ["valyu", 1, "papers", "academic", true, null, "search", null, {}],
+    ["jina", 0, "reader", "fetch", true, null, "reader", null, {}],
+    ["openai_main", 0, "papers", "academic", true, "openai", "chat_completions", "local_model", {}],
+    ["openai_main", 1, "processor", "processing", true, "openai", "chat_completions", "local_model", {}],
+    ["antigravity", 0, "general", "web", true, null, null, null, {}],
+    ["antigravity", 1, "standby", "web", false, null, null, null, {}]
+  ],
+  "fetch_order": [["tavily", "basic"], ["jina", "reader"], ["tavily", "advanced"]],
+  "processing_pools": {
+    "public_pool": {"keys": [["openai_main", "processor"]], "strategy": "round_robin"},
+    "judge": {"keys": [], "strategy": "round_robin"},
+    "content_clean": {"keys": [], "strategy": "round_robin"},
+    "safety": {"keys": [], "strategy": "round_robin"},
+    "focus_summary": {"keys": [], "strategy": "round_robin"}
+  },
+  "status": [
+    ["tavily", "fast", {"interface": "web", "endpoint": "search"}],
+    ["tavily", "deep", {"interface": "web", "endpoint": "search"}],
+    ["tavily", "basic", {"interface": "fetch", "endpoint": "extract"}],
+    ["tavily", "advanced", {"interface": "fetch", "endpoint": "extract"}],
+    ["valyu", "general", {"interface": "web", "endpoint": "search"}],
+    ["valyu", "papers", {"interface": "academic", "endpoint": "search"}],
+    ["jina", "reader", {"interface": "fetch", "endpoint": "reader"}],
+    ["openai_main", "papers", {"interface": "academic", "model": "local_model"}],
+    ["antigravity", "general", {"interface": "web"}]
+  ],
+  "search": {
+    "all": [
+      [0, "tavily", "fast", {"search_depth": "basic"}],
+      [1, "tavily", "deep", {"search_depth": "advanced"}],
+      [2, "valyu", "general", {}],
+      [3, "valyu", "papers", {}],
+      [4, "openai_main", "papers", {"model": "local_model"}],
+      [5, "antigravity", "general", {}]
+    ],
+    "tavily": [
+      [0, "tavily", "fast", {"search_depth": "basic"}],
+      [1, "tavily", "deep", {"search_depth": "advanced"}]
+    ],
+    "exact": [
+      [0, "tavily", "deep", {"search_depth": "advanced", "max_results": 5}],
+      [1, "valyu", "papers", {}]
+    ],
+    "include_others": [
+      [0, "tavily", "deep", {"search_depth": "advanced", "max_results": 5}],
+      [1, "valyu", "papers", {}],
+      [2, "openai_main", "papers", {"model": "local_model"}],
+      [3, "antigravity", "general", {}]
+    ]
+  },
+  "fetch_and_processing": [
+    ["fetch", "tavily", "basic", {"extract_depth": "basic", "format": "markdown"}],
+    ["judge", "openai_main", "processor", {"model": "local_model"}],
+    ["fetch", "jina", "reader", {}],
+    ["judge", "openai_main", "processor", {"model": "local_model"}],
+    ["fetch", "tavily", "advanced", {"extract_depth": "advanced", "format": "text"}],
+    ["judge", "openai_main", "processor", {"model": "local_model"}],
+    ["content_clean", "openai_main", "processor", {"model": "local_model"}],
+    ["safety", "openai_main", "processor", {"model": "local_model"}],
+    ["focus_summary", "openai_main", "processor", {"model": "local_model"}]
+  ],
+  "ready_reuse": []
+}

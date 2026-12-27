@@ -1,15 +1,127 @@
+import json
+import tomllib
+from contextlib import aclosing
+from pathlib import Path
+
 import pytest
 
+from agent_search_gateway.config.connections import bind_connections
 from agent_search_gateway.config.declarations import parse_instance_tables
-from agent_search_gateway.config.references import resolve_fetch_order
+from agent_search_gateway.config.loader import load_toml, resolve_retry_policy
+from agent_search_gateway.config.references import resolve_fetch_order, resolve_processing_pools
+from agent_search_gateway.config.resolve import ResolvedConfig
 from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.requests import parse_search_request
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.providers.native.registry import builtin_definitions
-from tests.support.instance_config import declare, fetch_order
+from agent_search_gateway.runtime.bindings import build_bindings
+from agent_search_gateway.runtime.inventory import public_inventory
+from agent_search_gateway.search.plan import AgentCall, LLMCall, SearchCall, prepare_plan
+from tests.support.instance_config import EXAMPLE_ENV, declare, fetch_order
+from tests.support.instance_gateway import CountingAsyncClient
 
+FIXTURES = Path(__file__).parents[1] / "fixtures" / "instance_config"
 BASIC = InstanceKey("tavily", "basic")
 ADVANCED = InstanceKey("tavily", "advanced")
 READER = InstanceKey("jina", "reader")
+
+
+def _unified_config() -> ResolvedConfig:
+    data = load_toml(FIXTURES / "unified.toml")
+    catalog = builtin_definitions()
+    declarations = parse_instance_tables(data, catalog)
+    return ResolvedConfig(
+        providers=bind_connections(data, declarations, catalog, EXAMPLE_ENV),
+        fetch_order=resolve_fetch_order(data, declarations, catalog),
+        fetch_llm=resolve_processing_pools(data, declarations),
+        retry=resolve_retry_policy(data),
+    )
+
+
+def _planned_search(call: SearchCall) -> list[object]:
+    options: dict[str, object]
+    if isinstance(call, LLMCall):
+        options = {"model": call.invocation.model, **call.invocation.extra_body}
+    elif isinstance(call, AgentCall):
+        options = {} if call.invocation.model is None else {"model": call.invocation.model}
+    else:
+        options = call.binding.options.values if call.binding.options else {}
+    return [call.position, call.key.provider, call.key.instance, options]
+
+
+def test_legacy_agent_without_a_switch_would_now_be_enabled() -> None:
+    legacy = tomllib.loads((FIXTURES / "legacy.toml").read_text(encoding="utf-8"))
+    standby = legacy["providers"]["antigravity"]["instances"][-1]
+    assert standby == {"name": "standby", "interface": "web"}
+    data = {"providers": {"antigravity": {"instances": [standby]}}}
+    (provider,) = parse_instance_tables(data, builtin_definitions())
+    assert provider.instances[0].enabled is True
+
+
+async def test_unified_rows_preserve_baseline_keys_options_and_expansion() -> None:
+    # Frozen from 19d01878b82f01f9b7b0af30f4222c50a4719970 using legacy.toml.
+    expected = json.loads((FIXTURES / "expected.json").read_text(encoding="utf-8"))
+    config = _unified_config()
+    selected = {
+        "tavily": [{"instance": "deep", "extra_body": {"max_results": 5}}],
+        "valyu": [{"instance": "papers"}],
+    }
+    searches: dict[str, dict[str, object]] = {
+        "all": {},
+        "tavily": {"providers": {"tavily": [{}]}},
+        "exact": {"providers": selected},
+        "include_others": {"providers": selected, "include_others": True},
+    }
+    async with aclosing(
+        await build_bindings(config, http_client_factory=CountingAsyncClient)
+    ) as bindings:
+        for label, selection in searches.items():
+            request = parse_search_request(
+                {
+                    "question": "Methods for evaluating retrieval?",
+                    "keywords": ["retrieval", "evaluation"],
+                    **selection,
+                }
+            )
+            plan = prepare_plan(request, bindings.search_view)
+            assert [_planned_search(call) for call in plan.calls] == expected["search"][label]
+            assert not plan.skipped
+        assert [
+            [p.name, i.name, i.fields()]
+            for p in public_inventory(bindings.directory)
+            for i in p.instances
+        ] == expected["status"]
+
+    assert [
+        [
+            i.key.provider,
+            i.order,
+            i.key.instance,
+            i.interface,
+            i.enabled,
+            i.protocol,
+            i.endpoint,
+            i.model,
+            i.defaults,
+        ]
+        for p in config.providers
+        for i in p.instances
+    ] == expected["rows"]
+    assert [[k.provider, k.instance] for k in config.fetch_order] == expected["fetch_order"]
+    pools = config.fetch_llm
+    assert {
+        name: {
+            "keys": [[k.provider, k.instance] for k in pool.keys],
+            "strategy": pool.provider_strategy,
+        }
+        for name, pool in (
+            ("public_pool", pools.public_pool),
+            ("judge", pools.judge),
+            ("content_clean", pools.content_clean),
+            ("safety", pools.safety),
+            ("focus_summary", pools.focus_summary),
+        )
+    } == expected["processing_pools"]
 
 
 def test_explicit_fetch_rows_only_expand_enabled_fetch_instances() -> None:
