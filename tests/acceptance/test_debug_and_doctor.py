@@ -452,11 +452,18 @@ async def _close_diagnostic_listener(
         await server.wait_closed()
 
 
+_LIVE_WITHOUT_INVENTORY = (
+    "[ok] daemon running\n[info] provider list unavailable\n"
+    "Check that CLI, MCP server and daemon versions match. "
+    "Check which Agent instances are enabled before restarting the daemon.\n"
+)
+
+
 @pytest.mark.parametrize(
     ("entry_type", "expected_code", "expected_output"),
     [
         ("missing", 1, "[info] daemon not running\n"),
-        ("live", 0, "[ok] daemon running\n[info] provider list unavailable\n"),
+        ("live", 0, _LIVE_WITHOUT_INVENTORY),
         ("stale", 1, "[fail] daemon socket is stale or refusing connections: {path}\n"),
         ("regular", 1, "[fail] daemon socket path is not a Unix socket: {path}\n"),
         ("directory", 1, "[fail] daemon socket path is not a Unix socket: {path}\n"),
@@ -739,7 +746,7 @@ async def test_status_is_independent_of_invalid_configuration(
 
         assert (status_code, status_stdout.getvalue(), status_stderr.getvalue()) == (
             0,
-            "[ok] daemon running\n[info] provider list unavailable\n",
+            _LIVE_WITHOUT_INVENTORY,
             "",
         )
         await asyncio.wait_for(disconnected.wait(), timeout=1.0)
@@ -880,7 +887,7 @@ async def test_status_is_independent_of_open_websearch_health_failure(
 
         assert (status_code, status_stdout.getvalue(), status_stderr.getvalue()) == (
             0,
-            "[ok] daemon running\n[info] provider list unavailable\n",
+            _LIVE_WITHOUT_INVENTORY,
             "",
         )
         await asyncio.wait_for(disconnected.wait(), timeout=1.0)

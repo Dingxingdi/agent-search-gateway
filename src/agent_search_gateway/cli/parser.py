@@ -99,9 +99,14 @@ def build_parser() -> argparse.ArgumentParser:
         "Show daemon status and enabled public instances.",
         epilog=(
             "Read-only snapshot of this daemon. Takes no arguments. Makes no upstream calls.\n"
-            "After changing configuration, restart the daemon and run 'asg status' again.\n"
-            "The list does not indicate provider health or remaining quota. Copy the exact\n"
-            "provider and instance names. Type, interface, endpoint and model are descriptive."
+            "The list does not indicate provider health or remaining quota.\n"
+            "Copy exact, case-sensitive provider and instance names. Use web or academic\n"
+            "instances for Search. Omitting instance may trigger multiple paid calls.\n"
+            "Use fetch instances only for Fetch options, which cannot change priority.\n"
+            "Type, interface, protocol, endpoint and model are display fields only.\n"
+            "Check older Agent settings before restart. Instances now default to enabled.\n"
+            "Set enabled = false to keep an instance off. After changes, restart the daemon\n"
+            "and run 'asg status' again."
         ),
     )
 
@@ -152,7 +157,7 @@ relying on incomplete snippets or unverified generated results.""",
             "for this call, merged over the instance defaults). "
             "Omit instance, e.g. {}, to select all enabled search instances of that provider. "
             "Every target must accept the override before any call runs. "
-            "Type, interface, endpoint and model are display fields only."
+            "Type, interface, protocol, endpoint and model are display fields only."
         ),
     )
     search.add_argument(
@@ -169,7 +174,7 @@ relying on incomplete snippets or unverified generated results.""",
         "fetch",
         "Read an HTTP(S) URL directly. Print the accepted text or a focused summary.",
         details="""Use 'asg status' for exact provider and instance names with interface fetch.
-Names are case-sensitive. Type, endpoint and model describe the instance.
+Names are case-sensitive. Type, protocol, endpoint and model describe the instance.
 Options do not force a request. An earlier candidate may succeed, cached content
 can be reused for the URL, and requests with the same URL and focus may share
 in-flight work even with different options. An explicit unavailable message means

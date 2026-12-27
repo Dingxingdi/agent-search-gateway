@@ -215,6 +215,8 @@ async def test_status_invalid_path_preserves_entry(
     "payload",
     [
         '{"running":true,"providers":{"private-marker":["web"]}}',
+        '{"running":true,"providers":{"private-marker":{"type":"llm","instances":'
+        '{"papers":{"interface":"academic","model":"old"}}}}}',
         '{"running":true,"providers":{"private-marker":{"type":"agent","instances":'
         '{"valid":{"interface":"web"},"invalid":{"interface":"processing"}}}}}',
         '{"running":true,"providers":{},"providers":{}}',
@@ -251,4 +253,8 @@ async def test_connected_with_invalid_or_timed_out_inventory_displays_no_rows(
         assert await run_status(socket_file, stdout=stdout) == 0
         await asyncio.wait_for(done.wait(), 1)
     assert request == [b'{"type":"status"}\n']
-    assert stdout.getvalue() == "[ok] daemon running\n[info] provider list unavailable\n"
+    assert stdout.getvalue() == (
+        "[ok] daemon running\n[info] provider list unavailable\n"
+        "Check that CLI, MCP server and daemon versions match. "
+        "Check which Agent instances are enabled before restarting the daemon.\n"
+    )

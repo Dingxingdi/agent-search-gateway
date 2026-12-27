@@ -167,10 +167,13 @@ _TOOLS = {
         {"type": "object", "properties": {}, "additionalProperties": False},
         "Check the local gateway without arguments. Returns JSON text with running and providers. "
         "Copy case-sensitive provider names and the keys under instances. Type, interface, "
-        "endpoint and model are display fields only. Use web and academic instances for Search "
-        "and fetch instances for Fetch options. After configuration changes, restart the daemon "
-        "and call status again. This read-only snapshot makes no upstream requests and cannot "
-        "verify provider health or remaining quota.",
+        "protocol, endpoint and model are display fields only. Use web or academic instances "
+        "for Search. Omitting instance may trigger multiple paid calls. Use fetch instances "
+        "only for Fetch options, which cannot change priority. Before restarting the daemon "
+        "after configuration changes, check older Agent settings. Instances now default to "
+        "enabled. Set enabled = false to keep an instance off. "
+        "Call status again after restart. This read-only snapshot makes no upstream requests "
+        "and cannot verify provider health or remaining quota.",
     ),
 }
 

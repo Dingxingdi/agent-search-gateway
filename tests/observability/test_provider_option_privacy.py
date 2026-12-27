@@ -77,6 +77,108 @@ def _assert_clean(value: object) -> None:
         assert "private%2Fname+%2B+value" not in value
 
 
+async def test_status_doctor_and_failed_calls_hide_connection_and_agent_details(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from io import StringIO
+
+    from agent_search_gateway.mcp.adapter import AdapterFailure, GatewayAdapter
+    from agent_search_gateway.observability import configure_debug_logging
+    from tests.acceptance.test_gateway_workflows import _filtering_cli, _running_daemon
+    from tests.support.agent_cli import write_fake_cli
+    from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+
+    paths = RuntimePaths(tmp_path / "config.toml", tmp_path / "d.sock", tmp_path / "results")
+    env = {
+        "POST_KEY": "private-post-key",
+        "SEARCH_KEY": "private-authorization",
+        "AGENT_TEST_VAR": "private-environment",
+    }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    launched = tmp_path / "launched"
+    command = write_fake_cli(
+        tmp_path,
+        f"""
+        assert "72.987s" in sys.argv
+        assert os.environ["AGENT_TEST_VAR"] == "private-environment"
+        Path({str(launched)!r}).touch()
+        sys.stderr.write("private-stderr " + os.environ["AGENT_TEST_VAR"])
+        sys.exit(1)
+        """,
+        name="private-command",
+    )
+    toml = (
+        PROCESSOR_TOML
+        + PUBLIC_POOL_TOML
+        + f"""
+    [retry]
+    max_attempts = 1
+    [providers.lookup]
+    type = "llm"
+    credentials = [{{api_key_env = "SEARCH_KEY", api_url = "https://private-address.test"}}]
+    [[providers.lookup.instances]]
+    name = "online"
+    interface = "web"
+    protocol = "openai"
+    endpoint = "chat_completions"
+    model = "public-model"
+    extra_body = {{user = "private-default"}}
+
+    [providers.antigravity]
+    command = {json.dumps(str(command))}
+    timeout_seconds = 72.987
+    pass_env = ["AGENT_TEST_VAR"]
+    [[providers.antigravity.instances]]
+    name = "local"
+    interface = "web"
+    """
+    )
+    sent: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(400, json={"error": {"message": "private-response"}})
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    log_file = tmp_path / "debug.log"
+    stderr = StringIO()
+    session = configure_debug_logging(log_file, stderr=stderr)
+    try:
+        async with quota_runtime(tmp_path, toml, env, factory) as runtime:
+            daemon = ForegroundDaemon(
+                paths, runtime_factory=lambda: runtime, debug=True, logging_session=session
+            )
+            adapter = GatewayAdapter(paths)
+            async with _running_daemon(daemon):
+                doctor = await _filtering_cli(paths, ["doctor"])
+                assert doctor[0] == 0 and "configuration valid" in doctor[1]
+                status = await _filtering_cli(paths, ["status"])
+                assert status[0] == 0 and 'protocol="openai"' in status[1]
+                snapshot = await adapter.status()
+                assert list(json.loads(snapshot)["providers"]) == ["lookup", "antigravity"]
+                assert not sent and not launched.exists()
+                with pytest.raises(AdapterFailure) as failure:
+                    await adapter.search({"question": "query"})
+                assert failure.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+                assert await adapter.status() == snapshot
+    finally:
+        session.close()
+
+    assert launched.exists()
+    (request,) = sent
+    assert request.url.host == "private-address.test"
+    assert request.headers["authorization"] == "Bearer private-authorization"
+    assert json.loads(request.content)["user"] == "private-default"
+    logs = log_file.read_text() + stderr.getvalue()
+    assert "provider_failed" in logs
+    observed = repr((doctor, status, snapshot, failure.value, logs))
+    _assert_clean(observed)
+    assert "72.987s" not in observed and "AGENT_TEST_VAR" not in observed
+
+
 async def test_selection_privacy_distinguishes_public_and_private_siblings() -> None:
     import tomllib
     from contextlib import aclosing

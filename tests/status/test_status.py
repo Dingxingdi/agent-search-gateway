@@ -64,7 +64,9 @@ _NOTE = (
         (
             SocketState.LIVE,
             None,
-            "[ok] daemon running\n[info] provider list unavailable\n",
+            "[ok] daemon running\n[info] provider list unavailable\n"
+            "Check that CLI, MCP server and daemon versions match. "
+            "Check which Agent instances are enabled before restarting the daemon.\n",
             0,
         ),
         (SocketState.MISSING, None, "[info] daemon not running\n", 1),

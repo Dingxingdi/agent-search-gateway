@@ -35,7 +35,7 @@ Run `asg status` to find the exact, case-sensitive provider and instance names. 
 
 The gateway follows provider declaration order and then request array order. JSON key order has no effect. An entry without `instance` expands to all enabled search instances of its provider, Web before Academic and in instance array order within each interface. Each gets an independent copy of its defaults. With both template Valyu searches enabled, `{"valyu":[{},{"instance":"web"}]}` requests Web, Academic and Web, with three potential charges. A single explicit `web` entry excludes Academic even with `include_others`. Incompatible inputs skip the affected calls. arXiv requires keywords, LLMs and Agents require the question, and Parallel can use a distinct question as its objective unless already supplied. There is no translation or rewriting.
 
-Enabled Linkup `search` requires `extra_body.depth` (for example `"standard"`). Enabled alphaXiv `discover_papers` requires `extra_body.difficulty`. Each enabled LLM instance needs a nonblank `model` and accepts protocol-specific `extra_body`. Antigravity accepts an optional configured model and no native options. Request-level `interface` and `model` selectors are rejected. Add a separate instance and restart to offer another model.
+Enabled Linkup `search` requires `extra_body.depth` (for example `"standard"`). Enabled alphaXiv `discover_papers` requires `extra_body.difficulty`. Each enabled LLM instance needs a nonblank `model` and accepts protocol-specific `extra_body`. Antigravity accepts an optional configured model and no native options. Search and Fetch reject `interface`, `model`, `protocol` and `endpoint` as request or selector fields. Add a separate instance and restart to offer another model.
 
 **Breaking migration in v0.22.0.** The previous family-specific CLI and MCP operations, old Fetch names, `query`, `prompt`, `scope`, flat Search `provider` and `model`, Search `options` and the `search_llm` and `search_agent` tables are rejected. See [all replacements and deployment steps](../README.md#unified-search-migration).
 
@@ -279,7 +279,7 @@ The optional `agent-search-gateway-mcp` executable uses STDIO by default (`--tra
 | `fetch(url, focus?, options?)` | Fetch an HTTP(S) URL directly, with an optional focus. |
 | `status()` | Return JSON text with `running` and a `providers` map. Each provider has a `type` and an `instances` object keyed by exact name. |
 
-For `status`, omit arguments or pass `{}`. A successful observation returns one `TextContent` with `isError=false`. Each enabled [public instance](#named-instance-example) shows its interface and, where applicable, native endpoint or configured model. Callers cannot select a Fetch provider. Use non-sensitive names and model identifiers.
+For `status`, omit arguments or pass `{}`. A successful observation returns one `TextContent` with `isError=false`. Each enabled [public instance](#named-instance-example) shows its `interface`. Native instances add `endpoint`, LLM instances add `protocol`, `endpoint` and `model`, and Agent instances add `model` only when configured. Callers cannot select a Fetch provider. Use non-sensitive names and model identifiers.
 
 A running daemon with no public interfaces returns `{"running":true,"providers":{}}`. A missing socket is a successful offline observation, `{"running":false,"providers":{}}`. Other connection failures and unavailable inventories return a safe tool error with `isError=true`. Confirmed shutdown reports `daemon_shutting_down`. See [complete tool inputs](../README.md#mcp-request-examples).
 
@@ -697,7 +697,7 @@ The two-second limit for connection establishment is followed by a separate shar
 | `TIMEOUT` | Connection establishment times out | `[fail] daemon socket did not respond in time: <path>` | 1 |
 | `OS_ERROR` | Inspection or connection raises another OS error | `[fail] unable to inspect daemon socket: <reason>` | 1 |
 
-This example shows a running daemon with two public providers.
+This example shows a running daemon with three public providers.
 
 ```text
 [ok] daemon running
@@ -705,14 +705,19 @@ Enabled public instances:
   provider="dblp" type=native instance="search_publ" interface=academic endpoint="search_publ"
   provider="decodo" type=native instance="search" interface=web endpoint="search"
   provider="decodo" type=native instance="scrape" interface=fetch endpoint="scrape"
+  provider="lookup" type=llm instance="research" interface=web protocol="openai" endpoint="responses" model="gpt-4o-mini"
 Read-only snapshot. Restart after configuration changes. This list does not indicate health or remaining quota.
 ```
 
-Status lists enabled public instances in declaration order. Copy the exact provider and instance names for Search. The type, interface, native endpoint name and configured model describe the instance. Fetch priority comes from configuration. Internal processing and OA resolution, credentials, URLs and options stay private. Choose non-sensitive aliases and model names because callers in the same trust domain can see them. A model name does not guarantee current access.
+Status lists enabled public instances in declaration order. Copy the exact, case-sensitive provider and instance names. For Search, select a `web` or `academic` instance. Omitting `instance` selects all enabled search instances of that provider and may trigger multiple paid calls. Use `fetch` names only for Fetch options. Fetch priority comes from configuration.
+
+Type, interface, protocol, endpoint and configured model are display fields only. The CLI JSON-escapes names, protocol, endpoint and model. The endpoint is the operation name, such as `responses`. Internal processing and OA resolution, credentials, URLs and options stay private. Choose non-sensitive aliases and model names because callers in the same trust domain can see them. A model name does not guarantee current access.
 
 - A valid empty list adds `Enabled public instances: (none)` after the running line.
 - A missing socket produces only `[info] daemon not running`.
-- An older peer, invalid reply, exchange timeout or confirmed shutdown after connection adds `[info] provider list unavailable` after the running line. The CLI still exits 0. The enabled instances are unknown.
+- An incompatible peer, invalid reply, exchange timeout or confirmed shutdown after connection adds `[info] provider list unavailable` after the running line and suggests checking versions and Agent settings. The CLI still exits 0. The enabled instances are unknown.
+
+Upgrade the CLI, MCP server and daemon together. Older LLM rows lack the required protocol and endpoint. Older clients can also reject the new fields. One invalid row makes the entire list unavailable. Before restarting, check every older Agent instance. An omitted `enabled` now means true. Set `enabled = false` to keep an instance off. Restart the daemon and any upgraded MCP servers, then run `asg status` or call `status` again.
 
 For a valid invocation, only `LIVE` exits 0. Every other classified state exits 1. The informational `[info]` prefix for `MISSING` still exits 1. All classified outcomes write to stdout and leave stderr empty. Unexpected internal exceptions produce only `[fail] status internal error` followed by a newline to stderr and exit code 1, without a normal status line or traceback. Cancellation and interruption propagate. Ordinary argparse usage errors for invalid syntax retain exit code 2.
 

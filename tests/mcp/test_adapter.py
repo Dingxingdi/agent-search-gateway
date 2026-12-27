@@ -284,6 +284,8 @@ async def test_protocol_error_from_unix_peer(
         if isinstance(expected, StatusRequest):
             assert caught.value.code is None
             assert caught.value.safe_message.startswith("Provider list unavailable.")
+            assert "versions match" in caught.value.safe_message
+            assert "before restarting the daemon" in caught.value.safe_message
         else:
             assert caught.value.code is ErrorCode.PROTOCOL_ERROR
         assert "fixture-secret" not in caught.value.safe_message

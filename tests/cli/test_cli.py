@@ -168,6 +168,25 @@ def test_help_examples_build_documented_requests(capsys: pytest.CaptureFixture[s
     assert extra is not None and type(extra["max_results"]) is int
 
 
+def test_status_help_explains_instance_selection_and_upgrade(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as caught:
+        build_parser().parse_args(["status", "--help"])
+    assert caught.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    for phrase in (
+        "web or academic",
+        "fetch instances",
+        "multiple paid calls",
+        "protocol, endpoint and model",
+        "Agent",
+        "enabled = false",
+        "restart",
+    ):
+        assert phrase in help_text
+
+
 def test_status_parser_accepts_standalone_command() -> None:
     parser = build_parser()
     try:
@@ -205,6 +224,29 @@ async def _invoke_selector_cli(
         build_parser().parse_args(argv), paths, client=client, stdout=stdout, stderr=stderr
     )
     return code, stdout.getvalue(), stderr.getvalue(), calls
+
+
+@pytest.mark.parametrize("field", ["model", "interface", "protocol", "endpoint"])
+async def test_cli_rejects_status_display_fields_before_socket(
+    tmp_path: Path, field: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    search = ["search", "--question", "q"]
+    fetch = ["fetch", "https://example.test/"]
+    for command in (search, fetch):
+        with pytest.raises(SystemExit) as error:
+            build_parser().parse_args([*command, f"--{field}", "private-marker"])
+        assert error.value.code == 2
+        assert "private-marker" not in capsys.readouterr().err
+
+    display = {field: "private-marker"}
+    for argv in (
+        [*search, "--providers", json.dumps({"P": [display]})],
+        [*fetch, "--options", json.dumps({"P": display})],
+        [*fetch, "--options", json.dumps({"P": {"instances": {"page": display}}})],
+    ):
+        code, stdout, stderr, calls = await _invoke_selector_cli(tmp_path, argv)
+        assert (code, stdout, calls) == (1, "", [])
+        assert "asg status" in stderr and "private-marker" not in stderr
 
 
 async def test_cli_search_forwards_terms_question_and_invocations_once(tmp_path: Path) -> None:
@@ -587,6 +629,7 @@ def test_options_help(command: str, capsys: pytest.CaptureFixture[str]) -> None:
     help_text = " ".join(capsys.readouterr().out.split())
     assert "secrets" in help_text
     assert "asg status" in help_text and "exact" in help_text
+    assert "protocol, endpoint and model" in help_text
     if command == "fetch":
         assert "--options JSON" in help_text
         assert "instances.<name>.extra_body" in help_text
@@ -1347,6 +1390,7 @@ async def test_help_example_selects_exactly_one_advertised_instance(
     status = stdout.getvalue()
     assert status.isascii() and "\x1b" not in status
     assert status.count(json.dumps(name)) == 3
+    assert f'protocol="openai" endpoint="responses" model={json.dumps(name)}' in status
     assert [line for line in status.splitlines() if 'provider="tavily"' in line] == [
         '  provider="tavily" type=native instance="fast" interface=web endpoint="search"',
         '  provider="tavily" type=native instance="deep" interface=web endpoint="search"',

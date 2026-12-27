@@ -148,6 +148,8 @@ async def test_mcp_lists_three_tools_with_nonnullable_search_fields(
                 "no upstream",
                 "quota",
                 "restart",
+                "multiple paid calls",
+                "protocol",
                 "endpoint",
                 "model",
                 "instances",
@@ -502,7 +504,11 @@ async def test_status_preserves_valid_inventory(
 
 
 _INDETERMINATE = "Unable to determine gateway status. Check the local daemon."
-_UNAVAILABLE = "Provider list unavailable. Check that the daemon is running a compatible version."
+_UNAVAILABLE = (
+    "Provider list unavailable. "
+    "Check that CLI, MCP server and daemon versions match. "
+    "Check which Agent instances are enabled before restarting the daemon."
+)
 
 
 @pytest.mark.parametrize(
@@ -555,6 +561,15 @@ async def test_status_failure_and_subsequent_fetch(
             "daemon_shutting_down: The daemon is shutting down.",
         ),
         (encode_response(SuccessResponse(_PRIVATE)), _UNAVAILABLE),
+        (
+            encode_response(
+                SuccessResponse(
+                    '{"running":true,"providers":{"private-marker":{"type":"llm","instances":'
+                    '{"papers":{"interface":"academic","model":"old"}}}}}'
+                )
+            ),
+            _UNAVAILABLE,
+        ),
         (
             encode_response(SuccessResponse('{"running":true,"providers":{"old":["web"]}}')),
             _UNAVAILABLE,
