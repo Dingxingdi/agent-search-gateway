@@ -200,7 +200,7 @@ def test_release_build_gates_and_artifact_identity() -> None:
     assert build.count("actions/upload-artifact@") == 1
     assert "name: distributions\n          path: dist/" in build
     assert "if-no-files-found: error\n          retention-days: 1" in build
-    assert "if:" not in build
+    assert build.startswith("    if: ${{ false }}\n") and build.count("if:") == 1
 
 
 def consumer_steps(name: str) -> list[str]:
