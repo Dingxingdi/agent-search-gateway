@@ -5,6 +5,18 @@ import pytest
 
 from agent_search_gateway.contracts import requests
 from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest
+from agent_search_gateway.errors import ErrorCode, InputFailure
+
+
+@pytest.mark.parametrize("field", ["model", "interface", "endpoint", "protocol"])
+@pytest.mark.parametrize("at_root", [False, True], ids=["entry", "request"])
+def test_search_rejects_instance_metadata_as_selectors(field: str, at_root: bool) -> None:
+    selector = {field: "PRIVATE"}
+    extra = selector if at_root else {"providers": {"main": [{}, selector]}}
+    with pytest.raises(InputFailure) as caught:
+        requests.parse_search_request({"question": "Q", **extra})
+    assert caught.value.code is ErrorCode.BAD_REQUEST
+    assert "PRIVATE" not in str(caught.value)
 
 
 def test_socket_request_types_and_public_fields() -> None:

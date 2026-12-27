@@ -181,7 +181,17 @@ async def test_documented_search_expansion_across_shared_clients(
                 assert outputs[0] == outputs[1] == outputs[2]
 
 
-async def test_linkup_fetch_uses_configured_instance_order_after_search() -> None:
+@pytest.mark.parametrize(
+    ("entry", "deep_enabled", "expected"),
+    [
+        pytest.param({"instance": "deep"}, True, ("deep",), id="single"),
+        pytest.param({}, True, ("standard", "deep"), id="both"),
+        pytest.param({}, False, ("standard",), id="disabled"),
+    ],
+)
+async def test_linkup_fetch_uses_configured_instance_order_after_search(
+    entry: dict[str, str], deep_enabled: bool, expected: tuple[str, ...]
+) -> None:
     from agent_search_gateway.config.loader import load_toml
     from agent_search_gateway.daemon.server import ForegroundDaemon
     from agent_search_gateway.observability.context import current_invocation
@@ -196,13 +206,14 @@ async def test_linkup_fetch_uses_configured_instance_order_after_search() -> Non
     instances = [
         {name = "standard", interface = "web", endpoint = "search", extra_body.depth = "standard"},
         {name = "render", interface = "fetch", endpoint = "fetch", extra_body.renderJs = true},
-        {name = "deep", interface = "web", endpoint = "search", extra_body.depth = "deep"},
+        {name="deep", interface="web", endpoint="search", extra_body.depth="deep", enabled=DEEP},
         {name = "plain", interface = "fetch", endpoint = "fetch", extra_body.renderJs = false},
     ]
     [fetch]
     order = [{provider = "linkup", instance = "plain"}, {provider = "linkup", instance = "render"}]
-    """
+    """.replace("DEEP", json.dumps(deep_enabled))
     url = "https://example.test/article"
+    searches: list[tuple[int, str, dict[str, object]]] = []
     sends: list[tuple[str, str, dict[str, object]]] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -210,10 +221,12 @@ async def test_linkup_fetch_uses_configured_instance_order_after_search() -> Non
             return llm_text_response(request, '{"ok":true}')
         call = current_invocation()
         assert call and call.instance
-        sends.append((call.instance, request.url.path, json.loads(request.content)))
         if request.url.path == "/v1/search":
+            assert call.position is not None
+            searches.append((call.position, call.instance, json.loads(request.content)))
             hit = {"url": url, "name": "Article", "content": "Snippet"}
             return httpx.Response(200, json={"results": [hit]})
+        sends.append((call.instance, request.url.path, json.loads(request.content)))
         if call.instance == "plain":
             return httpx.Response(200, json={"markdown": ""})
         return httpx.Response(200, json={"markdown": "Rendered article"})
@@ -233,13 +246,16 @@ async def test_linkup_fetch_uses_configured_instance_order_after_search() -> Non
         async with _running_daemon(ForegroundDaemon(paths, runtime_factory=lambda: runtime)):
             fields: dict[str, object] = {
                 "question": "What?",
-                "providers": {"linkup": [{"instance": "deep"}]},
+                "providers": {"linkup": [entry]},
             }
             path = await frame(paths, "search", fields)
             assert json.loads(Path(path).read_text(encoding="utf-8"))["url"] == url
             assert await frame(paths, "fetch", {"url": url, "focus": None}) == "Rendered article"
+    assert sorted(searches, key=lambda item: item[0]) == [
+        (index, name, {"q": "What?", "depth": name, "outputType": "searchResults"})
+        for index, name in enumerate(expected)
+    ]
     assert sends == [
-        ("deep", "/v1/search", {"q": "What?", "depth": "deep", "outputType": "searchResults"}),
         ("plain", "/v1/fetch", {"url": url, "includeRawContent": True, "renderJs": False}),
         ("render", "/v1/fetch", {"url": url, "includeRawContent": True, "renderJs": True}),
     ]

@@ -351,6 +351,60 @@ def _assert_idle(runtime: Runtime, home: Path) -> None:
     assert not list(RuntimePaths.from_home(home).results_dir.glob("*"))
 
 
+async def test_mixed_search_rejects_every_call_when_last_pair_forbids_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    providers: dict[str, object] = {
+        "antigravity": {"instances": [{"name": "web", "interface": "web"}]},
+        "mixed": {
+            "type": "llm",
+            "credentials": _members("mixed", 1, api_key_env="KEY"),
+            "instances": [
+                {
+                    "name": endpoint,
+                    "protocol": "openai",
+                    "endpoint": endpoint,
+                    "interface": "web",
+                    "model": "same",
+                }
+                for endpoint in ("chat_completions", "responses")
+            ],
+        },
+    }
+    sent: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(500)
+
+    launch = AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    override = {"extra_body": {"instructions": "PRIVATE"}}
+    async with _runtime(tmp_path, respond, providers=providers) as runtime:
+        view = runtime.bindings.search_view
+        control = parse_search_request(
+            {
+                "question": "Q",
+                "providers": {"mixed": [{"instance": "chat_completions", **override}]},
+                "include_others": True,
+            }
+        )
+        agent, chat = plan.prepare_plan(control, view).require_calls()
+        assert isinstance(agent, plan.AgentCall) and isinstance(chat, plan.LLMCall)
+        assert chat.invocation.extra_body == override["extra_body"]
+
+        request = parse_search_request(
+            {"question": "Q", "providers": {"mixed": [override]}, "include_others": True}
+        )
+        with pytest.raises(InputFailure) as caught:
+            await runtime.search_orchestrator.search(request, request_id="11111111")
+        assert caught.value.code is ErrorCode.BAD_REQUEST
+        assert caught.value.message == "Invalid provider options"
+        assert caught.value.__context__ is None
+        assert sent == []
+        launch.assert_not_called()
+
+
 async def test_invalid_last_target_prevents_first_provider_from_starting(tmp_path: Path) -> None:
     calls: list[str] = []
 

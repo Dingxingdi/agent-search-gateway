@@ -740,14 +740,21 @@ def test_bad_implicit_llm_default_is_checked_without_a_question(idle_runtime: Ru
     assert caught.value.__context__ is None
 
 
-def test_selection_errors_precede_any_binding(idle_runtime: Runtime) -> None:
+@pytest.mark.parametrize(
+    ("provider", "instance"),
+    [("main", "papers"), ("main", "processing"), ("alphaxiv", "get_paper_content")],
+    ids=["unknown", "processing", "fetch"],
+)
+def test_selection_errors_precede_any_binding(
+    idle_runtime: Runtime, provider: str, instance: str
+) -> None:
     request = parse_search_request(
         {
             "keywords": ["K"],
             "include_others": True,
             "providers": {
                 "valyu": [{"extra_body": {"query": "PRIVATE"}}],
-                "main": [{"instance": "papers"}],
+                provider: [{"instance": instance}],
             },
         }
     )
