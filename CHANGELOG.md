@@ -1,5 +1,7 @@
 # Changelog
 
+> This archive maps the original v1.0.0 to v0.5.0. Dates and compatibility commitments refer to the original release series.
+
 All notable changes to this project are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Starting with 1.0.0, breaking changes to documented public interfaces require a major release.
@@ -8,7 +10,7 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
-## [1.0.0] - 2026-11-20
+## [0.5.0] - 2026-11-20
 
 ### Added
 
