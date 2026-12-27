@@ -863,7 +863,7 @@ jobs:
           ASG_RELEASE_TRANSITION: ${{ vars.ASG_RELEASE_TRANSITION }}
           PUSH_DELETED: ${{ github.event.deleted }}
         run: python3 -m scripts.release_migration.preparation delivery >> "$GITHUB_OUTPUT"
-      - name: Pass only the two verified distributions to the current run
+      - name: Verified history ${{ inputs.tag_name }} ${{ inputs.prepare_run_id }} ${{ inputs.manifest_sha256 }}
         id: delivery
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

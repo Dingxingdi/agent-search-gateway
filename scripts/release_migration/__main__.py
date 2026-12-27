@@ -10,7 +10,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import history, preparation
+from . import acceptance, history, preparation
 from .ledger import Ledger, read_live
 from .manifest import load_manifest
 from .snapshot import Remote, restore_check, snapshot
@@ -54,6 +54,7 @@ def main(argv: list[str] | None = None) -> int:
     resume = commands.add_parser("resume", help="check protection before outstanding requests")
     resume.add_argument("--root", required=True, type=Path)
     for name, help_text in (
+        ("accept", "verify one exact historical release and installation matrix"),
         ("snapshot", "read and seal the original releases"),
         ("restore-check", "verify a source archive or frozen drill offline"),
         ("archive-run", "verify and archive one successful preparation (read-only remote)"),
@@ -64,7 +65,7 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--root", required=True, type=Path)
         if name == "restore-check":
             command.add_argument("--drill", action="store_true")
-        if name in {"archive-run", "history-check"}:
+        if name in {"accept", "archive-run", "history-check"}:
             command.add_argument("--tag", required=True)
         if name == "archive-run":
             command.add_argument("--run", required=True)
@@ -88,6 +89,10 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result))
             return 0
         rows = load_manifest()
+        if args.command == "accept":
+            report = acceptance.accept(args.root, rows, args.tag, remote=Remote())
+            print(json.dumps({"phase": "target", "tag": args.tag, "status": report["status"]}))
+            return 0
         if args.command == "archive-run":
             digest = preparation.archive_run(args.root, rows, args.tag, args.run)
             print(json.dumps({"tag": args.tag, "run": args.run, "manifest_sha256": digest}))
