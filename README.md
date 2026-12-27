@@ -1,5 +1,7 @@
 # agent-search-gateway
 
+> This archive maps the original v8.0.0 to v0.21.0. Dates and compatibility commitments refer to the original release series.
+
 [![CI](https://github.com/Dingxingdi/agent-search-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/Dingxingdi/agent-search-gateway/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -9,16 +11,16 @@ The gateway keeps URL records and body state in daemon memory. Restarting the da
 
 ## Installation
 
-Use Python 3.11 or newer on a Unix-like system with [uv](https://docs.astral.sh/uv/). Choose **one** command for your source and feature set. The official Git tag works independently of PyPI. Use PyPI as the recommended source **only after verified publication** of the release you want. Provider options require v8.0.0 or later. Before upgrading, review the [11 settings that moved](#provider-options-migration).
+Use Python 3.11 or newer on a Unix-like system with [uv](https://docs.astral.sh/uv/). Choose **one** command for your source and feature set. The official Git tag works independently of PyPI. Use PyPI as the recommended source **only after verified publication** of the release you want. Provider options require v0.21.0 or later. Before upgrading, review the [11 settings that moved](#provider-options-migration).
 
 ### Choose a source
 
 | Source | CLI | CLI with MCP |
 |---|---|---|
-| Official Git tag | `uv tool install 'agent-search-gateway @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v8.0.0'` | `uv tool install 'agent-search-gateway[mcp] @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v8.0.0'` |
+| Official Git tag | `uv tool install 'agent-search-gateway @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v0.21.0'` | `uv tool install 'agent-search-gateway[mcp] @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v0.21.0'` |
 | Existing checkout, from its root | `uv tool install .` | `uv tool install '.[mcp]'` |
-| GitHub Release wheel | `uv tool install ./agent_search_gateway-8.0.0-py3-none-any.whl` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-8.0.0-py3-none-any.whl"` |
-| GitHub Release source distribution | `uv tool install ./agent_search_gateway-8.0.0.tar.gz` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-8.0.0.tar.gz"` |
+| GitHub Release wheel | `uv tool install ./agent_search_gateway-0.21.0-py3-none-any.whl` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-0.21.0-py3-none-any.whl"` |
+| GitHub Release source distribution | `uv tool install ./agent_search_gateway-0.21.0.tar.gz` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-0.21.0.tar.gz"` |
 | PyPI latest stable, once published | `uv tool install agent-search-gateway` | `uv tool install 'agent-search-gateway[mcp]'` |
 | PyPI exact published version | `uv tool install 'agent-search-gateway==<published PEP 440 version>'` | `uv tool install 'agent-search-gateway[mcp]==<published PEP 440 version>'` |
 
@@ -123,7 +125,7 @@ else:
 PY
 ```
 
-If the version is unsupported (including dev, post or local builds), a download fails or the filesystem lacks hard links, stop and check the error. Use a matching official release checkout to inspect the template. Never substitute `main`. A development checkout can share a version number with a release and contain different settings. For example, `8.0.0` always selects the official `v8.0.0` template here.
+If the version is unsupported (including dev, post or local builds), a download fails or the filesystem lacks hard links, stop and check the error. Use a matching official release checkout to inspect the template. Never substitute `main`. A development checkout can share a version number with a release and contain different settings. For example, `0.21.0` always selects the official `v0.21.0` template here.
 
 Adjust the enabled providers in your file. Only providers that require credentials use `api_key_env` in the default template. Providers with optional authentication may also set it. Export the environment variables named by each credential entry. The configuration stores environment-variable names only. Credential values remain in the daemon process environment.
 
@@ -840,7 +842,7 @@ For a smoke test, start the daemon with `--debug` and correlate the result filen
 
 ### Fetch LLM configuration migration
 
-Before starting v4.0.0 with an existing configuration, migrate any `global_default_llm` or direct Fetch invocation settings using the examples below.
+Before starting v0.13.0 with an existing configuration, migrate any `global_default_llm` or direct Fetch invocation settings using the examples below.
 
 The `llm_providers.<alias>` definitions and their ordered `credentials` arrays stay unchanged. In each LLM invocation, `provider` is that exact alias, `model` is required, and `extra_body` is optional with default `{}`. Each invocation is complete: fields are never inherited or merged from a public invocation, another stage, or a Search entry. Preserve the old **resolved** provider, model and complete extra body when migrating; copying only an old stage override can change its meaning.
 

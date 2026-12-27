@@ -641,7 +641,7 @@ def _check_provider_option_migration(readme: str) -> None:
         ("academic_providers.arxiv", "sort_order", "extra_body.search.sortOrder"),
     ]
     changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    release = changelog.split("## [8.0.0]", 1)[1].split("\n## ", 1)[0]
+    release = changelog.split("## [0.21.0]", 1)[1].split("\n## ", 1)[0]
     assert "breaking" in release.lower() and "README.md#provider-options-migration" in release
 
 

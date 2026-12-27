@@ -77,13 +77,13 @@ def test_official_tag_upgrade_template_and_uninstall(tool: Installation) -> None
     config.parent.mkdir(parents=True)
     config.write_bytes(b"# private config\n")
 
-    tool.install_tag("7.0.0", mcp=False)
+    tool.install_tag("0.18.0", mcp=False)
     tool.upgrade()
-    tool.check_tag("7.0.0", mcp=False)
+    tool.check_tag("0.18.0", mcp=False)
     assert config.read_bytes() == b"# private config\n"
     assert result.read_bytes() == b"{}\n"
 
-    tool.install_tag("7.1.0", mcp=True)
+    tool.install_tag("0.19.0", mcp=True)
     script = runpy.run_path(str(ROOT / "tests/docs/test_installation_template.py"))[
         "_template_script"
     ]()
@@ -91,7 +91,7 @@ def test_official_tag_upgrade_template_and_uninstall(tool: Installation) -> None
     assert config.read_bytes() == b"# private config\n"
     config.unlink()  # Remove only this test's sentinel to exercise first-time acquisition.
     assert tool.run(tool.python, "-I", "-c", script).startswith("Created ")
-    expected = tool.tag_template("7.1.0")
+    expected = tool.tag_template("0.19.0")
     assert config.read_bytes() == expected
     tool.uninstall()
     assert config.read_bytes() == expected

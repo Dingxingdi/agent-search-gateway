@@ -20,8 +20,8 @@ ROOT = Path(__file__).resolve().parents[2]
 VERSION: str = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))["project"]["version"]
 _REPO = "https://github.com/Dingxingdi/agent-search-gateway.git"
 _COMMITS = {
-    "7.0.0": "000e144c5dbc42eb74841758aede99bec900de72",
-    "7.1.0": "0474d8907898eac3ae765a790ee1cac22478927e",
+    "0.18.0": "b8dc3eb1e3cceee7f7696ad640b56fe27dc770be",
+    "0.19.0": "45ca4ab3c1b457ebab79199eaaa9f5b8ba00b9e3",
 }
 _COMMANDS = (NAME, "asg", f"{NAME}-mcp")
 
