@@ -40,7 +40,7 @@ class _Response(BytesIO):
         self.status = status
 
 
-def _project(version: str = "7.1.0", name: str = "agent-search-gateway") -> _Response:
+def _project(version: str = "0.19.0", name: str = "agent-search-gateway") -> _Response:
     return _Response(f'[project]\nname="{name}"\nversion="{version}"\n'.encode())
 
 
@@ -52,7 +52,7 @@ def destination(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.fixture(autouse=True)
 def cli(monkeypatch: pytest.MonkeyPatch) -> Mock:
-    command = Mock(return_value="agent-search-gateway 7.1.0\n")
+    command = Mock(return_value="agent-search-gateway 0.19.0\n")
     monkeypatch.setattr(subprocess, "check_output", command)
     return command
 
@@ -67,7 +67,7 @@ def download(monkeypatch: pytest.MonkeyPatch) -> Mock:
 @pytest.mark.parametrize(
     ("version", "tag"),
     [
-        ("7.1.0", "v7.1.0"),
+        ("0.19.0", "v0.19.0"),
         ("0.10.2rc0", "v0.10.2-rc.0"),
         ("12.0.0a14", "v12.0.0-pre.14"),
     ],

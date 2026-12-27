@@ -1,10 +1,12 @@
 # Public interface and compatibility policy
 
+> This archive maps the original v9.0.0 to v0.22.0. Dates and compatibility commitments refer to the original release series.
+
 `agent-search-gateway` retains its alpha development status. Starting with `1.0.0`, the project commits to compatibility for its documented user-facing interfaces.
 
 ## Supported user-facing interfaces
 
-This policy covers the v9.0.0 interfaces below. For v8.0.0, see its [tagged policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v8.0.0/docs/public-interface.md).
+This policy covers the v0.22.0 interfaces below. For v0.21.0, see its [tagged policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v0.21.0/docs/public-interface.md).
 
 - the `agent-search-gateway` executable and the commands documented in the README and `--help` output;
 - the optional `agent-search-gateway-mcp` command, documented tool arguments and MCP text/error contracts;
@@ -75,7 +77,7 @@ Unknown tools and schema violations (including extra fields and wrong types) pro
 
 ### Provider options
 
-**Breaking TOML change in v8.0.0.** Use the documentation and sample for your installed version. Migrate the [11 removed settings](../README.md#provider-options-migration) in Parallel, Firecrawl, open-webSearch and arXiv by hand, including disabled providers. Use matching versions of the CLI, daemon, MCP server and sample. Run `asg doctor` after editing and restart the daemon and MCP server.
+**Breaking TOML change in v0.21.0.** Use the documentation and sample for your installed version. Migrate the [11 removed settings](../README.md#provider-options-migration) in Parallel, Firecrawl, open-webSearch and arXiv by hand, including disabled providers. Use matching versions of the CLI, daemon, MCP server and sample. Run `asg doctor` after editing and restart the daemon and MCP server.
 
 Use an entry’s `extra_body` for native Search fields. Fetch accepts a single CLI `--options` JSON object or MCP `options` object. See the [runnable examples](../README.md#provider-options).
 
@@ -224,7 +226,7 @@ These endpoints accept synchronous, single-turn calls and return terminal text t
 
 ### Fetch LLM pools and Search invocations
 
-**v4.0.0 introduces a breaking configuration change.** Fetch
+**v0.13.0 introduces a breaking configuration change.** Fetch
 uses ordered `fetch_llm.providers` and `fetch_llm.<stage>.providers` arrays, for
 `judge`, `safety`, `content_clean` and `focus_summary`. The existing
 `llm_providers.<alias>` definitions and ordered `credentials` arrays are unchanged.
