@@ -338,8 +338,11 @@ async def test_runtime_arxiv_options_reach_real_http_request(
     options: dict[str, object] = (
         {
             "query_fields": ["abs"],
-            "query": [
+            "instances": [
                 {
+                    "name": "query",
+                    "interface": "academic",
+                    "endpoint": "query",
                     "enabled": True,
                     "extra_body": {
                         "max_results": 25,
@@ -350,7 +353,11 @@ async def test_runtime_arxiv_options_reach_real_http_request(
             ],
         }
         if custom_options
-        else {"query": [{"enabled": True}]}
+        else {
+            "instances": [
+                {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+            ]
+        }
     )
     resolved = resolve_with_postprocessor(
         {
@@ -618,8 +625,11 @@ async def test_arxiv_registry_constructs_resolved_search_options(custom_options:
     options: dict[str, object] = (
         {
             "query_fields": ["abs", "ti"],
-            "query": [
+            "instances": [
                 {
+                    "name": "query",
+                    "interface": "academic",
+                    "endpoint": "query",
                     "enabled": True,
                     "extra_body": {
                         "max_results": 100,
@@ -630,7 +640,11 @@ async def test_arxiv_registry_constructs_resolved_search_options(custom_options:
             ],
         }
         if custom_options
-        else {"query": [{"enabled": True}]}
+        else {
+            "instances": [
+                {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+            ]
+        }
     )
     credential = {"api_url": "https://arxiv.example.test/query"} if custom_options else {}
     [config, _] = resolve_with_postprocessor(
@@ -669,13 +683,19 @@ def test_arxiv_resolved_options_snapshot_lists_before_factory(enabled: bool) -> 
     from tests.support.native_config import resolve_with_postprocessor
 
     fields = ["abs", "ti"]
-    table = {"query": [{"enabled": enabled}], "query_fields": fields, "credentials": [{}]}
+    table = {
+        "instances": [
+            {"name": "query", "interface": "academic", "endpoint": "query", "enabled": enabled}
+        ],
+        "query_fields": fields,
+        "credentials": [{}],
+    }
     binding = builtin_definitions()["arxiv"].endpoints["query"].bindings["academic"]
     [config, _] = resolve_with_postprocessor({"providers": {"arxiv": table}}, {}).providers
     assert table["query_fields"] == ["abs", "ti"]
     if not enabled:
         assert config.credentials == () and not config.instances[0].enabled
-        table["query"] = [{"enabled": True}]
+        table["instances"] = [{"name": "query", "interface": "academic", "endpoint": "query"}]
         config, _ = resolve_with_postprocessor({"providers": {"arxiv": table}}, {}).providers
     fields.clear()
 

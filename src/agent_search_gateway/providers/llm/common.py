@@ -21,7 +21,7 @@ from ...observability.diagnostics import (
     diagnostic_fields_from_failure,
     safe_diagnostic_fields,
 )
-from ..http import HttpExecutor
+from ..http import HttpExecutor, join_endpoint
 from ..response import ResponseContext
 from .options import native_llm_option_error
 
@@ -46,7 +46,7 @@ class ProtocolLLMClient(ABC):
         logger: logging.Logger | None = None,
     ) -> None:
         self.name = name
-        self._endpoint = f"{api_url.rstrip('/')}{self._endpoint_suffix}"
+        self._endpoint = join_endpoint(api_url, self._endpoint_suffix)
         self._secret = secret
         self._executor = executor
         self._retry_policy = retry_policy
@@ -164,7 +164,7 @@ class ProtocolLLMClient(ABC):
     def _decode_json_object(self, content: str) -> Mapping[str, object]:
         try:
             decoded = json.loads(content)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             raise self._protocol_failure(
                 "content was not valid JSON",
                 diagnostics={
@@ -403,7 +403,7 @@ class NativeLLMClient(ProtocolLLMClient):
     ) -> Mapping[str, object]:
         try:
             payload = response.payload
-        except ValueError:
+        except (ValueError, RecursionError):
             return {"category": "decode", "semantic_result": "unknown"}
         try:
             self._extract_content(invocation, payload)

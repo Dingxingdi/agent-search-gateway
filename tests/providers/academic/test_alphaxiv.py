@@ -72,7 +72,7 @@ _View = dict[InstanceKey, BoundInstance]
 
 
 def test_discovery_keeps_question_equal_to_joined_terms() -> None:
-    view = native_view(CredentialPool("native", "alphaxiv", []), _DEFAULTS)
+    view = native_view(CredentialPool("native", "alphaxiv", []), _DEFAULTS, interface="academic")
     [discovery, lookup_call] = _plan(view, _QUERY, options={"difficulty": 3}).calls
     assert isinstance(discovery, AcademicCall) and isinstance(lookup_call, AcademicCall)
     assert discovery.key.instance == _DISCOVER
@@ -223,7 +223,7 @@ def _pooled(
         )
         members.append(CredentialMember(adapters, capacity, rate=gate))
     pool = CredentialPool("native", "alphaxiv", members, strategy="fill_first")
-    return native_view(pool, defaults)
+    return native_view(pool, defaults, interface="academic")
 
 
 def _plan(

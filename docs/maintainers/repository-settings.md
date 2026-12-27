@@ -82,6 +82,26 @@ For a single-maintainer repository, the ruleset requires zero mandatory approvin
 - [x] Review `CHANGELOG.md` and create the first annotated `v0.1.0` tag.
 - [x] Confirm that the release workflow attaches the wheel, source distribution, and build-provenance attestations.
 
+### Historical release controls
+
+Before authorizing the [migration](20261227-release-and-instance-rollout.md), verify protection of `main`, release tags and the `pypi` environment. Inspect the workflow on every new historical tag before pushing it. Keep automatic publication disabled in each rebuilt tree. Leave the six existing tags untouched. Check that tag deletion cannot launch a build.
+
+Only dispatch `prepare-history` and `publish-history` from protected `main`. Restrict management of the repository Actions variable `ASG_RELEASE_TRANSITION` to authorized maintainers. Leave it unset outside the approved windows. Use `history:<CONTROL_SHA>` for migration with the full reviewed merge SHA. Confirm the setting and current workflow commit before each dispatch. Clear the setting, read it back and check for queued, running and pending approval jobs before cleanup. This variable grants no permissions and replaces no deployment approvals.
+
+After step F has sealed the historical results, follow step G to authorize only the protected annotated tag `v0.29.0` with `release:<CONTROL_SHA>`. Use the same full 40-character merge SHA as in step B. Never use an organization or environment override for this repository variable. Delete the variable after delivery, confirm its absence and rule out queued runs, pending approvals and active jobs. Keep the historical window closed.
+
+Both stages permit only the first attempt of each run, including attestation and publication after approval. The read-only route needs `actions: read` to verify original candidate build records. Preserve the first attempt's job and step records during recovery. Confirm that the `pypi` reviewers check the stage and commit again before approval. Reject stale approvals and recover by fresh dispatch from protected `main` as described in [RELEASING.md](../../RELEASING.md#recover-a-partial-release).
+
+For retained historical releases, confirm the fixed `Inspect retained release catalog` job can see drafts. This job uses `contents: write` only for draft visibility. It must perform only authenticated GET requests with the embedded verifier, without checkout or other actions. Confirm no new same-tag draft exists at approval time. The separate `pypi` job still has only `id-token: write` and rechecks the public tag and asset identities after approval.
+
+### Temporary tag deletion during historical cleanup
+
+Follow [rollout step E](20261227-release-and-instance-rollout.md) only after the old Release IDs are verified absent. Before pinning protection, check that the live policy can express the exception. The supported change adds the independently verified repository administrator role only to active, repository-owned, deletion-only rulesets with no other bypass actors. Their literal `refs/tags/...` includes must partition the remaining old tags exactly, with no excludes. One rule per tag permits any partial restart. A rule that also covers completed tags blocks that restart. Keep separate creation and update controls, parent rules and branch protection unchanged. An overlapping deletion restriction or an unsupported scope stops cleanup. Never disable a ruleset or grant a broad bypass to make the check pass.
+
+Use `cleanup.tag_window` only with an authorized operator and an independently authorized, tested recovery service. Both adapters must read complete, current rules including inherited rules in the same projection as `ledger.rules_fingerprint`, supply the live revision and verify the administrator role ID on site. Require bounded, conditional writes that reject stale revisions and fence late grants after disconnection or expiry. Pass a spawnable recovery adapter that can reconnect independently without storing credentials in the migration directory. Without those capabilities, keep the tags protected and report the blocker.
+
+Before the grant, rehearse recovery in isolation. Confirm the separate observer reads the sealed intent and inverse in `rules/<run>/` and can revoke the exception while the writer is unavailable. Verify the actual effective read-back and restoration receipt against the original protection. Any discrepancy requires immediate administrator review before further writes.
+
 ### Activate PyPI Trusted Publishing
 
 Complete these steps **before the first release tag push or manual publishing run** with this workflow. The repository changes alone do not configure the accounts.

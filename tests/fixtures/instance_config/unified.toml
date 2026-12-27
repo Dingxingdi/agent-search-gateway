@@ -1,0 +1,89 @@
+[providers.tavily]
+credentials = [{api_url = "https://tavily.test", api_key_env = "TAVILY_KEY"}]
+
+[[providers.tavily.instances]]
+name = "fast"
+interface = "web"
+endpoint = "search"
+extra_body.search_depth = "basic"
+
+[[providers.tavily.instances]]
+name = "deep"
+interface = "web"
+endpoint = "search"
+extra_body.search_depth = "advanced"
+
+[[providers.tavily.instances]]
+name = "basic"
+interface = "fetch"
+endpoint = "extract"
+extra_body.extract_depth = "basic"
+
+[[providers.tavily.instances]]
+name = "advanced"
+interface = "fetch"
+endpoint = "extract"
+extra_body.extract_depth = "advanced"
+
+[providers.valyu]
+credentials = [{api_url = "https://valyu.test", api_key_env = "VALYU_KEY"}]
+
+[[providers.valyu.instances]]
+name = "general"
+interface = "web"
+endpoint = "search"
+
+[[providers.valyu.instances]]
+name = "papers"
+interface = "academic"
+endpoint = "search"
+
+[providers.jina]
+credentials = [{api_url = "https://jina.test"}]
+
+[[providers.jina.instances]]
+name = "reader"
+interface = "fetch"
+endpoint = "reader"
+
+[providers.openai_main]
+type = "llm"
+credentials = [{api_url = "https://openai.test", api_key_env = "OPENAI_KEY"}]
+
+[[providers.openai_main.instances]]
+name = "papers"
+interface = "academic"
+protocol = "openai"
+endpoint = "chat_completions"
+model = "local_model"
+
+[[providers.openai_main.instances]]
+name = "processor"
+interface = "processing"
+protocol = "openai"
+endpoint = "chat_completions"
+model = "local_model"
+
+[providers.antigravity]
+command = "agy"
+max_concurrency = 1
+
+[[providers.antigravity.instances]]
+name = "general"
+interface = "web"
+
+[[providers.antigravity.instances]]
+name = "standby"
+interface = "web"
+enabled = false
+
+[fetch]
+order = [
+    { provider = "tavily", instance = "basic" },
+    { provider = "jina" },
+    { provider = "tavily", instance = "advanced" },
+]
+
+[fetch_llm]
+provider_strategy = "round_robin"
+providers = [{provider = "openai_main", instance = "processor"}]

@@ -2,12 +2,14 @@
 
 import asyncio
 import json
+from io import StringIO
 from pathlib import Path
 
 import pytest
 from mcp import types
 from mcp.shared.exceptions import MCPError
 
+from agent_search_gateway.cli.commands import run_status
 from agent_search_gateway.contracts.requests import (
     FetchInstanceOverride,
     FetchOverrides,
@@ -105,10 +107,13 @@ _DESCRIPTIONS = {
     "status": (
         "Check the local gateway without arguments. Returns JSON text with running and providers. "
         "Copy case-sensitive provider names and the keys under instances. Type, interface, "
-        "endpoint and model are display fields only. Use web and academic instances for Search "
-        "and fetch instances for Fetch options. After configuration changes, restart the daemon "
-        "and call status again. This read-only snapshot makes no upstream requests and cannot "
-        "verify provider health or remaining quota."
+        "protocol, endpoint and model are display fields only. Use web or academic instances "
+        "for Search. Omitting instance may trigger multiple paid calls. Use fetch instances "
+        "only for Fetch options, which cannot change priority. Before restarting the daemon "
+        "after configuration changes, check older Agent settings. Instances now default to "
+        "enabled. Set enabled = false to keep an instance off. "
+        "Call status again after restart. This read-only snapshot makes no upstream requests "
+        "and cannot verify provider health or remaining quota."
     ),
 }
 
@@ -231,6 +236,53 @@ async def test_transport_recovery_and_handshake(
             assert _text(search) == original
             assert _text(await client.call_tool("fetch", fetch_args)) == "Full article content"
             assert len(runtime.fetch_provider.calls) == 1
+
+
+async def test_transport_status_failure_keeps_live_separate_from_offline(
+    frontend: Frontend, mcp_home: Path
+) -> None:
+    paths = RuntimePaths.from_home(mcp_home)
+    paths.socket_file.parent.mkdir(parents=True, exist_ok=True)
+    old = (
+        '{"running":true,"providers":{"old":{"type":"llm","instances":'
+        '{"web":{"interface":"web","model":"private-marker"}}}}}'
+    )
+    async with (
+        asyncio.timeout(20),
+        socket_peer(paths.socket_file) as connections,
+        frontend("auto") as client,
+    ):
+        shutdown = encode_response(ErrorResponse(ErrorCode.DAEMON_SHUTTING_DOWN, "private-marker"))
+        for reply in (
+            encode_response(SuccessResponse(old)),
+            None,  # accepted but no reply before the exchange deadline
+            b"private-marker\n",
+            shutdown,
+        ):
+            async with asyncio.TaskGroup() as tasks:
+                status = tasks.create_task(client.call_tool("status"))
+                stdout = StringIO()
+                cli = tasks.create_task(run_status(paths.socket_file, stdout=stdout))
+                for _ in range(2):
+                    reader, writer = await connections.get()
+                    assert await reader.readline() == b'{"type":"status"}\n'
+                    if reply is not None:
+                        writer.write(reply)
+                        await writer.drain()
+                    assert await reader.read() == b""
+                    writer.close()
+            assert cli.result() == 0
+            output = stdout.getvalue()
+            assert output.startswith("[ok] daemon running\n[info] provider list unavailable\n")
+            assert "versions match" in output and "restarting" in output
+            message = _text(status.result(), error=True)
+            if reply == shutdown:
+                assert message == "daemon_shutting_down: The daemon is shutting down."
+            else:
+                assert "Provider list unavailable" in message and "versions match" in message
+                assert "restarting" in message
+            assert "private-marker" not in output + message
+            assert connections.empty()
 
 
 async def test_transport_tool_call_contract(frontend: Frontend, mcp_home: Path) -> None:

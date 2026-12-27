@@ -22,10 +22,21 @@ async def wait_for_json(path: Path) -> dict[str, object]:
     import asyncio
     import json
 
-    async with asyncio.timeout(3):
-        while not path.exists():
-            await asyncio.sleep(0.005)
-    value = json.loads(path.read_text())
+    last_error: FileNotFoundError | json.JSONDecodeError | None = None
+    try:
+        async with asyncio.timeout(3):
+            while True:
+                try:
+                    value = json.loads(path.read_text())
+                    break
+                except (FileNotFoundError, json.JSONDecodeError) as exc:
+                    # The child may have created the file but not finished writing it.
+                    last_error = exc
+                    await asyncio.sleep(0.005)
+    except TimeoutError:
+        if isinstance(last_error, json.JSONDecodeError):
+            raise last_error from None
+        raise
     assert isinstance(value, dict)
     return value
 

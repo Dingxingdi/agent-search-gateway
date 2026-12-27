@@ -122,8 +122,9 @@ class KeyValueFormatter(logging.Formatter):
                 max_chars = min(limit, value.max_chars)
                 values[name] = normalize_log_reason(safe, max_chars)
                 if name == "upstream_message":
-                    values["upstream_message_chars"] = len(value.text)
-                    values["upstream_message_bytes"] = len(value.text.encode("utf-8"))
+                    chars, size = value.original_size
+                    values["upstream_message_chars"] = chars
+                    values["upstream_message_bytes"] = size
                     values["upstream_message_truncated"] = len(safe) > max_chars
         values["event"] = event
         # A sink may format an event after its originating task has already exited.
@@ -210,7 +211,9 @@ def _preview_formatters(logger: logging.Logger) -> tuple[KeyValueFormatter, ...]
     return tuple(receiving.values())
 
 
-def _active_scrubber(logger: logging.Logger) -> body_preview.BodyScrubber | None:
+def _active_scrubber(
+    logger: logging.Logger, extra_redactor: SecretRedactor | None = None
+) -> body_preview.BodyScrubber | None:
     formatters = _preview_formatters(logger)
     if not formatters:
         return None
@@ -218,11 +221,13 @@ def _active_scrubber(logger: logging.Logger) -> body_preview.BodyScrubber | None
     def redact(value: str) -> str:
         for formatter in formatters:
             value = formatter.redact_for_preview(value)
-        return value
+        return extra_redactor.redact(value) if extra_redactor is not None else value
 
     def spans(value: str) -> Iterable[tuple[int, int]]:
         for formatter in formatters:
             yield from formatter._redactor.sensitive_spans(value)
+        if extra_redactor is not None:
+            yield from extra_redactor.sensitive_spans(value)
 
     return body_preview.BodyScrubber(redact, spans, http_endpoint_for_log)
 
@@ -294,11 +299,12 @@ def log_upstream_body_preview(
     response_body_bytes: int | None = None,
     response_incomplete: bool = False,
     protocol_attempt: int | None = None,
+    extra_redactor: SecretRedactor | None = None,
 ) -> None:
     if not logger.isEnabledFor(logging.DEBUG):
         return
     try:
-        scrubber = _active_scrubber(logger)
+        scrubber = _active_scrubber(logger, extra_redactor)
         request_scan_exceeded = False
         if prepared_body is not None:
             request_body_original_bytes = prepared_body.original_bytes

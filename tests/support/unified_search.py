@@ -133,7 +133,14 @@ class _Web:
 
 def _processing() -> list[dict[str, object]]:
     return [
-        {"interface": "processing", "enabled": True, "model": stage, "name": stage}
+        {
+            "protocol": "openai",
+            "endpoint": "chat_completions",
+            "interface": "processing",
+            "enabled": True,
+            "model": stage,
+            "name": stage,
+        }
         for stage in ("judge", "safety", "content_clean", "focus_summary")
     ]
 
@@ -162,38 +169,58 @@ def _config(command: Path, slots: int) -> dict[str, object]:
     return {
         "providers": {
             "first": {
-                "search": [{"enabled": True}],
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+                ],
                 "credentials": member(),
             },
             "late": {
-                "search": [{"enabled": True}],
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+                ],
                 "credentials": member(),
             },
             "jina": {
-                "reader": [{"enabled": True}],
+                "instances": [
+                    {"name": "reader", "interface": "fetch", "endpoint": "reader", "enabled": True}
+                ],
                 "credentials": member(api_url="https://fetch.test"),
             },
             **{
                 name: {
-                    ("works" if name == "openalex" else "search_works"): [{"enabled": True}],
+                    "instances": [
+                        {
+                            "name": "works" if name == "openalex" else "search_works",
+                            "endpoint": "works" if name == "openalex" else "search_works",
+                            "interface": "academic",
+                            "enabled": True,
+                        }
+                    ],
                     "credentials": member(api_url=f"https://{name}.test", api_key_env=name.upper()),
                 }
                 for name in ("openalex", "core")
             },
             "unpaywall": {
-                "doi": [{"enabled": True}],
+                "instances": [
+                    {"name": "doi", "interface": "resolve", "endpoint": "doi", "enabled": True}
+                ],
                 "credentials": member(api_url="https://oa.test", contact_email_env="CONTACT"),
             },
             "main": {
                 "type": "llm",
-                "protocol": "openai",
-                "api_endpoint": "chat_completions",
                 "credentials": member(
                     api_url="https://main.test", api_key_env="KEY", max_concurrency=slots
                 ),
                 "instances": [
                     *(
-                        {"interface": "web", "name": model, "enabled": True, "model": model}
+                        {
+                            "protocol": "openai",
+                            "endpoint": "chat_completions",
+                            "interface": "web",
+                            "name": model,
+                            "enabled": True,
+                            "model": model,
+                        }
                         for model in ("small", "large")
                     ),
                     *_processing(),
@@ -203,7 +230,9 @@ def _config(command: Path, slots: int) -> dict[str, object]:
                 "command": str(command),
                 "max_concurrency": 1,
                 "timeout_seconds": 20,
-                "instances": [{"enabled": True, "interface": "web", "model": "assistant"}],
+                "instances": [
+                    {"name": "web", "enabled": True, "interface": "web", "model": "assistant"}
+                ],
             },
         },
         "fetch_llm": {
@@ -635,19 +664,25 @@ async def extension_gateway(
     settings: dict[str, object] = {
         "providers": {
             "ochre": {
-                "search": [
+                "instances": [
                     {
+                        "name": "search",
+                        "interface": "web",
+                        "endpoint": "search",
                         "enabled": True,
                         "extra_body": {"mode": "flexible", "filters": {"region": "all"}},
                     }
                 ],
                 "credentials": credentials,
             },
-            "first": {"search": [{"enabled": True}], "credentials": [{}]},
+            "first": {
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+                ],
+                "credentials": [{}],
+            },
             "main": {
                 "type": "llm",
-                "protocol": "openai",
-                "api_endpoint": "chat_completions",
                 "instances": _processing(),
                 "credentials": [{"api_url": "https://main.test", "api_key_env": "KEY"}],
             },
@@ -671,8 +706,22 @@ async def model_gateway(
     assert isinstance(providers, dict)
     settings["providers"] = {name: providers[name] for name in ("main", "antigravity")}
     providers["main"]["instances"] = [
-        {"name": "private", "enabled": True, "interface": "web", "model": "private-model"},
-        {"name": "web", "enabled": True, "interface": "web", "model": "configured-default"},
+        {
+            "protocol": "openai",
+            "endpoint": "chat_completions",
+            "name": "private",
+            "enabled": True,
+            "interface": "web",
+            "model": "private-model",
+        },
+        {
+            "protocol": "openai",
+            "endpoint": "chat_completions",
+            "name": "web",
+            "enabled": True,
+            "interface": "web",
+            "model": "configured-default",
+        },
         *_processing(),
     ]
     providers["antigravity"]["instances"].append(
@@ -928,20 +977,42 @@ async def alphaxiv_gateway() -> AsyncIterator[AlphaXivScenario]:
         assert isinstance(providers, dict)
         settings["providers"] = {
             "arxiv": {
-                "query": [{"enabled": True}],
+                "instances": [
+                    {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+                ],
                 "credentials": [{"api_url": "https://arxiv.test/query"}],
             },
             "alphaxiv": {
-                "discover_papers": [{"enabled": True, "extra_body": {"difficulty": 5}}],
-                "lookup_paper": [{"enabled": True}],
-                "get_paper_content": [{"enabled": True}],
+                "instances": [
+                    {
+                        "name": "discover_papers",
+                        "interface": "academic",
+                        "endpoint": "discover_papers",
+                        "enabled": True,
+                        "extra_body": {"difficulty": 5},
+                    },
+                    {
+                        "name": "lookup_paper",
+                        "interface": "academic",
+                        "endpoint": "lookup_paper",
+                        "enabled": True,
+                    },
+                    {
+                        "name": "get_paper_content",
+                        "interface": "fetch",
+                        "endpoint": "get_paper_content",
+                        "enabled": True,
+                    },
+                ],
                 "credentials": [
                     {"api_url": "https://alphaxiv.test/mcp/v1", "api_key_env": "ALPHAXIV"}
                 ],
             },
             "epochal": {
-                "search": [{"enabled": True}],
-                "fetch": [{"enabled": True}],
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": True},
+                    {"name": "fetch", "interface": "fetch", "endpoint": "fetch", "enabled": True},
+                ],
                 "credentials": [{"api_url": "https://epochal.test", "api_key_env": "EPOCHAL"}],
             },
             "unpaywall": providers["unpaywall"],

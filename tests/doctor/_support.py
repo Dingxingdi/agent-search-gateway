@@ -12,13 +12,14 @@ def write_instance_config(path: Path) -> None:
         f"""
         [providers.primary]
         type = "llm"
-        protocol = "openai"
-        api_endpoint = "chat_completions"
         [[providers.primary.credentials]]
         api_url = "https://llm.example.test"
         {field} = "{environment_name()}"
 
         [[providers.primary.instances]]
+        name = "processing"
+        protocol = "openai"
+        endpoint = "chat_completions"
         interface = "processing"
         enabled = true
         model = "test-model"

@@ -17,6 +17,8 @@ from scripts.verify_release_version import (
     ("tag", "expected", "prerelease"),
     [
         ("v0.1.0", "0.1.0", False),
+        ("v0.28.0", "0.28.0", False),
+        ("v0.29.0", "0.29.0", False),
         ("v12.34.56", "12.34.56", False),
         ("v1.0.0-rc.1", "1.0.0rc1", True),
         ("v1.0.0-pre.2", "1.0.0a2", True),

@@ -371,6 +371,7 @@ async def test_live_gate_cannot_certify_a_simulated_result(
 ) -> None:
     report = await live._run("epochal_fetch", _ENV, tmp_path, httpx.MockTransport(_positive))
     with (
+        patch.object(live, "os", environ=_ENV),
         patch.object(live, "_run_live", return_value=report),
         pytest.raises(pytest.fail.Exception, match="simulation_passed"),
     ):

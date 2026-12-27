@@ -1,4 +1,5 @@
 import copy
+import tomllib
 from collections.abc import Callable
 from dataclasses import FrozenInstanceError
 from pathlib import Path
@@ -7,6 +8,7 @@ import pytest
 
 from agent_search_gateway import config
 from agent_search_gateway.config import ResolvedConfig, resolve_config
+from agent_search_gateway.config.declarations import ProviderDeclaration, parse_declarations
 from agent_search_gateway.config.references import ResolvedProcessingPool
 from agent_search_gateway.contracts.execution import AgentInvocation, LLMInvocation
 from agent_search_gateway.contracts.instances import InstanceKey
@@ -14,29 +16,197 @@ from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from tests.support.native_config import resolve_with_postprocessor
 
 
+@pytest.mark.parametrize(
+    ("parent", "extra", "path"),
+    [
+        ('protocol = "openai"', "", "protocol"),
+        ('api_endpoint = "responses"', "", "api_endpoint"),
+        ("", 'api_endpoint = "responses"', "instances[1].api_endpoint"),
+    ],
+)
+def test_legacy_pair_requires_protocol_and_endpoint_on_every_row(
+    parent: str, extra: str, path: str
+) -> None:
+    data = tomllib.loads(f"""
+        [providers.primary]
+        type = "llm"
+        {parent}
+        [[providers.primary.instances]]
+        name = "first"
+        interface = "web"
+        protocol = "openai"
+        endpoint = "responses"
+        model = "PRIVATE"
+        [[providers.primary.instances]]
+        name = "second"
+        interface = "processing"
+        protocol = "openai"
+        endpoint = "chat_completions"
+        enabled = false
+        {extra}
+    """)
+    with pytest.raises(ConfigFailure) as caught:
+        parse_declarations(data, {})
+    message = caught.value.message
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
+    assert f"providers.primary.{path}" in message
+    assert "[[providers.primary.instances]]" in message
+    assert "protocol and endpoint" in message
+    assert "PRIVATE" not in message
+
+
+def test_removed_global_default_points_to_explicit_processing_instances() -> None:
+    data = tomllib.loads('[global_default_llm]\nmodel = "PRIVATE"')
+    with pytest.raises(ConfigFailure) as caught:
+        parse_declarations(data, {})
+    assert "global_default_llm" in caught.value.message
+    assert "[[providers.<name>.instances]]" in caught.value.message
+    assert "fetch_llm" in caught.value.message
+    assert "PRIVATE" not in caught.value.message
+
+
+def test_llm_migration_escapes_control_characters_in_the_provider_name() -> None:
+    data = tomllib.loads(r"""
+        [providers."local\nmodel"]
+        type = "llm"
+        protocol = "PRIVATE"
+    """)
+    with pytest.raises(ConfigFailure) as caught:
+        parse_declarations(data, {})
+    assert r"providers.local\nmodel.protocol" in caught.value.message
+    assert "\n" not in caught.value.message
+    assert "PRIVATE" not in caught.value.message
+
+
+def test_one_llm_provider_accepts_distinct_instance_pairs() -> None:
+    cases: list[tuple[str, str, str, str, dict[str, object], str]] = [
+        ("web", "openai", "responses", "r", {"store": False}, "instructions"),
+        ("processing", "openai", "chat_completions", "c", {"temperature": 0.2}, "messages"),
+        ("academic", "anthropic", "messages", "a", {"max_tokens": 32}, "system"),
+        ("fetch", "gemini", "interactions", "g", {"stream": False}, "system_instruction"),
+    ]
+    rows = [
+        {
+            "name": model,
+            "interface": interface,
+            "protocol": protocol,
+            "endpoint": endpoint,
+            "model": model,
+            "extra_body": body,
+        }
+        for interface, protocol, endpoint, model, body, _ in cases
+    ]
+    data = {"providers": {"mixed": {"type": "llm", "instances": rows}}}
+    (provider,) = parse_declarations(data, {})
+    assert isinstance(provider, ProviderDeclaration)
+    assert provider.kind == "llm" and provider.active
+    for row, case in zip(provider.instances, cases, strict=True):
+        interface, protocol, endpoint, model, body, protected = case
+        assert (row.interface, row.protocol, row.endpoint) == (interface, protocol, endpoint)
+        assert row.kind == "llm" and row.model == model
+        assert row.invocation == LLMInvocation("mixed", model, body)
+        assert row.policy is not None and (protected,) in row.policy.protected
+        assert row.policy.required_defaults == (("max_tokens",) if endpoint == "messages" else ())
+
+
+@pytest.mark.parametrize(
+    ("fields", "errors"),
+    [
+        ({"protocol": "openai", "endpoint": "messages"}, ("protocol", "endpoint")),
+        ({"protocol": "openai", "endpoint": "responses", "model": " "}, ("model",)),
+        ({"protocol": "openai", "endpoint": "responses", "model": False}, ("model",)),
+        ({"endpoint": "responses"}, ("protocol",)),
+        ({"protocol": "openai"}, ("endpoint",)),
+        ({"protocol": " ", "endpoint": "responses"}, ("protocol",)),
+        ({"protocol": "openai", "endpoint": " "}, ("endpoint",)),
+        ({"protocol": "openai", "endpoint": "responses", "interface": "resolve"}, ("interface",)),
+    ],
+)
+def test_disabled_llm_validates_explicit_instance_fields(
+    fields: dict[str, object], errors: tuple[str, ...]
+) -> None:
+    row = {"name": "shadow", "interface": "web", "enabled": False, **fields}
+    with pytest.raises(ConfigFailure) as caught:
+        parse_declarations({"providers": {"mixed": {"type": "llm", "instances": [row]}}}, {})
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    for field in errors:
+        assert f"providers.mixed.instances[0].{field}" in caught.value.message
+
+
+def test_disabled_llm_omits_model_and_required_defaults_without_invocation() -> None:
+    row = {
+        "name": "shadow",
+        "interface": "processing",
+        "protocol": "anthropic",
+        "endpoint": "messages",
+        "enabled": False,
+    }
+    data = {"providers": {"mixed": {"type": "llm", "instances": [row]}}}
+    (provider,) = parse_declarations(data, {})
+    assert isinstance(provider, ProviderDeclaration)
+    (instance,) = provider.instances
+    assert instance.model is None and instance.invocation is None
+    assert instance.policy is not None and instance.policy.required_defaults == ("max_tokens",)
+
+
+def test_named_llm_instances_with_same_model_own_independent_defaults() -> None:
+    base = {"interface": "web", "model": "m", "protocol": "openai", "endpoint": "responses"}
+    tools = [{"type": "web_search"}]
+    rows = [
+        {**base, "name": "tools", "extra_body": {"tools": tools}},
+        {**base, "name": "plain", "extra_body": {"tools": []}},
+    ]
+    data = {"providers": {"mixed": {"type": "llm", "instances": rows}}}
+    (provider,) = parse_declarations(data, {})
+    assert isinstance(provider, ProviderDeclaration)
+    first, second = provider.instances
+    assert (first.key.instance, second.key.instance) == ("tools", "plain")
+    tools.clear()
+    invocation = first.invocation
+    assert isinstance(invocation, LLMInvocation)
+    supplied = invocation.extra_body["tools"]
+    assert isinstance(supplied, list)
+    supplied.append({"type": "private"})
+    assert first.invocation == LLMInvocation("mixed", "m", {"tools": [{"type": "web_search"}]})
+    assert second.invocation == LLMInvocation("mixed", "m", {"tools": []})
+
+
 def test_same_model_has_separate_search_and_processing_defaults() -> None:
     from tests.support.instance_config import declare
 
     search_body = {"tools": [{"type": "web_search"}]}
     rows = [
-        {"enabled": True, "model": "same", "extra_body": search_body},
         {
+            "name": "web",
+            "interface": "web",
+            "protocol": "openai",
+            "endpoint": "responses",
+            "enabled": True,
+            "model": "same",
+            "extra_body": search_body,
+        },
+        {
+            "name": "processing",
+            "protocol": "openai",
+            "endpoint": "responses",
             "enabled": True,
             "interface": "processing",
             "model": "same",
             "extra_body": {"tools": []},
         },
     ]
-    table = {"type": "llm", "protocol": "openai", "api_endpoint": "responses", "instances": rows}
+    table = {"type": "llm", "instances": rows}
     (provider,) = declare({"providers": {"primary": table}})
     assert provider.kind == "llm" and provider.active
-    assert (provider.protocol, provider.api_endpoint) == ("openai", "responses")
     web, processing = provider.instances
     assert [(i.order, i.key.instance, i.interface, i.model) for i in provider.instances] == [
         (0, "web", "web", "same"),
         (1, "processing", "processing", "same"),
     ]
-    assert all(i.kind == "llm" and i.endpoint is None for i in provider.instances)
+    assert all(
+        i.kind == "llm" and (i.protocol, i.endpoint) == ("openai", "responses")
+        for i in provider.instances
+    )
     invocation = web.invocation
     assert isinstance(invocation, LLMInvocation)
     tools = invocation.extra_body["tools"]
@@ -77,10 +247,11 @@ def test_web_instances_opt_in_in_provider_declaration_order(tmp_path: Path) -> N
         [providers.fetch]
         type = "llm"
         credentials = [{ api_url = "https://fetch.test", api_key_env = "FETCH" }]
-        protocol = "openai"
-        api_endpoint = "chat_completions"
 
         [[providers.fetch.instances]]
+        name = "processing"
+        protocol = "openai"
+        endpoint = "chat_completions"
         interface = "processing"
         model = "fetch-only"
         enabled = true
@@ -88,21 +259,25 @@ def test_web_instances_opt_in_in_provider_declaration_order(tmp_path: Path) -> N
         [providers.zeta]
         type = "llm"
         credentials = [{ api_url = "https://zeta.test", api_key_env = "ZETA" }]
-        protocol = "openai"
-        api_endpoint = "responses"
 
         [providers.alpha]
         type = "llm"
         credentials = [{ api_url = "https://alpha.test", api_key_env = "ALPHA" }]
-        protocol = "anthropic"
-        api_endpoint = "messages"
 
         [[providers.alpha.instances]]
+        name = "web"
+        interface = "web"
+        protocol = "anthropic"
+        endpoint = "messages"
         enabled = true
         model = "second"
         extra_body.max_tokens = 32
 
         [[providers.zeta.instances]]
+        name = "web"
+        interface = "web"
+        protocol = "openai"
+        endpoint = "responses"
         enabled = true
         model = "first"
 
@@ -110,6 +285,8 @@ def test_web_instances_opt_in_in_provider_declaration_order(tmp_path: Path) -> N
         providers = [{ provider = "fetch", instance = "processing" }]
 
         [[providers.antigravity.instances]]
+        name = "web"
+        interface = "web"
         enabled = true
         """,
         encoding="utf-8",
@@ -142,11 +319,20 @@ def test_web_instances_opt_in_in_provider_declaration_order(tmp_path: Path) -> N
     ],
 )
 def test_llm_instance_requires_one_complete_default(search: object, suffix: str) -> None:
-    web = {"enabled": True, **search} if isinstance(search, dict) else search
+    web = (
+        {
+            "name": "web",
+            "interface": "web",
+            "protocol": "openai",
+            "endpoint": "chat_completions",
+            "enabled": True,
+            **search,
+        }
+        if isinstance(search, dict)
+        else search
+    )
     alias = {
         "type": "llm",
-        "protocol": "openai",
-        "api_endpoint": "chat_completions",
         "instances": [web],
     }
     with pytest.raises(ConfigFailure) as caught:
@@ -159,21 +345,35 @@ def test_llm_instance_requires_one_complete_default(search: object, suffix: str)
 def test_search_requires_nonblank_parent_aliases() -> None:
     llm = {
         "type": "llm",
-        "protocol": "openai",
-        "api_endpoint": "responses",
-        "instances": [{"enabled": True, "model": "m"}],
+        "instances": [
+            {
+                "name": "web",
+                "interface": "web",
+                "protocol": "openai",
+                "endpoint": "responses",
+                "enabled": True,
+                "model": "m",
+            }
+        ],
     }
     for name in (" ", ""):
         with pytest.raises(ConfigFailure, match="name must be non-empty"):
             resolve_with_postprocessor({"providers": {name: llm}}, {})
 
 
-def test_llm_search_checks_the_parent_protocol() -> None:
+def test_llm_search_checks_the_instance_protocol() -> None:
     alias = {
         "type": "llm",
-        "protocol": "openai",
-        "api_endpoint": "messages",
-        "instances": [{"enabled": True, "model": "m"}],
+        "instances": [
+            {
+                "name": "web",
+                "interface": "web",
+                "protocol": "openai",
+                "endpoint": "messages",
+                "enabled": True,
+                "model": "m",
+            }
+        ],
     }
     with pytest.raises(ConfigFailure, match=r"providers\.main.*protocol/endpoint"):
         resolve_with_postprocessor({"providers": {"main": alias}}, {})
@@ -183,17 +383,35 @@ def test_llm_search_owns_trusted_tools_without_reading_unused_aliases_or_fetch()
     body = {"tools": [{"type": "web_search"}], "vendor": {"mode": "configured"}}
     alias = {
         "type": "llm",
-        "protocol": "openai",
-        "api_endpoint": "responses",
         "instances": [
-            {"enabled": True, "model": "m", "extra_body": body},
-            _processor("common", "fetch"),
+            {
+                "name": "web",
+                "interface": "web",
+                "protocol": "openai",
+                "endpoint": "responses",
+                "enabled": True,
+                "model": "m",
+                "extra_body": body,
+            },
+            _processor("common", "fetch", endpoint="responses"),
         ],
         "credentials": [{"api_url": "https://main.test", "api_key_env": "MAIN"}],
     }
     data = {
         "providers": {
-            "ignored": {**alias, "instances": [{}], "credentials": [{"api_key_env": "MISSING"}]},
+            "ignored": {
+                **alias,
+                "instances": [
+                    {
+                        "name": "web",
+                        "interface": "web",
+                        "protocol": "openai",
+                        "endpoint": "responses",
+                        "enabled": False,
+                    }
+                ],
+                "credentials": [{"api_key_env": "MISSING"}],
+            },
             "main": alias,
         },
         "fetch_llm": {"providers": [{"provider": "main", "instance": "common"}]},
@@ -237,7 +455,15 @@ def test_duplicate_search_table_is_a_parse_error(tmp_path: Path, kind: str) -> N
 
 
 def _processor(name: str, model: str, **fields: object) -> dict[str, object]:
-    return {"interface": "processing", "enabled": True, "name": name, "model": model, **fields}
+    return {
+        "protocol": "openai",
+        "endpoint": "chat_completions",
+        "interface": "processing",
+        "enabled": True,
+        "name": name,
+        "model": model,
+        **fields,
+    }
 
 
 def _config(*, search: bool = True) -> dict[str, object]:
@@ -247,16 +473,32 @@ def _config(*, search: bool = True) -> dict[str, object]:
         _processor("judge", "judge-model", extra_body={"scope": {"name": "judge"}}),
     ]
     if search:
-        primary.append({"enabled": True, "model": "search-one", "extra_body": {"entry": {"id": 1}}})
+        primary.append(
+            {
+                "name": "web",
+                "interface": "web",
+                "protocol": "openai",
+                "endpoint": "chat_completions",
+                "enabled": True,
+                "model": "search-one",
+                "extra_body": {"entry": {"id": 1}},
+            }
+        )
         secondary.append(
-            {"enabled": True, "model": "global-model", "extra_body": {"scope": {"name": "global"}}}
+            {
+                "name": "web",
+                "interface": "web",
+                "protocol": "openai",
+                "endpoint": "chat_completions",
+                "enabled": True,
+                "model": "global-model",
+                "extra_body": {"scope": {"name": "global"}},
+            }
         )
     aliases: dict[str, dict[str, object]] = {
         "primary": {
             "instances": primary,
             "type": "llm",
-            "protocol": "openai",
-            "api_endpoint": "chat_completions",
             "credentials": [
                 {"api_url": "https://primary.example.test", "api_key_env": "LLM_A_ENV"}
             ],
@@ -264,8 +506,6 @@ def _config(*, search: bool = True) -> dict[str, object]:
         "secondary": {
             "instances": secondary,
             "type": "llm",
-            "protocol": "openai",
-            "api_endpoint": "chat_completions",
             "credentials": [
                 {
                     "api_url": "https://secondary.example.test",
@@ -297,9 +537,7 @@ _STAGES = ("judge", "safety", "content_clean", "focus_summary")
 def _native_config(protocol: str, endpoint: str, options: dict[str, object]) -> dict[str, object]:
     data = _config(search=False)
     alias = _primary(data)
-    alias.update(
-        protocol=protocol, api_endpoint=endpoint, use_proxy=False, credential_strategy="fill_first"
-    )
+    alias.update(use_proxy=False, credential_strategy="fill_first")
     credentials = alias["credentials"]
     assert isinstance(credentials, list)
     credentials[0].update(
@@ -309,8 +547,18 @@ def _native_config(protocol: str, endpoint: str, options: dict[str, object]) -> 
     assert isinstance(aliases, dict)
     aliases["secondary"]["instances"] = []
     alias["instances"] = [
-        {"enabled": True, "model": "arbitrary-model", "extra_body": options},
-        _processor("common", "arbitrary-model", extra_body=options),
+        {
+            "name": "web",
+            "interface": "web",
+            "protocol": protocol,
+            "endpoint": endpoint,
+            "enabled": True,
+            "model": "arbitrary-model",
+            "extra_body": options,
+        },
+        _processor(
+            "common", "arbitrary-model", protocol=protocol, endpoint=endpoint, extra_body=options
+        ),
     ]
     entry = {"provider": "primary", "instance": "common"}
     data["fetch_llm"] = {
@@ -336,11 +584,19 @@ def test_native_pair_resolves_for_referenced_alias(
     data = _native_config(protocol, endpoint, options)
     aliases = data["providers"]
     assert isinstance(aliases, dict)
-    aliases["secondary"].update(protocol="anthropic", api_endpoint="messages")
+    aliases["secondary"]["instances"] = [
+        {
+            "name": "idle",
+            "interface": "web",
+            "protocol": "anthropic",
+            "endpoint": "messages",
+            "enabled": False,
+        }
+    ]
     resolved = resolve_config(data, {}, {"LLM_A_ENV": "test-identity"})
     provider, inactive = resolved.providers
     assert not inactive.active and not inactive.credentials
-    assert (provider.protocol, provider.api_endpoint) == (protocol, endpoint)
+    assert {(i.protocol, i.endpoint) for i in provider.instances} == {(protocol, endpoint)}
     assert provider.use_proxy is False
     assert provider.credential_strategy == "fill_first"
     (credential,) = provider.credentials
@@ -427,11 +683,15 @@ def test_native_options_validate_referenced_processing_instances(scope: str) -> 
     instances = _primary(data)["instances"]
     assert isinstance(instances, list)
     if scope == "fetch_llm":
-        instances.append(_processor("valid", "shadowed", extra_body={}))
+        instances.append(_processor("valid", "shadowed", endpoint="responses", extra_body={}))
         for stage in _STAGES:
             fetch[stage]["providers"].append({"provider": "primary", "instance": "valid"})
     index = len(instances)
-    instances.append(_processor("invalid", "shadowed", extra_body={"input": "private-value"}))
+    instances.append(
+        _processor(
+            "invalid", "shadowed", endpoint="responses", extra_body={"input": "private-value"}
+        )
+    )
     table["providers"].append({"provider": "primary", "instance": "invalid"})
     with pytest.raises(ConfigFailure) as caught:
         resolve_config(data, {}, _environment())
@@ -495,7 +755,9 @@ def test_messages_requires_budget_in_each_configured_pool(scope: str) -> None:
     assert isinstance(table, dict)
     instances = _primary(data)["instances"]
     assert isinstance(instances, list)
-    instances.append(_processor("missing", "missing-budget"))
+    instances.append(
+        _processor("missing", "missing-budget", protocol="anthropic", endpoint="messages")
+    )
     table["providers"][0] = {"provider": "primary", "instance": "missing"}
     with pytest.raises(ConfigFailure) as caught:
         resolve_config(data, {}, _environment())
@@ -517,18 +779,20 @@ def test_unknown_native_invocation_reports_path_without_alias_value() -> None:
     assert "private-model" not in str(caught.value)
 
 
-@pytest.mark.parametrize("key", ["protocol", "api_endpoint"])
+@pytest.mark.parametrize("key", ["protocol", "endpoint"])
 @pytest.mark.parametrize("fields", [{}, {"value": None}, {"value": ""}, {"value": 3}])
 def test_native_pair_requires_both_nonempty_strings(key: str, fields: dict[str, object]) -> None:
     data = _native_config("openai", "responses", {})
-    primary = _primary(data)
+    rows = _primary(data)["instances"]
+    assert isinstance(rows, list)
+    primary = rows[0]
     primary.pop(key)
     if fields:
         primary[key] = fields["value"]
     with pytest.raises(ConfigFailure) as caught:
         resolve_config(data, {}, _environment())
     assert caught.value.code is ErrorCode.CONFIG_ERROR
-    assert f"providers.primary.{key}" in str(caught.value)
+    assert f"providers.primary.instances[0].{key}" in str(caught.value)
 
 
 @pytest.mark.parametrize("public", [{}, {"providers": []}])
@@ -691,8 +955,9 @@ def test_global_default_presence_requires_explicit_migration(legacy: object) -> 
         resolve_config(data, {}, _environment())
     assert caught.value.code == ErrorCode.CONFIG_ERROR
     assert (
-        "global_default_llm was removed. Migrate to explicit LLM instances and fetch_llm pools."
-        in str(caught.value)
+        "global_default_llm was removed. Migrate to "
+        '[[providers.<name>.instances]] with interface = "processing" '
+        "and fetch_llm pools." in str(caught.value)
     )
     assert "private-marker" not in str(caught.value)
 
@@ -734,12 +999,30 @@ def test_invocation_identity_and_extra_body_are_scoped_to_each_pool() -> None:
     aliases = _config()["providers"]
     assert isinstance(aliases, dict)
     aliases["primary"]["instances"] = [
-        {"enabled": True, "model": "m", "extra_body": public_body},
+        {
+            "name": "web",
+            "interface": "web",
+            "protocol": "openai",
+            "endpoint": "chat_completions",
+            "enabled": True,
+            "model": "m",
+            "extra_body": public_body,
+        },
         _processor("common", "m", extra_body=public_body),
         _processor("Common", "M"),
         _processor("judge", "m", extra_body=stage_body),
     ]
-    aliases["secondary"]["instances"] = [{"enabled": True, "model": "m", "extra_body": stage_body}]
+    aliases["secondary"]["instances"] = [
+        {
+            "name": "web",
+            "interface": "web",
+            "protocol": "openai",
+            "endpoint": "chat_completions",
+            "enabled": True,
+            "model": "m",
+            "extra_body": stage_body,
+        }
+    ]
     aliases["Primary"] = aliases["primary"]
     data = {
         "providers": aliases,
@@ -842,7 +1125,14 @@ def test_llm_config_accepts_public_pool_and_explicit_search() -> None:
     aliases = data["providers"]
     assert isinstance(aliases, dict)
     aliases["primary"]["instances"] = [
-        {"enabled": True, "model": "m-search"},
+        {
+            "name": "web",
+            "interface": "web",
+            "protocol": "openai",
+            "endpoint": "chat_completions",
+            "enabled": True,
+            "model": "m-search",
+        },
         _processor("common", "m-a"),
     ]
     aliases["secondary"]["instances"] = [_processor("common", "m-b")]
@@ -920,10 +1210,15 @@ def test_referenced_llm_alias_resolves_ordered_credentials() -> None:
         "providers": {
             "primary": {
                 "type": "llm",
-                "protocol": "openai",
-                "api_endpoint": "chat_completions",
                 "instances": [
-                    {"enabled": True, "model": "search-model"},
+                    {
+                        "name": "web",
+                        "interface": "web",
+                        "protocol": "openai",
+                        "endpoint": "chat_completions",
+                        "enabled": True,
+                        "model": "search-model",
+                    },
                     _processor("common", "global-model"),
                 ],
                 "credentials": [
@@ -944,11 +1239,10 @@ def test_referenced_llm_alias_resolves_ordered_credentials() -> None:
     resolved = resolve_config(data, {}, _environment())
     assert len(resolved.providers) == 1
     provider = resolved.providers[0]
-    assert (provider.name, provider.protocol, provider.api_endpoint) == (
-        "primary",
-        "openai",
-        "chat_completions",
-    )
+    assert provider.name == "primary"
+    assert {(i.protocol, i.endpoint) for i in provider.instances} == {
+        ("openai", "chat_completions")
+    }
     first, second = provider.credentials
     assert [member.options["api_url"] for member in provider.credentials] == [
         "https://first.example.test",
@@ -1045,8 +1339,6 @@ def test_llm_legacy_alias_fields_are_rejected(key: str, referenced: bool, mixed:
         if referenced
         else {
             "type": "llm",
-            "protocol": "openai",
-            "api_endpoint": "responses",
             "credentials": [{"api_key_env": "MISSING"}],
         }
     )
@@ -1191,8 +1483,6 @@ def test_llm_vendor_defaults_and_unused_provider_settings_are_independent() -> N
     tables["secondary"]["instances"][1]["extra_body"] = vendor_body
     tables["unused"] = {
         "type": "llm",
-        "protocol": "openai",
-        "api_endpoint": "responses",
         "credentials": [{"api_key_env": "MISSING_ENV"}],
     }
     for key, value in (
@@ -1344,7 +1634,7 @@ def _bad_protocol(data: dict[str, object]) -> None:
     assert isinstance(providers, dict)
     primary = providers["primary"]
     assert isinstance(primary, dict)
-    primary["protocol"] = "anthropic"
+    primary["instances"][0]["protocol"] = "anthropic"
 
 
 def _bad_endpoint(data: dict[str, object]) -> None:
@@ -1352,7 +1642,7 @@ def _bad_endpoint(data: dict[str, object]) -> None:
     assert isinstance(providers, dict)
     primary = providers["primary"]
     assert isinstance(primary, dict)
-    primary["api_endpoint"] = "messages"
+    primary["instances"][0]["endpoint"] = "messages"
 
 
 def _bad_concurrency(data: dict[str, object]) -> None:
@@ -1521,8 +1811,6 @@ def test_unreferenced_llm_provider_use_proxy_is_still_validated(value: object) -
     assert isinstance(tables, dict)
     tables["unused"] = {
         "type": "llm",
-        "protocol": "openai",
-        "api_endpoint": "responses",
         "use_proxy": value,
     }
     with pytest.raises(ConfigFailure, match="providers.unused.use_proxy"):

@@ -93,11 +93,10 @@ async def test_opt_in_service_switches(
     raw = _provider_example()
     web = raw["providers"]
     assert isinstance(web, dict)
-    for endpoint in ("discover_papers", "lookup_paper"):
-        web["alphaxiv"][endpoint][0]["enabled"] = academic
-    web["alphaxiv"]["get_paper_content"][0]["enabled"] = fetch
-    web["epochal"]["search"][0]["enabled"] = search
-    web["epochal"]["fetch"][0]["enabled"] = read
+    for row in web["alphaxiv"]["instances"]:
+        row["enabled"] = fetch if row["interface"] == "fetch" else academic
+    for row in web["epochal"]["instances"]:
+        row["enabled"] = read if row["interface"] == "fetch" else search
     env = runtime_environment()
     registry = builtin_definitions()
     for active, ref, value in (
@@ -162,9 +161,8 @@ async def test_alphaxiv_interfaces_reserve_from_one_shared_pool(
     raw = _provider_example()
     web = raw["providers"]
     assert isinstance(web, dict)
-    for endpoint in ("discover_papers", "lookup_paper", "get_paper_content"):
-        web["alphaxiv"][endpoint][0]["enabled"] = True
-    web["epochal"]["search"][0]["enabled"] = web["epochal"]["fetch"][0]["enabled"] = True
+    for row in (*web["alphaxiv"]["instances"], *web["epochal"]["instances"]):
+        row["enabled"] = True
     for table in (web["alphaxiv"], web["epochal"]):
         table["credentials"][0]["max_concurrency"] = 1
     if separate:
@@ -279,12 +277,30 @@ async def test_runtime_instantiates_only_enabled_academic_providers_in_configure
     providers.update(
         {
             "core": {
-                "search_works": [{"enabled": True}],
+                "instances": [
+                    {
+                        "name": "search_works",
+                        "interface": "academic",
+                        "endpoint": "search_works",
+                        "enabled": True,
+                    }
+                ],
                 "credentials": [{"api_key_env": "ENV_CORE", "max_concurrency": 4}],
             },
-            "arxiv": {"query": [{"enabled": False}]},
+            "arxiv": {
+                "instances": [
+                    {
+                        "name": "query",
+                        "interface": "academic",
+                        "endpoint": "query",
+                        "enabled": False,
+                    }
+                ]
+            },
             "openalex": {
-                "works": [{"enabled": True}],
+                "instances": [
+                    {"name": "works", "interface": "academic", "endpoint": "works", "enabled": True}
+                ],
                 "credentials": [{"api_key_env": "ENV_PAPER", "max_concurrency": 2}],
             },
         }
@@ -393,7 +409,19 @@ async def test_dblp_runtime_preserves_selected_endpoint_and_query(
 ) -> None:
     credential = {} if api_url is None else {"api_url": api_url}
     raw = runtime_config(
-        {"dblp": {"search_publ": [{"enabled": True}], "credentials": [credential]}}
+        {
+            "dblp": {
+                "instances": [
+                    {
+                        "name": "search_publ",
+                        "interface": "academic",
+                        "endpoint": "search_publ",
+                        "enabled": True,
+                    }
+                ],
+                "credentials": [credential],
+            }
+        }
     )
     raw["retry"] = {"max_attempts": 2}
     registry = builtin_definitions()
@@ -454,11 +482,21 @@ async def test_valyu_interfaces_select_members_of_one_pool(
     raw = runtime_config(
         {
             "valyu": {
-                "search": [
-                    {"name": "general", "interface": "web", "enabled": web},
-                    {"name": "papers", "interface": "academic", "enabled": academic},
+                "instances": [
+                    {"endpoint": "search", "name": "general", "interface": "web", "enabled": web},
+                    {
+                        "endpoint": "search",
+                        "name": "papers",
+                        "interface": "academic",
+                        "enabled": academic,
+                    },
+                    {
+                        "name": "contents",
+                        "interface": "fetch",
+                        "endpoint": "contents",
+                        "enabled": web,
+                    },
                 ],
-                "contents": [{"enabled": web}],
                 "credentials": members("web"),
                 "credential_strategy": "fill_first",
             }
@@ -546,7 +584,9 @@ async def test_academic_and_oa_credential_endpoints_and_contacts(
     providers.update(
         {
             "crossref": {
-                "works": [{"enabled": True}],
+                "instances": [
+                    {"name": "works", "interface": "academic", "endpoint": "works", "enabled": True}
+                ],
                 "credentials": [
                     {"api_url": f"https://crossref-{i}.test", "contact_email_env": env}
                     for i, env in enumerate(("FIRST", "SECOND"))
@@ -557,8 +597,11 @@ async def test_academic_and_oa_credential_endpoints_and_contacts(
     providers.update(
         {
             "unpaywall": {
-                "doi": [
+                "instances": [
                     {
+                        "name": "doi",
+                        "interface": "resolve",
+                        "endpoint": "doi",
                         "enabled": True,
                         "extra_body": {"filter": "图 +&"} if configured else {},
                     }
@@ -718,13 +761,23 @@ async def build_oa_runtime(
     providers = raw["providers"]
     assert isinstance(providers, dict)
     providers.update(
-        {"openalex": {"works": [{"enabled": True}], "credentials": [{"api_key_env": "ENV_A"}]}}
+        {
+            "openalex": {
+                "instances": [
+                    {"name": "works", "interface": "academic", "endpoint": "works", "enabled": True}
+                ],
+                "credentials": [{"api_key_env": "ENV_A"}],
+            }
+        }
     )
     providers.update(
         {
             "unpaywall": {
-                "doi": [
+                "instances": [
                     {
+                        "name": "doi",
+                        "interface": "resolve",
+                        "endpoint": "doi",
                         "enabled": True,
                         "extra_body": resolve_defaults if resolve_defaults is not None else {},
                     }
@@ -738,7 +791,12 @@ async def build_oa_runtime(
     raw["retry"] = {"max_attempts": 2, "request_timeout_seconds": 3}
     if command is not None:
         providers.update(
-            {"antigravity": {"command": str(command), "instances": [{"enabled": True}]}}
+            {
+                "antigravity": {
+                    "command": str(command),
+                    "instances": [{"interface": "web", "name": "web", "enabled": True}],
+                }
+            }
         )
     config = resolve_config(
         raw,

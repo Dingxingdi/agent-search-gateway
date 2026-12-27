@@ -7,11 +7,12 @@ import subprocess
 import sys
 import tarfile
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 from scripts.verify_pypi_distributions import NAME as NAME
 from scripts.verify_pypi_distributions import inspect_distributions
@@ -20,8 +21,12 @@ ROOT = Path(__file__).resolve().parents[2]
 VERSION: str = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))["project"]["version"]
 _REPO = "https://github.com/Dingxingdi/agent-search-gateway.git"
 _COMMITS = {
-    "7.0.0": "000e144c5dbc42eb74841758aede99bec900de72",
-    "7.1.0": "0474d8907898eac3ae765a790ee1cac22478927e",
+    "0.18.0": "b8dc3eb1e3cceee7f7696ad640b56fe27dc770be",
+    "0.19.0": "45ca4ab3c1b457ebab79199eaaa9f5b8ba00b9e3",
+}
+_TAG_OIDS = {
+    "0.18.0": "308f3af3ea330c7536e0e64bcaa3c2f23c201716",
+    "0.19.0": "8b9af6950c7ff8ec80088451f72f325f65c033d8",
 }
 _COMMANDS = (NAME, "asg", f"{NAME}-mcp")
 
@@ -65,7 +70,12 @@ class Installation:
     def python(self) -> Path:
         return self.home / "tools" / NAME / "bin/python"
 
-    def run(self, *args: str | Path, cwd: Path | None = None) -> str:
+    def run(
+        self,
+        *args: str | Path,
+        cwd: Path | None = None,
+        probe_failures: Mapping[int, str] | None = None,
+    ) -> str:
         # Preserve only network settings. Never inherit PYTHONPATH, VIRTUAL_ENV, other
         # uv paths, provider credentials or an installed Gateway executable on PATH.
         network = {
@@ -87,14 +97,18 @@ class Installation:
                 "GIT_TERMINAL_PROMPT": "0",
             },
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.PIPE if probe_failures is None else subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             text=True,
             timeout=180,
         )
         if result.returncode:
+            # A probe may expose a fixed label for an exit code, never child diagnostics.
+            if probe_failures is not None and result.returncode in probe_failures:
+                raise AssertionError(probe_failures[result.returncode])
             # Git/uv diagnostics can include proxy credentials.
             raise AssertionError(f"{Path(args[0]).name} exited {result.returncode}")
-        return result.stdout
+        return result.stdout or ""
 
     def copy_checkout(self) -> Path:
         # Let setuptools write any build and egg-info files only to this isolated copy.
@@ -130,19 +144,41 @@ class Installation:
 
     def install_tag(self, version: str, *, mcp: bool) -> None:
         tag = f"v{version}"
-        ref = f"refs/tags/{tag}^{{}}"
-        assert self.run("git", "ls-remote", _REPO, ref).split() == [_COMMITS[version], ref]
+        ref = f"refs/tags/{tag}"
+        peeled = f"{ref}^{{}}"
+        remote = self.run("git", "ls-remote", _REPO, ref, peeled)
+        assert sorted(remote.splitlines()) == sorted(
+            [f"{_TAG_OIDS[version]}\t{ref}", f"{_COMMITS[version]}\t{peeled}"]
+        ), tag
         extra = "[mcp]" if mcp else ""
         self.install(f"{NAME}{extra} @ git+{_REPO}@{tag}")
         self.check_tag(version, mcp=mcp)
 
-    def check_tag(self, version: str, *, mcp: bool) -> None:
-        self.check(version, mcp=mcp)
+    def _direct_url(self) -> dict[str, Any]:
         probe = (
             "from importlib.metadata import distribution\n"
             f"print(distribution({NAME!r}).read_text('direct_url.json'))"
         )
         metadata = json.loads(self.run(self.python, "-I", "-c", probe))
+        assert isinstance(metadata, dict)
+        return metadata
+
+    def install_candidate(self, source: Path, *, mcp: bool) -> None:
+        extra = "[mcp]" if mcp else ""
+        source = source.resolve()
+        if source.is_dir():
+            self.install(f".{extra}", cwd=source)
+        else:
+            self.install(f"{NAME}{extra} @ {source.as_uri()}")
+        self.check(VERSION, mcp=mcp)
+        metadata = self._direct_url()
+        assert metadata["url"].removesuffix("/") == source.as_uri(), "wrong candidate source"
+        kind = "dir_info" if source.is_dir() else "archive_info"
+        assert isinstance(metadata.get(kind), dict), "wrong candidate source type"
+
+    def check_tag(self, version: str, *, mcp: bool) -> None:
+        self.check(version, mcp=mcp)
+        metadata = self._direct_url()
         assert metadata["url"] == _REPO
         assert metadata["vcs_info"]["commit_id"] == _COMMITS[version]
         assert metadata["vcs_info"]["requested_revision"] == f"v{version}"

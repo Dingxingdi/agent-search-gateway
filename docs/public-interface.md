@@ -1,10 +1,12 @@
 # Public interface and compatibility policy
 
-`agent-search-gateway` retains its alpha development status. Starting with `1.0.0`, the project commits to compatibility for its documented user-facing interfaces.
+`agent-search-gateway` is in alpha. During 0.x development, a [minor version](#versioning) can change a documented interface. Check the release notes before upgrading.
 
 ## Supported user-facing interfaces
 
-This policy covers v12.0.0, which introduces named provider instances. For earlier releases, see the [v11.2.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.2.0/docs/public-interface.md), [v11.1.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.1.0/docs/public-interface.md), [v11.0.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.0.0/docs/public-interface.md), [v10.1.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v10.1.0/docs/public-interface.md), or [v9.0.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v9.0.0/docs/public-interface.md).
+This policy describes the v0.29.0 source. Use the policy and template matching `asg --version` for a published package. [Migrate the configuration and Status consumers](../README.md#provider-configuration-migration) before switching to the new instance format.
+
+Named provider instances first appeared in v0.28.0. The [original v0.28.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/19d01878b82f01f9b7b0af30f4222c50a4719970/docs/public-interface.md) covers Native endpoint arrays and provider-level LLM protocols. These links use the [historical mapping](designs/architectures/20261227-release-history-migration.md#11-版本对照和清理边界) and open the original source policies under their old numbers. See the [v0.27.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/c2816c43c52850c43a48d93569d34ab3aa38071c/docs/public-interface.md), [v0.26.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/d71f1c2e8f1e04312fce4a738e4a85db07aaeac5/docs/public-interface.md), [v0.25.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/0382b698d5811ade61bd57ef7bd5fe571abb638c/docs/public-interface.md), [v0.24.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/485c8664699a3ed80475c63848c950d56a3c4c7a/docs/public-interface.md), or [v0.22.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/877ccce425d7f61ee2383a4d27b8e2d221415680/docs/public-interface.md).
 
 - the `agent-search-gateway` executable and the commands documented in the README and `--help` output;
 - the optional `agent-search-gateway-mcp` command, documented tool arguments and MCP text/error contracts;
@@ -33,11 +35,11 @@ Both executables provide `search [--keywords TERM ...] [--question TEXT] [--prov
 
 Run `asg status` to find the exact, case-sensitive provider and instance names. Provider names cannot contain a colon. Each entry accepts only optional `instance` and `extra_body` fields. Use an enabled `web` or `academic` instance. Unknown or disabled targets, Fetch-only instances, internal roles and invalid overrides fail the entire request before scheduling. Validation covers even calls that lack inputs.
 
-The gateway follows provider declaration order and then request array order. JSON key order has no effect. An entry without `instance` expands to all enabled search instances of its provider, Web before Academic and in endpoint and row order within each interface. Each gets an independent copy of its defaults. With both template Valyu searches enabled, `{"valyu":[{},{"instance":"web"}]}` requests Web, Academic and Web, with three potential charges. A single explicit `web` entry excludes Academic even with `include_others`. Incompatible inputs skip the affected calls. arXiv requires keywords, LLMs and Agents require the question, and Parallel can use a distinct question as its objective unless already supplied. There is no translation or rewriting.
+The gateway follows provider declaration order and then request array order. JSON key order has no effect. An entry without `instance` expands to all enabled search instances of its provider, Web before Academic and in instance array order within each interface. Each gets an independent copy of its defaults. With both template Valyu searches enabled, `{"valyu":[{},{"instance":"web"}]}` requests Web, Academic and Web, with three potential charges. A single explicit `web` entry excludes Academic even with `include_others`. Incompatible inputs skip the affected calls. arXiv requires keywords, LLMs and Agents require the question, and Parallel can use a distinct question as its objective unless already supplied. There is no translation or rewriting.
 
-Enabled Linkup `search` requires `extra_body.depth` (for example `"standard"`). Enabled alphaXiv `discover_papers` requires `extra_body.difficulty`. Each enabled LLM instance needs a nonblank `model` and accepts protocol-specific `extra_body`. Antigravity accepts an optional configured model and no native options. Request-level `interface` and `model` selectors are rejected. Add a separate instance and restart to offer another model.
+Enabled Linkup `search` requires `extra_body.depth` (for example `"standard"`). Enabled alphaXiv `discover_papers` requires `extra_body.difficulty`. Each enabled LLM instance needs a nonblank `model` and accepts protocol-specific `extra_body`. Antigravity accepts an optional configured model and no native options. Search and Fetch reject `interface`, `model`, `protocol` and `endpoint` as request or selector fields. Add a separate instance and restart to offer another model.
 
-**Breaking migration in v9.0.0.** The previous family-specific CLI and MCP operations, old Fetch names, `query`, `prompt`, `scope`, flat Search `provider` and `model`, Search `options` and the `search_llm` and `search_agent` tables are rejected. See [all replacements and deployment steps](../README.md#unified-search-migration).
+**Breaking migration in v0.22.0.** The previous family-specific CLI and MCP operations, old Fetch names, `query`, `prompt`, `scope`, flat Search `provider` and `model`, Search `options` and the `search_llm` and `search_agent` tables are rejected. See [all replacements and deployment steps](../README.md#unified-search-migration).
 
 Search waits for every scheduled invocation. One successful batch, even an empty one, suffices. Search publishes one `search-<request_id>.jsonl` file. An empty success is a zero-byte file. Every row has a `type`. Native and generated Web calls produce `web` rows containing only `type`, `url` and `abstract`. A generated record does not establish that retrieval occurred. Native and generated academic results supply `paper` rows, aggregated together after discovery and emitted last. Suppress a Web row only for a duplicate normalized Web URL or an exact normalized paper landing URL match. Keep admitted body candidates for Fetch, including those from suppressed rows. See [exact row examples](../README.md#fetch-and-results).
 
@@ -50,11 +52,16 @@ Use this complete configuration with the [migration steps](../README.md#provider
 ```toml
 [providers.deepseek]
 credential_strategy = "round_robin"
-[[providers.deepseek.search]]
+[[providers.deepseek.instances]]
+interface = "web"
+endpoint = "search"
 name = "web"
 enabled = true
 
-[[providers.deepseek.fetch]]
+[[providers.deepseek.instances]]
+name = "fetch"
+interface = "fetch"
+endpoint = "fetch"
 enabled = true
 
 [[providers.deepseek.credentials]]
@@ -66,8 +73,6 @@ min_interval_seconds = 0.5
 
 [providers.deepseek_llm]
 type = "llm"
-protocol = "openai"
-api_endpoint = "chat_completions"
 
 [[providers.deepseek_llm.credentials]]
 api_url = "https://api.deepseek.com"
@@ -77,21 +82,33 @@ rate_limits = [{ requests = 10, period_seconds = 60 }]
 min_interval_seconds = 0.5
 
 [[providers.deepseek_llm.instances]]
+name = "web"
+protocol = "openai"
+endpoint = "chat_completions"
 interface = "web"
 enabled = true
 model = "example-model"
 
 [[providers.deepseek_llm.instances]]
+name = "academic"
+protocol = "openai"
+endpoint = "chat_completions"
 interface = "academic"
 enabled = true
 model = "example-model"
 
 [[providers.deepseek_llm.instances]]
+name = "fetch"
+protocol = "openai"
+endpoint = "chat_completions"
 interface = "fetch"
 enabled = true
 model = "example-model"
 
 [[providers.deepseek_llm.instances]]
+name = "processing"
+protocol = "openai"
+endpoint = "chat_completions"
 interface = "processing"
 enabled = true
 model = "example-model"
@@ -103,19 +120,24 @@ credential_strategy = "fill_first"
 api_url = "https://api.valyu.ai"
 api_key_env = "KEY_C"
 
-[[providers.valyu.search]]
+[[providers.valyu.instances]]
+endpoint = "search"
 name = "web"
 interface = "web"
 enabled = true
 extra_body.max_num_results = 5
 
-[[providers.valyu.search]]
+[[providers.valyu.instances]]
+endpoint = "search"
 name = "academic"
 interface = "academic"
 enabled = true
 extra_body.max_num_results = 10
 
-[[providers.valyu.contents]]
+[[providers.valyu.instances]]
+name = "contents"
+interface = "fetch"
+endpoint = "contents"
 enabled = true
 extra_body.extract_effort = "normal"
 
@@ -126,14 +148,17 @@ pass_env = []
 max_concurrency = 1
 
 [[providers.antigravity.instances]]
+name = "web"
 interface = "web"
 enabled = true
 
 [[providers.antigravity.instances]]
+name = "academic"
 interface = "academic"
 enabled = true
 
 [[providers.antigravity.instances]]
+name = "fetch"
 interface = "fetch"
 enabled = true
 
@@ -229,7 +254,14 @@ Call `status` with `{}`. This snapshot shows nine public instances. The tenth, `
     },
     "openai_main": {
       "type": "llm",
-      "instances": {"papers": {"interface": "academic", "model": "local_model"}}
+      "instances": {
+        "papers": {
+          "interface": "academic",
+          "protocol": "openai",
+          "endpoint": "chat_completions",
+          "model": "local_model"
+        }
+      }
     },
     "antigravity": {
       "type": "agent",
@@ -249,7 +281,7 @@ The optional `agent-search-gateway-mcp` executable uses STDIO by default (`--tra
 | `fetch(url, focus?, options?)` | Fetch an HTTP(S) URL directly, with an optional focus. |
 | `status()` | Return JSON text with `running` and a `providers` map. Each provider has a `type` and an `instances` object keyed by exact name. |
 
-For `status`, omit arguments or pass `{}`. A successful observation returns one `TextContent` with `isError=false`. Each enabled [public instance](#named-instance-example) shows its interface and, where applicable, native endpoint or configured model. Callers cannot select a Fetch provider. Use non-sensitive names and model identifiers.
+For `status`, omit arguments or pass `{}`. A successful observation returns one `TextContent` with `isError=false`. Each enabled [public instance](#named-instance-example) shows its `interface`. Native instances add `endpoint`, LLM instances add `protocol`, `endpoint` and `model`, and Agent instances add `model` only when configured. Callers cannot select a Fetch provider. Use non-sensitive names and model identifiers.
 
 A running daemon with no public interfaces returns `{"running":true,"providers":{}}`. A missing socket is a successful offline observation, `{"running":false,"providers":{}}`. Other connection failures and unavailable inventories return a safe tool error with `isError=true`. Confirmed shutdown reports `daemon_shutting_down`. See [complete tool inputs](../README.md#mcp-request-examples).
 
@@ -276,9 +308,9 @@ Unknown tools and schema violations (including extra fields and wrong types) pro
 
 ### Provider options
 
-**Breaking request change in v10.0.0.** Optional Web, academic and OA fields absent from configuration and the call are omitted upstream. Review [how to restore v9 requests](../README.md#migrating-provider-request-options) and [supplier defaults and costs](provider-rate-limits.md#native-request-options-and-costs). Upgrades preserve explicit values and never rewrite the installed file.
+**Breaking request change in v0.23.0.** Optional Web, academic and OA fields absent from configuration and the call are omitted upstream. Review [how to restore v0.22.0 requests](../README.md#migrating-provider-request-options) and [supplier defaults and costs](provider-rate-limits.md#native-request-options-and-costs). Upgrades preserve explicit values and never rewrite the installed file.
 
-**Breaking TOML change in v8.0.0.** Use the documentation and sample for your installed version. Migrate the [11 removed settings](../README.md#provider-options-migration) in Parallel, Firecrawl, open-webSearch and arXiv by hand, including disabled providers. Use matching versions of the CLI, daemon, MCP server and sample. Run `asg doctor` after editing and restart the daemon and MCP server.
+**Breaking TOML change in v0.21.0.** Use the documentation and sample for your installed version. Migrate the [11 removed settings](../README.md#provider-options-migration) in Parallel, Firecrawl, open-webSearch and arXiv by hand, including disabled providers. Use matching versions of the CLI, daemon, MCP server and sample. Run `asg doctor` after editing and restart the daemon and MCP server.
 
 Use an entry’s `extra_body` for native Search fields. Fetch accepts a single CLI `--options` JSON object or MCP `options` object. See the [runnable examples](../README.md#provider-options).
 
@@ -286,7 +318,7 @@ Use an entry’s `extra_body` for native Search fields. Fetch accepts a single C
 |---|---|---|
 | `search` | `extra_body` on a native endpoint row or LLM instance | One entry per selection, with optional expansion |
 | `fetch` | `extra_body` on a native endpoint row or LLM instance | `options.<provider>.extra_body` then `options.<provider>.instances.<name>.extra_body` |
-| OA lookup | `extra_body` on `[[providers.unpaywall.doi]]` | Configuration only, on an eligible normalized DOI cache miss |
+| OA lookup | `extra_body` on `[[providers.unpaywall.instances]]` (`endpoint = "doi"`) | Configuration only, on an eligible normalized DOI cache miss |
 | Fetch LLM stages | `extra_body` on the referenced `processing` instance | Configuration only |
 
 Provider-wide Fetch overrides apply to all enabled Fetch instances of that provider. Named overrides apply last. Every layer is validated before cache lookup. Neither changes selection or priority. An Agent entry accepts no `extra_body`. Requests cannot change a model, executable, flags, credentials, endpoints, proxy, transport or rate settings.
@@ -301,9 +333,11 @@ Keep secrets in the credential system. Option values reach the provider and can 
 
 ### HTTP provider configuration
 
-Declare each provider once. Give each operation its own `[[providers.<name>.<endpoint>]]` or `[[providers.<name>.instances]]` row. Each row defaults to disabled. Native names default to the endpoint. LLM and Agent names default to the interface, which defaults to `web`. Names must be unique within a provider, including disabled rows. See [provider configuration migration](../README.md#provider-configuration-migration).
+Declare each provider once. Give each operation or set of defaults its own `[[providers.<name>.instances]]` row. Every row needs a nonblank `name` and `interface`, even when disabled. Names are case-sensitive and unique within a provider across all interfaces and endpoints. Only TOML booleans are valid for `enabled`. Omitted `enabled` means `true`. Before restarting, set `enabled = false` on previously disabled instances, including old Agent rows already carrying a name and interface. See [provider configuration migration and rollback](../README.md#provider-configuration-migration).
 
-**Breaking configuration change:** every enabled or referenced HTTP Web, academic, OA and LLM provider requires a nonempty ordered `credentials` array, declared with `[[providers.<name>.credentials]]`. Put existing endpoint fields, environment-variable authentication references and optional limits in each member. Endpoint names remain `api_url` or the provider's existing dedicated fields; TinyFish retains both `search_api_url` and `fetch_api_url`. Provider tables retain `use_proxy`, shared options and LLM protocol settings. Endpoint and instance rows carry their own defaults. Configure Search defaults separately from Fetch invocations. Write provider fields before its first credentials table and use full paths for subsequent business subtables.
+Native rows require a registered `endpoint` with a supported interface (`web`, `academic`, `fetch` or internal `resolve`). They reject `protocol` and `model`. LLM rows require both `protocol` and `endpoint` for `web`, `academic`, `fetch` or internal `processing`. Agent rows support only `web`, `academic` and `fetch`. They accept an optional model and reject `protocol`, `endpoint` and `extra_body`. The array determines declaration order. Old endpoint arrays, provider-level `protocol` and `api_endpoint` are rejected.
+
+**Breaking configuration change:** every enabled or referenced HTTP Web, academic, OA and LLM provider requires a nonempty ordered `credentials` array, declared with `[[providers.<name>.credentials]]`. Put existing endpoint fields, environment-variable authentication references and optional limits in each member. Endpoint names remain `api_url` or the provider's existing dedicated fields; TinyFish retains both `search_api_url` and `fetch_api_url`. Provider tables retain `use_proxy` and shared options. Each instance carries its own defaults. Configure Search defaults separately from Fetch invocations. Write provider fields before its first credentials table and use full paths for subsequent business subtables.
 
 Old provider-level endpoint/authentication/limit fields and `default_max_concurrency`, including mixed old/new configurations, are rejected with migration errors. Move them manually into each member. To retain previous concurrency, explicitly set its former value on each applicable member; omission now means no capacity gate. Upgrades do not convert user configuration.
 
@@ -319,7 +353,10 @@ For example, two independently configured Jina endpoints can omit all limits:
 [providers.jina]
 credential_strategy = "round_robin"
 
-[[providers.jina.reader]]
+[[providers.jina.instances]]
+name = "reader"
+interface = "fetch"
+endpoint = "reader"
 enabled = true
 
 [[providers.jina.credentials]]
@@ -347,7 +384,7 @@ Nimble (`nimble`), Context.dev (`context_dev`) and Valyu (`valyu`) each support 
 
 Context.dev Search accepts queries of 1–500 characters. The adapter rejects queries outside this range before sending an HTTP request. When using `--providers '{"context_dev":[{"instance":"web_search"}]}'`, shorten an overlong query or select another enabled Search provider.
 
-Academic Valyu uses a `[[providers.valyu.search]]` row with `interface = "academic"`. Paper search records can have sparse metadata. The actual Valyu result ID is retained internally as `source_id`, without a new public identifier; `sources` lists provider names. Whole-paper ID granularity and cross-query stability are not required. Missing DOI/arXiv identifiers and insufficient bibliographic evidence may leave duplicate papers. Only an explicitly supplied abstract populates `abstract`. The gateway discards descriptions and content excerpts. Valyu shares one credential pool across Web, Academic and Fetch. Standard Valyu Search can retrieve and charge for upstream content discarded by the gateway. Optional settings `response_length` and `max_num_results` do not enforce a shared billing cap. [Background on Valyu billing](https://github.com/Dingxingdi/agent-search-gateway/issues/119) Larger academic pages can increase the number of uncached DOIs sent to an enabled OA resolver.
+Academic Valyu uses a `[[providers.valyu.instances]]` (`endpoint = "search"`) row with `interface = "academic"`. Paper search records can have sparse metadata. The actual Valyu result ID is retained internally as `source_id`, without a new public identifier; `sources` lists provider names. Whole-paper ID granularity and cross-query stability are not required. Missing DOI/arXiv identifiers and insufficient bibliographic evidence may leave duplicate papers. Only an explicitly supplied abstract populates `abstract`. The gateway discards descriptions and content excerpts. Valyu shares one credential pool across Web, Academic and Fetch. Standard Valyu Search can retrieve and charge for upstream content discarded by the gateway. Optional settings `response_length` and `max_num_results` do not enforce a shared billing cap. [Background on Valyu billing](https://github.com/Dingxingdi/agent-search-gateway/issues/119) Larger academic pages can increase the number of uncached DOIs sent to an enabled OA resolver.
 
 ### Migrating dblp to v1
 
@@ -355,14 +392,14 @@ When `api_url` is omitted, dblp sends publication searches to `https://api.dblp.
 
 Upgrading leaves installed TOML intact. Edit the existing `[[providers.dblp.credentials]]` URL and replace both `min_interval_seconds` and `rate_limits`. Check custom endpoints before copying either policy. The 2026-12-23 checks observed the following windows.
 
-- For identified access, set `extra_body.app` in `[[providers.dblp.search_publ]]` to the [template identifier](../config.example.toml) for your release. Use 0.5 s between starts and both 20/10 s and 120/60 s. No daily window was advertised.
+- For identified access, set `extra_body.app` in `[[providers.dblp.instances]]` (`endpoint = "search_publ"`) to the [template identifier](../config.example.toml) for your release. Use 0.5 s between starts and both 20/10 s and 120/60 s. No daily window was advertised.
 - For anonymous access, remove the identifier. Use 1 s between starts and all three windows of 10/10 s, 60/60 s and 600/86400 s.
 
 After editing, restart the daemon. To disable dblp, set `enabled = false` and restart. The adapter supplies no implicit `app`. Each HTTP attempt counts against the credential's rolling limits, even with an overridden `app`. A restart clears local history. Other clients can still consume the upstream quota. Valid empty XML hits succeed, HTML challenges fail protocol validation, and HTTP 429 follows shared retry and cooldown rules.
 
 ### ZenRows and Decodo
 
-Both providers start disabled. Enable each desired instance independently with `enabled = true`. ZenRows uses two `[[providers.zenrows.scrape]]` rows with `name` and `interface` set to `web` or `fetch`. Decodo uses `search` and `scrape`. Supply the corresponding environment variables and restart the daemon.
+Both providers start disabled. Enable each desired instance independently with `enabled = true`. ZenRows uses two `[[providers.zenrows.instances]]` (`endpoint = "scrape"`) rows with `name` and `interface` set to `web` or `fetch`. Decodo uses `search` and `scrape`. Supply the corresponding environment variables and restart the daemon.
 
 | Provider | Member `api_url` | Example `api_key_env` | Adapter paths |
 |---|---|---|---|
@@ -385,7 +422,7 @@ For each `done` response, Search selects `search_results` if present, even when 
 
 For example, with `description` set to `First.` and `outline` set to `[" First. ", "", "First.", null, "Second."]`, the updated snippet is `First. Second.` and the legacy snippet is `First.`. Longer snippets can increase downstream token use. They remain search metadata and never populate the Fetch cache.
 
-The commented examples in `[providers.decodo]` leave both default requests unchanged.
+The template leaves both options commented out. Set them on the matching `[[providers.decodo.instances]]` rows, `search` for `limit` and `scrape` for `main_content`.
 
 - [Updated Search](https://help.decodo.com/docs/web-data-api-search-introduction) accepts `extra_body.limit` from 1–20 (upstream default 10). [Search parameters](https://help.decodo.com/docs/web-data-api-search-parameters) give `geo` precedence over `gl` and ignore `page`, `locale`, `uule`, `url` and `input_encoding`. Gateway field protections still apply. The gateway does not simulate pagination.
 - `extra_body.main_content` defaults off for [real-time universal Fetch](https://help.decodo.com/docs/web-data-api-scrape-parameters). Enabling it can remove headers, footers, navigation, sidebars and useful links. The gateway still controls the URL and Markdown flag.
@@ -461,7 +498,7 @@ To roll back, restore the previous configuration and matching binaries together.
 
 [All three endpoints](../README.md#alphaxiv-paper-search-and-fetch) start disabled. All instances use one ordered credentials array with the full `api_url` of `https://api.alphaxiv.org/mcp/v1` and a Bearer key resolved through `api_key_env` (sample name `ALPHAXIV_API_KEY`). Supply the key to the daemon and restart after edits.
 
-**Search.** Enable `[[providers.alphaxiv.discover_papers]]` and `[[providers.alphaxiv.lookup_paper]]` independently. Select each by its endpoint name. If both are enabled and selected, each gets its own reservation.
+**Search.** Enable `[[providers.alphaxiv.instances]]` (`endpoint = "discover_papers"`) and `[[providers.alphaxiv.instances]]` (`endpoint = "lookup_paper"`) independently. Select each by its configured instance name. If both are enabled and selected, each gets its own reservation.
 
 | Search input per entry | First attempt |
 |---|---|
@@ -473,7 +510,7 @@ Configure `extra_body.difficulty` as a finite number from 1 through 10. Booleans
 
 Declare discovery before lookup to preserve that source order when expanding both, regardless of completion order. A successful branch, including an empty result, survives a sibling failure without replay. Paper aggregation handles duplicate identifiers. Preview text alone cannot supply a full abstract.
 
-**Fetch.** Set `enabled = true` under `[[providers.alphaxiv.get_paper_content]]`. On a cache miss, eligible normalized HTTP(S) links use `arxiv.org/abs/{id}`, `arxiv.org/pdf/{id}` or `alphaxiv.org/abs/{id}`. The corresponding `www` hosts, modern arXiv IDs with a version and the optional `.pdf` suffix on PDF paths are accepted. Userinfo, unexpected ports, extra query data and lookalike hosts disqualify the URL for alphaXiv. Other providers can still try it.
+**Fetch.** Set `enabled = true` under `[[providers.alphaxiv.instances]]` (`endpoint = "get_paper_content"`). On a cache miss, eligible normalized HTTP(S) links use `arxiv.org/abs/{id}`, `arxiv.org/pdf/{id}` or `alphaxiv.org/abs/{id}`. The corresponding `www` hosts, modern arXiv IDs with a version and the optional `.pdf` suffix on PDF paths are accepted. Userinfo, unexpected ports, extra query data and lookalike hosts disqualify the URL for alphaXiv. Other providers can still try it.
 
 A selected read sends the paper URL, preserving any version, and `fullText=true` to `get_paper_content`. Fetch accepts no tuning fields. It uses extracted text without downloading a PDF or requesting a generated report. A missing paper permits fallback. The landing page and PDF have distinct URL cache entries.
 
@@ -500,9 +537,11 @@ Under `[input_limits]`, the defaults are `llm_request_body_bytes = 131072` for t
 
 ### LLM endpoint configuration
 
-For each custom LLM, set `type = "llm"` under `[providers.<name>]`. Set both `protocol` and `api_endpoint` on each alias. Each credential's `api_key_env` names the daemon environment variable containing its key. The gateway appends the fixed path to the credential's `api_url`. Use a base URL without the endpoint suffix.
+For each custom LLM, set `type = "llm"` under `[providers.<name>]`. Set both `protocol` and `endpoint` on each instance. All credentials must support all enabled pairs and models in the pool. Each credential's `api_key_env` names the daemon environment variable containing its key. The gateway appends the fixed path to the credential's `api_url`. Use a base URL without the endpoint suffix.
 
-| `protocol` / `api_endpoint` | Example base URL | Fixed path | Request headers |
+[Different protocols can share one pool](../README.md#mixed-protocols-in-one-pool). All instances share the provider’s credential order and selection strategy. Each member’s limits apply across those instances. There is no per-instance credential filter or model discovery. Split incompatible connections across LLM providers and update the affected references. Credentials using the same key still share quota.
+
+| `protocol` / `endpoint` | Example base URL | Fixed path | Request headers |
 |---|---|---|---|
 | `openai` / `chat_completions` | `https://api.openai.com` | `/v1/chat/completions` | Bearer authorization |
 | `openai` / `responses` | `https://api.openai.com` | `/v1/responses` | Bearer authorization |
@@ -515,7 +554,7 @@ These endpoints accept synchronous, single-turn calls and return terminal text t
 
 ### Fetch LLM pools and Search invocations
 
-**v4.0.0 introduces a breaking configuration change.** Fetch
+**v0.13.0 introduces a breaking configuration change.** Fetch
 uses ordered `fetch_llm.providers` and `fetch_llm.<stage>.providers` arrays, for
 `judge`, `safety`, `content_clean` and `focus_summary`. Each entry refers to a custom LLM in `providers` and shares its ordered credential pool.
 Each pool entry contains only `provider` and `instance`. It must point to an enabled LLM `processing` instance. Bind its model and optional `extra_body` there. All settings and credential references are validated at startup.
@@ -584,7 +623,7 @@ longer than one process budget; there is no fixed Gateway deadline for the whole
 Agent workflow.
 
 Both business CLI commands (`search` and `fetch`) wait for the daemon response without a default
-deadline. Version 2.0 removed the 600-second default for non-Agent CLI requests.
+deadline. Version 0.8.0 removed the 600-second default for non-Agent CLI requests.
 Automation that relied on that limit must set a deadline in its caller or job runner.
 Interrupting or disconnecting the CLI ends the client wait. The daemon can continue
 the request and write results.
@@ -662,7 +701,7 @@ The two-second limit for connection establishment is followed by a separate shar
 | `TIMEOUT` | Connection establishment times out | `[fail] daemon socket did not respond in time: <path>` | 1 |
 | `OS_ERROR` | Inspection or connection raises another OS error | `[fail] unable to inspect daemon socket: <reason>` | 1 |
 
-This example shows a running daemon with two public providers.
+This example shows a running daemon with three public providers.
 
 ```text
 [ok] daemon running
@@ -670,14 +709,19 @@ Enabled public instances:
   provider="dblp" type=native instance="search_publ" interface=academic endpoint="search_publ"
   provider="decodo" type=native instance="search" interface=web endpoint="search"
   provider="decodo" type=native instance="scrape" interface=fetch endpoint="scrape"
+  provider="lookup" type=llm instance="research" interface=web protocol="openai" endpoint="responses" model="gpt-4o-mini"
 Read-only snapshot. Restart after configuration changes. This list does not indicate health or remaining quota.
 ```
 
-Status lists enabled public instances in declaration order. Copy the exact provider and instance names for Search. The type, interface, native endpoint name and configured model describe the instance. Fetch priority comes from configuration. Internal processing and OA resolution, credentials, URLs and options stay private. Choose non-sensitive aliases and model names because callers in the same trust domain can see them. A model name does not guarantee current access.
+Status lists enabled public instances in declaration order. Copy the exact, case-sensitive provider and instance names. For Search, select a `web` or `academic` instance. Omitting `instance` selects all enabled search instances of that provider and may trigger multiple paid calls. Use `fetch` names only for Fetch options. Fetch priority comes from configuration.
+
+Type, interface, protocol, endpoint and configured model are display fields only. The CLI JSON-escapes names, protocol, endpoint and model. The endpoint is the operation name, such as `responses`. Internal processing and OA resolution, credentials, URLs and options stay private. Choose non-sensitive aliases and model names because callers in the same trust domain can see them. A model name does not guarantee current access.
 
 - A valid empty list adds `Enabled public instances: (none)` after the running line.
 - A missing socket produces only `[info] daemon not running`.
-- An older peer, invalid reply, exchange timeout or confirmed shutdown after connection adds `[info] provider list unavailable` after the running line. The CLI still exits 0. The enabled instances are unknown.
+- An incompatible peer, invalid reply, exchange timeout or confirmed shutdown after connection adds `[info] provider list unavailable` after the running line and suggests checking versions and Agent settings. The CLI still exits 0. The enabled instances are unknown.
+
+Upgrade the CLI, MCP server and daemon together. Older LLM rows lack the required protocol and endpoint. Older clients can also reject the new fields. One invalid row makes the entire list unavailable. Before restarting, check every older Agent instance. An omitted `enabled` now means true. Set `enabled = false` to keep an instance off. Restart the daemon and any upgraded MCP servers, then run `asg status` or call `status` again.
 
 For a valid invocation, only `LIVE` exits 0. Every other classified state exits 1. The informational `[info]` prefix for `MISSING` still exits 1. All classified outcomes write to stdout and leave stderr empty. Unexpected internal exceptions produce only `[fail] status internal error` followed by a newline to stderr and exit code 1, without a normal status line or traceback. Cancellation and interruption propagate. Ordinary argparse usage errors for invalid syntax retain exit code 2.
 
@@ -742,11 +786,9 @@ Consumers can automate the gateway through its CLI or the documented MCP tools.
 
 ## Versioning
 
-Tagged releases follow Semantic Versioning for the supported public interfaces.
+During 0.x development, features and breaking changes increment the minor version. Reset the patch number to zero for each new minor version. Backward-compatible fixes increment the patch version. Call out every breaking change in the release notes and include migration steps.
 
-- Patch releases contain backward-compatible fixes.
-- Minor releases add backward-compatible functionality.
-- Breaking changes require a major release and must be called out in its release notes.
+The [historical mapping](designs/architectures/20261227-release-history-migration.md#11-版本对照和清理边界) preserves the behavior of each original release. A future stable 1.0.0 requires a separate decision.
 
 Security fixes may remove unsafe behavior without a full deprecation cycle.
 

@@ -47,14 +47,39 @@ async def test_instance_overrides_apply_only_to_selected_eligible_calls() -> Non
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     data["providers"]["alphaxiv"] = {
         "credentials": [{"api_url": "https://alpha.test/mcp", "api_key_env": "KEY"}],
-        "discover_papers": [{"enabled": True, "extra_body": {"difficulty": 5}}],
-        "lookup_paper": [{"enabled": True}],
+        "instances": [
+            {
+                "name": "discover_papers",
+                "interface": "academic",
+                "endpoint": "discover_papers",
+                "enabled": True,
+                "extra_body": {"difficulty": 5},
+            },
+            {
+                "name": "lookup_paper",
+                "interface": "academic",
+                "endpoint": "lookup_paper",
+                "enabled": True,
+            },
+        ],
     }
     data["providers"]["linkup"] = {
         "credentials": [{"api_url": "https://linkup.test", "api_key_env": "KEY"}],
-        "search": [
-            {"name": "fast", "enabled": True, "extra_body": {"depth": "fast"}},
-            {"name": "deep", "enabled": True, "extra_body": {"depth": "deep"}},
+        "instances": [
+            {
+                "interface": "web",
+                "endpoint": "search",
+                "name": "fast",
+                "enabled": True,
+                "extra_body": {"depth": "fast"},
+            },
+            {
+                "interface": "web",
+                "endpoint": "search",
+                "name": "deep",
+                "enabled": True,
+                "extra_body": {"depth": "deep"},
+            },
         ],
     }
     config = resolve_instances(data, builtin_definitions(), {"POST_KEY": "post", "KEY": "offline"})
@@ -138,7 +163,7 @@ def _build(
             }
         )
         pool = CredentialPool("native", name, [CredentialMember(adapters, gates[name])])
-        view.update(native_view(pool, {"web_search": {}, "agentic_search": {}}))
+        view.update(native_view(pool, {"web_search": {}, "agentic_search": {}}, interface="web"))
     orchestrator = SearchExecutor(
         search_view=view,
         store=store,

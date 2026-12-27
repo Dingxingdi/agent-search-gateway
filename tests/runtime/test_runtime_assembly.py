@@ -2,9 +2,9 @@ import asyncio
 import json
 import logging
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import aclosing
-from dataclasses import replace
+from dataclasses import fields, replace
 from functools import partial
 from pathlib import Path
 from time import monotonic
@@ -14,18 +14,29 @@ import httpx
 import pytest
 
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
-from agent_search_gateway.config.resolve import resolve_config
-from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation, PreparedLLMClient
+from agent_search_gateway.config.connections import ResolvedProvider, bind_connections
+from agent_search_gateway.config.declarations import parse_declarations
+from agent_search_gateway.config.references import resolve_fetch_order, resolve_processing_pools
+from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
+from agent_search_gateway.contracts.execution import (
+    ChatMessage,
+    LLMInvocation,
+    LLMPair,
+    PreparedLLMClient,
+)
 from agent_search_gateway.contracts.inputs import SearchInputs
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.requests import (
+    FetchOverrides,
     SearchEntry,
     SearchRequest,
     URLFetchRequest,
     parse_fetch_request,
 )
 from agent_search_gateway.credentials.rate_limit import SelectionBudget
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
+from agent_search_gateway.fetch.options import FetchPreflight
 from agent_search_gateway.llm.prompts import (
     content_clean_messages,
     focus_summary_messages,
@@ -33,7 +44,7 @@ from agent_search_gateway.llm.prompts import (
     llm_search_messages,
     safety_messages,
 )
-from agent_search_gateway.llm.stages import llm_search_markdown
+from agent_search_gateway.llm.stages import LLMStages, llm_search_markdown
 from agent_search_gateway.providers.agent.runner import AntigravityRunner
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.llm.pooled import PooledLLMClient
@@ -55,7 +66,8 @@ from agent_search_gateway.providers.native.yuanbao.search_pro import YuanbaoAdap
 from agent_search_gateway.providers.native.zenrows.scrape import ZenRowsFetch, ZenRowsSearch
 from agent_search_gateway.providers.native.zhihu.zhihu_search import ZhihuSearch
 from agent_search_gateway.runtime.assembly import Runtime
-from agent_search_gateway.runtime.bindings import build_bindings
+from agent_search_gateway.runtime.bindings import bind_processing, build_bindings
+from agent_search_gateway.runtime.resources import HTTPPoolBuilder
 from agent_search_gateway.search.plan import AcademicCall, LLMCall, prepare_plan
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
@@ -222,7 +234,7 @@ async def test_processing_only_binds_protocol_without_probing(
 ) -> None:
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     local = data["providers"]["local"]
-    local.update(protocol=protocol, api_endpoint=endpoint)
+    local["instances"][0].update(protocol=protocol, endpoint=endpoint)
     if protocol == "anthropic":
         local["instances"][0]["extra_body"] = {"max_tokens": 64}
     config = resolve_config(data, builtin_definitions(), {"POST_KEY": "synthetic"})
@@ -239,7 +251,7 @@ async def test_processing_only_binds_protocol_without_probing(
         assert tuple(views.directory) == (key,)
         assert not views.search_view and not views.fetch_view and not requests
         bound = views.directory[key]
-        assert (bound.protocol, bound.api_endpoint) == (protocol, endpoint)
+        assert (bound.resolved.protocol, bound.resolved.endpoint) == (protocol, endpoint)
         assert isinstance(bound.target, PooledLLMClient)
         invocation = bound.resolved.invocation
         assert isinstance(invocation, LLMInvocation)
@@ -249,19 +261,147 @@ async def test_processing_only_binds_protocol_without_probing(
         assert [request.url.path for request in requests] == [path]
 
 
+async def test_bound_instance_owns_the_only_protocol_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+    search = {
+        "name": "find",
+        "interface": "web",
+        "model": "finder",
+        "protocol": "openai",
+        "endpoint": "responses",
+        "extra_body": {"temperature": 0.1},
+    }
+    fetch = {
+        "name": "read",
+        "interface": "fetch",
+        "model": "reader",
+        "protocol": "anthropic",
+        "endpoint": "messages",
+        "extra_body": {"max_tokens": 128},
+    }
+    process = {**search, "name": "clean", "interface": "processing", "model": "cleaner"}
+    data = {
+        "providers": {
+            "local": {
+                "type": "llm",
+                "instances": [search, fetch, process],
+                "credentials": [{"api_url": "https://local.test", "api_key_env": "POST_KEY"}],
+            }
+        },
+        "fetch_llm": {"providers": [{"provider": "local", "instance": "clean"}]},
+    }
+    declarations = parse_declarations(data, {})
+    config = ResolvedConfig(
+        providers=bind_connections(data, declarations, {}, {"POST_KEY": "synthetic"}),
+        fetch_order=resolve_fetch_order(data, declarations, {}),
+        fetch_llm=resolve_processing_pools(data, declarations),
+        retry=RetryPolicy(1, 0, 0, 1),
+    )
+    clients: list[CountingAsyncClient] = []
+    sends: list[tuple[str, str]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append((request.url.path, json.loads(request.content)["model"]))
+        return llm_text_response(request, "## Content\nbody")
+
+    def factory(**kwargs: object) -> CountingAsyncClient:
+        clients.append(CountingAsyncClient(respond))
+        return clients[-1]
+
+    build_llm = HTTPPoolBuilder.build_llm
+
+    async def missing_fetch(
+        builder: HTTPPoolBuilder, provider: ResolvedProvider, request_body_bytes: int
+    ) -> Mapping[LLMPair, PooledLLMClient]:
+        adapters = dict(await build_llm(builder, provider, request_body_bytes))
+        del adapters[("anthropic", "messages")]
+        return adapters
+
+    with monkeypatch.context() as patch:
+        patch.setattr(HTTPPoolBuilder, "build_llm", missing_fetch)
+        with pytest.raises(ConfigFailure, match="Missing LLM adapter"):
+            await build_bindings(config, http_client_factory=factory)
+    assert len(clients) == 1 and clients[0].is_closed and clients[0].close_calls == 1
+    assert not sends
+
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as views:
+        assert len(clients) == 2 and not sends
+        [find] = views.search_view.values()
+        [read] = views.fetch_view.values()
+        assert {field.name for field in fields(find)} == {"resolved", "target"}
+        for provider in (*declarations, *config.providers):
+            assert {"protocol", "api_endpoint"}.isdisjoint(field.name for field in fields(provider))
+        assert find.target is views.directory[InstanceKey("local", "clean")].target
+        assert find.target is not read.target
+
+        request = SearchRequest(
+            question="q", providers={"local": (SearchEntry("find", {"temperature": 0.5}),)}
+        )
+        [call] = prepare_plan(request, views.search_view).require_calls()
+        assert isinstance(call, LLMCall)
+        assert call.invocation.extra_body == {"temperature": 0.5}
+        assert find.resolved.defaults == {"temperature": 0.1}
+        await call.client.complete_text(call.invocation, llm_search_messages("q"))
+        url = normalize_url("https://example.test/")
+        preflight = FetchPreflight(views.fetch_view)
+        with pytest.raises(InputFailure):
+            preflight.prepare_fetch_options(
+                {"local": FetchOverrides(extra_body={"system": "x"})}, url=url
+            )
+        options = preflight.prepare_fetch_options({}, url=url)[read.resolved.key]
+        assert options.values == {"max_tokens": 128}
+        await read.fetch_provider().fetch(url, effective_options=options)
+        scheduler = bind_processing(views.directory, config.fetch_llm, request_timeout_seconds=1)
+        await LLMStages(fetch_scheduler=scheduler).content_clean("body")
+        assert sends == [
+            ("/v1/responses", "finder"),
+            ("/v1/messages", "reader"),
+            ("/v1/responses", "cleaner"),
+        ]
+    assert clients[1].is_closed and clients[1].close_calls == 1
+
+
 async def test_llm_instances_share_members_across_search_fetch_and_processing() -> None:
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     local = data["providers"]["local"]
-    local["api_endpoint"] = "chat_completions"
+    local["instances"][0]["endpoint"] = "chat_completions"
     local["credentials"] = [
         {"api_url": f"https://member{i}.test", "api_key_env": f"KEY{i}"} for i in range(2)
     ]
     local["instances"].extend(
         [
-            {"name": "cold", "enabled": True, "model": "same", "extra_body": {"temperature": 0}},
-            {"name": "warm", "enabled": True, "model": "same", "extra_body": {"temperature": 1}},
-            {"interface": "fetch", "enabled": True, "model": "reader"},
-            {"name": "off", "enabled": False},
+            {
+                "protocol": "openai",
+                "endpoint": "chat_completions",
+                "interface": "web",
+                "name": "cold",
+                "enabled": True,
+                "model": "same",
+                "extra_body": {"temperature": 0},
+            },
+            {
+                "protocol": "openai",
+                "endpoint": "chat_completions",
+                "interface": "web",
+                "name": "warm",
+                "enabled": True,
+                "model": "same",
+                "extra_body": {"temperature": 1},
+            },
+            {
+                "protocol": "openai",
+                "endpoint": "chat_completions",
+                "name": "fetch",
+                "interface": "fetch",
+                "enabled": True,
+                "model": "reader",
+            },
+            {
+                "protocol": "openai",
+                "endpoint": "chat_completions",
+                "interface": "web",
+                "name": "off",
+                "enabled": False,
+            },
         ]
     )
     data["input_limits"] = {"llm_request_body_bytes": 4096}
@@ -385,14 +525,21 @@ async def test_physical_llm_client_prepares_chat_request(tmp_path: Path) -> None
         first = await client.try_reserve()
         assert first is not None
         async with first.consume() as member:
-            assert_request_bytes(member.adapter)
+            assert_request_bytes(member.adapter[("openai", "chat_completions")])
     finally:
         await runtime.aclose()
 
 
 async def test_url_fetch_judge_rate_timeout_on_retry_and_pool_selection(tmp_path: Path) -> None:
     raw = runtime_config(
-        {"jina": {"reader": [{"enabled": True}], "credentials": [{"api_url": "https://jina.test"}]}}
+        {
+            "jina": {
+                "instances": [
+                    {"name": "reader", "interface": "fetch", "endpoint": "reader", "enabled": True}
+                ],
+                "credentials": [{"api_url": "https://jina.test"}],
+            }
+        }
     )
     llm = raw["providers"]
     assert isinstance(llm, dict)
@@ -591,14 +738,31 @@ async def test_duplicate_members_rotate_without_resetting_search_fetch_or_stage_
     toml = """
     [providers.chat]
     type = "llm"
-    protocol = "openai"
-    api_endpoint = "chat_completions"
     credential_strategy = "round_robin"
-    instances = [
-        { interface = "web", enabled = true, model = "search" },
-        { interface = "fetch", enabled = true, model = "fetch" },
-        { interface = "processing", enabled = true, model = "clean" },
-    ]
+    [[providers.chat.instances]]
+    name = "web"
+    interface = "web"
+    protocol = "openai"
+    endpoint = "chat_completions"
+    enabled = true
+    model = "search"
+
+    [[providers.chat.instances]]
+    name = "fetch"
+    interface = "fetch"
+    protocol = "openai"
+    endpoint = "chat_completions"
+    enabled = true
+    model = "fetch"
+
+    [[providers.chat.instances]]
+    name = "processing"
+    interface = "processing"
+    protocol = "openai"
+    endpoint = "chat_completions"
+    enabled = true
+    model = "clean"
+
     [[providers.chat.credentials]]
     api_url = "https://first.test"
     api_key_env = "ONE"
@@ -665,9 +829,11 @@ async def test_alphaxiv_two_tools_spend_two_permits_with_independent_leases(
 ) -> None:
     toml = """
     [providers.alphaxiv]
-    discover_papers = [{ enabled = true, extra_body.difficulty = 5 }]
-    lookup_paper = [{ enabled = true }]
-    get_paper_content = [{ enabled = true }]
+        instances = [
+            {name="discover_papers",interface="academic",endpoint="discover_papers",enabled=true,extra_body.difficulty=5},
+            {name="lookup_paper",interface="academic",endpoint="lookup_paper",enabled=true},
+            {name="get_paper_content",interface="fetch",endpoint="get_paper_content",enabled=true},
+        ]
     [[providers.alphaxiv.credentials]]
     api_url = "https://paper.test/mcp"
     api_key_env = "PAPER"
@@ -676,10 +842,15 @@ async def test_alphaxiv_two_tools_spend_two_permits_with_independent_leases(
 
     [providers.chat]
     type = "llm"
-    protocol = "openai"
-    api_endpoint = "chat_completions"
     credentials = [{ api_url = "https://chat.test", api_key_env = "CHAT" }]
-    instances = [{ enabled = true, interface = "processing", model = "model" }]
+    [[providers.chat.instances]]
+    name = "processing"
+    interface = "processing"
+    protocol = "openai"
+    endpoint = "chat_completions"
+    enabled = true
+    model = "model"
+
     [fetch_llm]
     providers = [{ provider = "chat", instance = "processing" }]
     """
@@ -769,7 +940,14 @@ async def test_runtime_exhausted_web_rate_allows_separate_llm_and_agent(tmp_path
         tmp_path,
         f'print(json.dumps({{"status": "SUCCESS", "response": {web_markdown()!r}}}))',
     )
-    providers.update({"antigravity": {"command": str(command), "instances": [{"enabled": True}]}})
+    providers.update(
+        {
+            "antigravity": {
+                "command": str(command),
+                "instances": [{"interface": "web", "name": "web", "enabled": True}],
+            }
+        }
+    )
     registry = builtin_definitions()
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -921,7 +1099,7 @@ async def test_runtime_assembly_builds_enabled_adapters_with_shared_quotas_and_c
     assert isinstance(web, dict)
     brave = web["brave"]
     assert isinstance(brave, dict)
-    brave["extract"] = [{"enabled": True}]
+    brave["instances"] = [{"name": "invalid", "endpoint": "extract", "interface": "fetch"}]
     with pytest.raises(ConfigFailure):
         resolve_config(bad, builtin_definitions(), environment)
 
@@ -946,7 +1124,9 @@ async def test_runtime_assembles_service_key_search_provider_with_owned_resource
 
     credential: dict[str, object] = {"api_key_env": "SERVICE_KEY", "max_concurrency": 7}
     provider_data: dict[str, object] = {
-        endpoint: [{"enabled": True}],
+        "instances": [
+            {"name": endpoint, "endpoint": endpoint, "interface": "web", "enabled": True}
+        ],
         "credentials": [credential],
     }
     if api_url is not None:
@@ -1005,7 +1185,9 @@ async def test_runtime_assembles_credentialless_jina_fetch_provider(
     raw = runtime_config(
         {
             "jina": {
-                "reader": [{"enabled": True}],
+                "instances": [
+                    {"name": "reader", "interface": "fetch", "endpoint": "reader", "enabled": True}
+                ],
                 "credentials": [{"api_url": "https://reader.example.test/", "max_concurrency": 5}],
             },
         }
@@ -1051,9 +1233,9 @@ async def test_runtime_assembles_brightdata_with_one_shared_executor(
     raw = runtime_config(
         {
             "brightdata": {
-                "request": [
-                    {"name": "find", "enabled": True},
-                    {"name": "read", "interface": "fetch", "enabled": True},
+                "instances": [
+                    {"interface": "web", "endpoint": "request", "name": "find", "enabled": True},
+                    {"endpoint": "request", "name": "read", "interface": "fetch", "enabled": True},
                 ],
                 "credentials": [
                     {
@@ -1119,9 +1301,9 @@ async def test_runtime_maps_invalid_brightdata_zone_to_config_failure(
     raw = runtime_config(
         {
             "brightdata": {
-                "request": [
-                    {"name": "find", "enabled": True},
-                    {"name": "read", "interface": "fetch", "enabled": True},
+                "instances": [
+                    {"interface": "web", "endpoint": "request", "name": "find", "enabled": True},
+                    {"endpoint": "request", "name": "read", "interface": "fetch", "enabled": True},
                 ],
                 "credentials": [
                     {
@@ -1145,7 +1327,15 @@ async def test_linkup_pool_binds_depth_per_entry_before_dispatch(tmp_path: Path)
     raw = runtime_config(
         {
             "linkup": {
-                "search": [{"enabled": True, "extra_body": {"depth": "standard"}}],
+                "instances": [
+                    {
+                        "name": "search",
+                        "interface": "web",
+                        "endpoint": "search",
+                        "enabled": True,
+                        "extra_body": {"depth": "standard"},
+                    }
+                ],
                 "credentials": [{"api_key_env": "ENV_A", "api_url": "https://linkup.example.test"}],
             }
         }
@@ -1207,8 +1397,8 @@ def test_invalid_parallel_options_fail_before_runtime_assembly() -> None:
     raw = runtime_config()
     web = raw["providers"]
     assert isinstance(web, dict)
-    web["parallel"]["search"][0]["extra_body"]["mode"] = "invalid"
-    with pytest.raises(ConfigFailure, match=r"providers.parallel.search\[0\].extra_body"):
+    web["parallel"]["instances"][0]["extra_body"]["mode"] = "invalid"
+    with pytest.raises(ConfigFailure, match=r"providers.parallel.instances\[0\].extra_body"):
         resolve_config(raw, builtin_definitions(), runtime_environment())
 
 
@@ -1268,7 +1458,9 @@ async def test_runtime_rejects_reserved_web_adapter_kwargs(
     )
 
     custom: dict[str, object] = {
-        "search": [{"enabled": True}],
+        "instances": [
+            {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+        ],
         "credentials": [{"api_key_env": "ENV_CUSTOM"}],
         reserved_key: "override",
     }
@@ -1306,16 +1498,55 @@ async def test_runtime_assembles_all_academic_providers_resolver_and_closes_once
     assert isinstance(providers, dict)
     providers.update(
         {
-            "arxiv": {"query": [{"enabled": True}], "credentials": [{}]},
-            "semantic_scholar": {"paper_search": [{"enabled": True}], "credentials": [{}]},
+            "arxiv": {
+                "instances": [
+                    {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+                ],
+                "credentials": [{}],
+            },
+            "semantic_scholar": {
+                "instances": [
+                    {
+                        "name": "paper_search",
+                        "interface": "academic",
+                        "endpoint": "paper_search",
+                        "enabled": True,
+                    }
+                ],
+                "credentials": [{}],
+            },
             "openalex": {
-                "works": [{"enabled": True}],
+                "instances": [
+                    {"name": "works", "interface": "academic", "endpoint": "works", "enabled": True}
+                ],
                 "credentials": [{"api_key_env": "PAPER_KEY"}],
             },
-            "dblp": {"search_publ": [{"enabled": True}], "credentials": [{}]},
-            "crossref": {"works": [{"enabled": True}], "credentials": [{}]},
+            "dblp": {
+                "instances": [
+                    {
+                        "name": "search_publ",
+                        "interface": "academic",
+                        "endpoint": "search_publ",
+                        "enabled": True,
+                    }
+                ],
+                "credentials": [{}],
+            },
+            "crossref": {
+                "instances": [
+                    {"name": "works", "interface": "academic", "endpoint": "works", "enabled": True}
+                ],
+                "credentials": [{}],
+            },
             "core": {
-                "search_works": [{"enabled": True}],
+                "instances": [
+                    {
+                        "name": "search_works",
+                        "interface": "academic",
+                        "endpoint": "search_works",
+                        "enabled": True,
+                    }
+                ],
                 "credentials": [{"api_key_env": "ENV_CORE", "max_concurrency": 4}],
             },
         }
@@ -1323,7 +1554,9 @@ async def test_runtime_assembles_all_academic_providers_resolver_and_closes_once
     providers.update(
         {
             "unpaywall": {
-                "doi": [{"enabled": True}],
+                "instances": [
+                    {"name": "doi", "interface": "resolve", "endpoint": "doi", "enabled": True}
+                ],
                 "credentials": [{"contact_email_env": "OA_CONTACT"}],
             }
         }
@@ -1434,13 +1667,29 @@ async def test_runtime_dispatches_mixed_llm_pairs_per_credential(tmp_path: Path)
         default: dict[str, object] = {"model": "same"}
         if name == "claude":
             default["extra_body"] = {"max_tokens": 128}
-        rows = [{"enabled": True, **default}]
+        rows = [
+            {
+                "protocol": protocol,
+                "endpoint": endpoint,
+                "interface": "web",
+                "name": "web",
+                "enabled": True,
+                **default,
+            }
+        ]
         if name == "shared":
-            rows.append({"enabled": True, "interface": "processing", "model": "second"})
+            rows.append(
+                {
+                    "protocol": protocol,
+                    "endpoint": endpoint,
+                    "name": "processing",
+                    "enabled": True,
+                    "interface": "processing",
+                    "model": "second",
+                }
+            )
         providers[name] = {
             "type": "llm",
-            "protocol": protocol,
-            "api_endpoint": endpoint,
             "credentials": credentials,
             "use_proxy": name != "shared",
             "instances": rows,
@@ -1574,10 +1823,17 @@ async def test_runtime_dispatches_mixed_llm_pairs_per_credential(tmp_path: Path)
 async def test_runtime_rejects_unknown_resolved_llm_pair(tmp_path: Path) -> None:
     alias = {
         "type": "llm",
-        "protocol": "openai",
-        "api_endpoint": "responses",
         "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_TOKEN"}],
-        "instances": [{"enabled": True, "interface": "processing", "model": "m"}],
+        "instances": [
+            {
+                "name": "processing",
+                "protocol": "openai",
+                "endpoint": "responses",
+                "enabled": True,
+                "interface": "processing",
+                "model": "m",
+            }
+        ],
     }
     raw = {
         "providers": {"ready": alias, "unknown": alias},
@@ -1589,7 +1845,9 @@ async def test_runtime_rejects_unknown_resolved_llm_pair(tmp_path: Path) -> None
     }
     config = resolve_config(raw, builtin_definitions(), {"TEST_TOKEN": "fixture"})
     first, second = config.providers
-    broken = replace(config, providers=(first, replace(second, api_endpoint="unknown")))
+    (item,) = second.instances
+    invalid = replace(second, instances=(replace(item, endpoint="unknown"),))
+    broken = replace(config, providers=(first, invalid))
     clients: list[CountingAsyncClient] = []
 
     def factory(**kwargs: object) -> httpx.AsyncClient:
@@ -1619,22 +1877,43 @@ async def test_runtime_search_reuses_members_across_entries_and_fetch(tmp_path: 
     providers = raw["providers"]
     assert isinstance(providers, dict)
     providers["openalex"] = {
-        "works": [{"enabled": True}],
+        "instances": [
+            {"name": "works", "interface": "academic", "endpoint": "works", "enabled": True}
+        ],
         "credentials": [{"api_key_env": "PAPER_KEY"}],
     }
     providers["secondary"]["credentials"][0]["max_concurrency"] = 1
     providers["primary"]["instances"][0]["model"] = "fallback"
     providers["secondary"]["instances"] = [
-        {"name": model, "enabled": True, "model": model, "extra_body": {"stop": ["end"]}}
+        {
+            "protocol": "openai",
+            "endpoint": "chat_completions",
+            "interface": "web",
+            "name": model,
+            "enabled": True,
+            "model": model,
+            "extra_body": {"stop": ["end"]},
+        }
         for model in ("default", "override")
-    ] + [{"interface": "processing", "enabled": True, "model": "judge"}]
+    ] + [
+        {
+            "protocol": "openai",
+            "endpoint": "chat_completions",
+            "name": "processing",
+            "interface": "processing",
+            "enabled": True,
+            "model": "judge",
+        }
+    ]
     providers.update(
         {
             "antigravity": {
                 "command": str(command),
                 "max_concurrency": 1,
                 "timeout_seconds": 10,
-                "instances": [{"enabled": True, "model": "agent-model"}],
+                "instances": [
+                    {"interface": "web", "name": "web", "enabled": True, "model": "agent-model"}
+                ],
             }
         }
     )
@@ -1770,12 +2049,40 @@ async def test_runtime_wires_one_shared_llm_client_into_fetch_pools_and_search(
     shared = {"provider": "primary", "instance": "shared"}
     other = {"provider": "primary", "instance": "other"}
     llm["primary"]["instances"] = [
-        {"enabled": True, "model": "shared"},
-        {"name": "shared", "enabled": True, "interface": "processing", "model": "shared"},
-        {"name": "other", "enabled": True, "interface": "processing", "model": "other"},
+        {
+            "protocol": "openai",
+            "endpoint": "chat_completions",
+            "interface": "web",
+            "name": "web",
+            "enabled": True,
+            "model": "shared",
+        },
+        {
+            "protocol": "openai",
+            "endpoint": "chat_completions",
+            "name": "shared",
+            "enabled": True,
+            "interface": "processing",
+            "model": "shared",
+        },
+        {
+            "protocol": "openai",
+            "endpoint": "chat_completions",
+            "name": "other",
+            "enabled": True,
+            "interface": "processing",
+            "model": "other",
+        },
     ]
     llm["secondary"]["instances"] = [
-        {"enabled": True, "interface": "processing", "model": "only-safety"},
+        {
+            "protocol": "openai",
+            "endpoint": "chat_completions",
+            "name": "processing",
+            "enabled": True,
+            "interface": "processing",
+            "model": "only-safety",
+        },
     ]
     raw["fetch_llm"] = {
         "providers": [shared, other],
@@ -1835,7 +2142,14 @@ async def test_runtime_rebuild_starts_fresh_fetch_cursor_and_shared_gates(
         llm["primary"]["credentials"][0]["rate_limits"] = [{"requests": 1, "period_seconds": 3600}]
     llm["primary"]["instances"][0]["model"] = "public-a"
     llm["secondary"]["instances"].append(
-        {"enabled": True, "interface": "processing", "model": "public-b"}
+        {
+            "protocol": "openai",
+            "endpoint": "chat_completions",
+            "name": "processing",
+            "enabled": True,
+            "interface": "processing",
+            "model": "public-b",
+        }
     )
     raw["fetch_llm"] = {
         "providers": [
@@ -1924,14 +2238,17 @@ async def test_runtime_rebuild_starts_fresh_fetch_cursor_and_shared_gates(
 
 
 def _native_endpoints(provider: str, *, search: bool, fetch: bool) -> dict[str, object]:
-    find = {"name": "find", "interface": "web", "enabled": search}
-    read = {"name": "read", "interface": "fetch", "enabled": fetch}
-    if provider == "zenrows":
-        return {"scrape": [find, read]}
-    if provider == "decodo":
-        return {"search": [find], "scrape": [read]}
-    assert provider == "deepseek"
-    return {"search": [find], "fetch": [read]}
+    web, page = {
+        "zenrows": ("scrape", "scrape"),
+        "decodo": ("search", "scrape"),
+        "deepseek": ("search", "fetch"),
+    }[provider]
+    return {
+        "instances": [
+            {"name": "find", "endpoint": web, "interface": "web", "enabled": search},
+            {"name": "read", "endpoint": page, "interface": "fetch", "enabled": fetch},
+        ]
+    }
 
 
 @pytest.mark.parametrize("provider_name", ["zenrows", "decodo"])
@@ -2192,14 +2509,27 @@ async def test_runtime_public_interfaces(tmp_path: Path, visible: bool) -> None:
     raw = runtime_config(
         {
             "alphaxiv": {
-                "get_paper_content": [{"enabled": visible}],
+                "instances": [
+                    {
+                        "name": "get_paper_content",
+                        "interface": "fetch",
+                        "endpoint": "get_paper_content",
+                        "enabled": visible,
+                    }
+                ],
                 "credentials": [{"api_key_env": "PAPER_KEY", "api_url": "https://paper.test/mcp"}],
             },
             "unpaywall": {
-                "doi": [{"enabled": True}],
+                "instances": [
+                    {"name": "doi", "interface": "resolve", "endpoint": "doi", "enabled": True}
+                ],
                 "credentials": [{"contact_email_env": "OA_CONTACT"}],
             },
-            "firecrawl": {"search": [{"enabled": False}]},
+            "firecrawl": {
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": False}
+                ]
+            },
         }
     )
     providers = raw["providers"]
@@ -2211,9 +2541,30 @@ async def test_runtime_public_interfaces(tmp_path: Path, visible: bool) -> None:
             **model,
             "instances": [
                 *model["instances"],
-                {"interface": "academic", "enabled": True, "model": "paper"},
-                {"interface": "fetch", "enabled": True, "model": "read"},
-                {"interface": "processing", "enabled": True, "model": "global"},
+                {
+                    "name": "academic",
+                    "protocol": "openai",
+                    "endpoint": "chat_completions",
+                    "interface": "academic",
+                    "enabled": True,
+                    "model": "paper",
+                },
+                {
+                    "name": "fetch",
+                    "protocol": "openai",
+                    "endpoint": "chat_completions",
+                    "interface": "fetch",
+                    "enabled": True,
+                    "model": "read",
+                },
+                {
+                    "name": "processing",
+                    "protocol": "openai",
+                    "endpoint": "chat_completions",
+                    "interface": "processing",
+                    "enabled": True,
+                    "model": "global",
+                },
             ],
         }
         raw["fetch_llm"] = {

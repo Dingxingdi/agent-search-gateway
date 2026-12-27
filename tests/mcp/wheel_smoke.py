@@ -1,4 +1,4 @@
-"""Exercise one installed wheel using its tool environment's Python and exposed scripts."""
+"""Exercise an installed wheel, sdist or checkout with its tool Python and exposed scripts."""
 
 import argparse
 import asyncio
@@ -26,27 +26,64 @@ _SELECTION = {"langsearch": [{"instance": "preferred"}]}
 _CONFIG = """
 [providers.langsearch]
 credentials = [{ api_url = "https://api.langsearch.com", api_key_env = "WHEEL_TEST" }]
-web_search = [
-    { name = "preferred", enabled = true },
-    { name = "other", enabled = true, extra_body = { count = 2 } },
-]
+[[providers.langsearch.instances]]
+name = "preferred"
+interface = "web"
+endpoint = "web_search"
+enabled = true
+
+[[providers.langsearch.instances]]
+name = "other"
+interface = "web"
+endpoint = "web_search"
+enabled = true
+extra_body = { count = 2 }
+
 
 [providers.tavily]
 credentials = [{ api_url = "https://tavily.invalid", api_key_env = "WHEEL_TEST" }]
-search = [{ enabled = true }]
-extract = [{ enabled = true }]
+[[providers.tavily.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
+enabled = true
+[[providers.tavily.instances]]
+name = "extract"
+interface = "fetch"
+endpoint = "extract"
+enabled = true
 
 [providers.chat]
 type = "llm"
-protocol = "openai"
-api_endpoint = "chat_completions"
 credentials = [{ api_url = "https://llm.invalid", api_key_env = "WHEEL_TEST" }]
-instances = [
-    { interface = "processing", name = "judge", model = "judge", enabled = true },
-    { interface = "processing", name = "clean", model = "content_clean", enabled = true },
-    { interface = "processing", name = "safe", model = "safety", enabled = true },
-    { interface = "processing", name = "focus", model = "focus_summary", enabled = true },
-]
+[[providers.chat.instances]]
+name = "judge"
+interface = "processing"
+protocol = "openai"
+endpoint = "chat_completions"
+model = "judge"
+enabled = true
+[[providers.chat.instances]]
+name = "clean"
+interface = "processing"
+protocol = "openai"
+endpoint = "chat_completions"
+model = "content_clean"
+enabled = true
+[[providers.chat.instances]]
+name = "safe"
+interface = "processing"
+protocol = "openai"
+endpoint = "chat_completions"
+model = "safety"
+enabled = true
+[[providers.chat.instances]]
+name = "focus"
+interface = "processing"
+protocol = "openai"
+endpoint = "chat_completions"
+model = "focus_summary"
+enabled = true
 
 [fetch_llm]
 judge.providers = [{ provider = "chat", instance = "judge" }]

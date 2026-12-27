@@ -36,7 +36,8 @@ def test_public_status_preserves_order_and_escapes_display_text() -> None:
     text = (
         r'{"running":true,"providers":{" 未知\n名 ":{"type":"native","instances":'
         r'{" x:y\u001b":{"interface":"fetch","endpoint":"read"}}},'
-        r'"z":{"type":"llm","instances":{"P":{"interface":"academic","model":" \t模\n "}}},'
+        r'"z":{"type":"llm","instances":{"P":{"interface":"academic",'
+        r'"protocol":"gemini","endpoint":"interactions","model":" \t模\n "}}},'
         r'"A":{"type":"agent","instances":{"w":{"interface":"web","model":"chosen"},'
         r'"W":{"interface":"web"}}}}}'
     )
@@ -84,8 +85,10 @@ def test_public_status_requires_a_running_daemon_snapshot(text: str) -> None:
         '"x":{"type":"other","instances":{"a":{"interface":"web"}}}',
         '" ":{"type":"agent","instances":{"a":{"interface":"web"}}}',
         '"x:y":{"type":"agent","instances":{"a":{"interface":"web"}}}',
+        '"A":{"type":"agent","instances":{"other":{"interface":"fetch"}}}',
         r'"\u0041":{"type":"agent","instances":{"a":{"interface":"web"}}}',
         '"x":{"type":"agent","instances":{" ":{"interface":"web"}}}',
+        '"x":{"type":"agent","instances":{"a":{"interface":"web"},"a":{"interface":"fetch"}}}',
         r'"x":{"type":"agent","instances":{"a":{"interface":"web"},"\u0061":{"interface":"web"}}}',
         '"x":{"type":"agent","instances":{"a":{"interface":"web","interface":"web"}}}',
         '"x":{"type":"agent","instances":{"a":{"interface":"web"},"b":[]}}',
@@ -100,18 +103,105 @@ def test_public_status_requires_a_running_daemon_snapshot(text: str) -> None:
         '"x":{"type":"native","instances":{"a":{"interface":"web","endpoint":" "}}}',
         '"x":{"type":"native","instances":{"a":{"interface":"web","endpoint":false}}}',
         '"x":{"type":"native","instances":{"a":{"interface":"web","endpoint":"e","model":"m"}}}',
-        '"x":{"type":"llm","instances":{"a":{"interface":"processing","model":"m"}}}',
         '"x":{"type":"llm","instances":{"a":{"interface":"web"}}}',
-        '"x":{"type":"llm","instances":{"a":{"interface":"web","model":{}}}}',
-        '"x":{"type":"llm","instances":{"a":{"interface":"web","model":" "}}}',
-        r'"x":{"type":"llm","instances":{"a":{"interface":"web","model":"\udfff"}}}',
-        '"x":{"type":"llm","instances":{"a":{"interface":"web","model":"m","options":{}}}}',
+        r'"x":{"type":"llm","instances":{"a":{"interface":"web","model":"\udfff",'
+        r'"protocol":"openai","endpoint":"responses"}}}',
     ],
 )
 def test_one_invalid_entry_discards_the_entire_public_inventory(bad: str) -> None:
     valid = '"A":{"type":"agent","instances":{"a":{"interface":"web"}}}'
     text = '{"running":true,"providers":{' + valid + "," + bad + "}}"
     assert inventory.parse_inventory(_success_text(text)) is None
+
+
+@pytest.mark.parametrize(
+    ("remove", "override"),
+    [
+        (("protocol", "endpoint"), {}),  # Pre-upgrade daemon.
+        (("endpoint",), {}),
+        (("model",), {}),
+        (("interface",), {}),
+        ((), {"protocol": "anthropic"}),
+        ((), {"endpoint": "messages"}),
+        ((), {"protocol": ["openai"]}),
+        ((), {"endpoint": {}}),
+        ((), {"endpoint": " "}),
+        ((), {"model": None}),
+        ((), {"model": {}}),
+        ((), {"model": " "}),
+        ((), {"interface": "processing"}),
+        ((), {"interface": "resolve"}),
+        ((), {"extra_body": {}}),
+        ((), {"options": {}}),
+        ((), {"api_url": "private"}),
+    ],
+)
+def test_malformed_llm_row_discards_valid_siblings(
+    remove: tuple[str, ...], override: dict[str, object]
+) -> None:
+    valid = {
+        "interface": "fetch",
+        "protocol": "openai",
+        "endpoint": "responses",
+        "model": "m",
+    }
+    broken = {key: value for key, value in valid.items() if key not in remove} | override
+    provider = {"type": "llm", "instances": {"valid": valid, "broken": broken}}
+    text = json.dumps({"running": True, "providers": {"shared": provider}})
+    assert inventory.parse_inventory(_success_text(text)) is None
+
+
+def test_legacy_llm_decoder_rejects_new_wire_fields() -> None:
+    # Freeze the LLM branch of _parse_instance at 19d01878 without a Git dependency.
+    def legacy_llm(row: dict[str, object]) -> tuple[str, str] | None:
+        if row.keys() != {"interface", "model"}:
+            return None
+        interface, model = row["interface"], row["model"]
+        if not isinstance(interface, str) or interface not in ("web", "academic", "fetch"):
+            return None
+        if not isinstance(model, str) or not model.strip():
+            return None
+        return interface, model
+
+    row = inventory.PublicInstance(
+        name="a", interface="web", protocol="openai", endpoint="responses", model="m"
+    )
+    text = inventory.encode_inventory((inventory.PublicProvider("P", "llm", (row,)),))
+    fields = json.loads(_success_text(text))["providers"]["P"]["instances"]["a"]
+    assert legacy_llm({"interface": "web", "model": "m"}) == ("web", "m")
+    assert legacy_llm(fields) is None
+
+
+@pytest.mark.parametrize(
+    ("kind", "row"),
+    [
+        (
+            "native",
+            inventory.PublicInstance(
+                name="a", interface="web", endpoint="search", protocol="openai"
+            ),
+        ),
+        ("llm", inventory.PublicInstance(name="a", interface="web", model="m")),
+        ("agent", inventory.PublicInstance(name="a", interface="web", protocol="openai")),
+    ],
+)
+def test_encoder_enforces_the_same_kind_specific_fields(
+    kind: inventory.PublicKind, row: inventory.PublicInstance
+) -> None:
+    with pytest.raises(ValueError, match="invalid public instance"):
+        inventory.encode_inventory((inventory.PublicProvider("A", kind, (row,)),))
+
+
+def test_encoder_rejects_duplicate_provider_names() -> None:
+    with pytest.raises(ValueError, match="duplicate public provider"):
+        inventory.encode_inventory(_EXPECTED + _EXPECTED)
+
+
+def test_encoder_rejects_duplicate_instance_names() -> None:
+    (provider,) = _EXPECTED
+    duplicate = inventory.PublicProvider("A", "agent", provider.instances * 2)
+    with pytest.raises(ValueError, match="duplicate public instance"):
+        inventory.encode_inventory((duplicate,))
 
 
 def test_status_rejects_one_bad_row_after_a_valid_row() -> None:
@@ -335,7 +425,17 @@ async def test_live_empty_snapshot_is_available(
                 SuccessResponse(
                     '{"running":true,"providers":{"ok":{"type":"agent","instances":'
                     '{"a":{"interface":"web"}}},"hidden":{"type":"llm","instances":'
-                    '{"x":{"interface":"processing","model":"secret"}}}}}'
+                    '{"x":{"interface":"processing","model":"secret",'
+                    '"protocol":"openai","endpoint":"responses"}}}}}'
+                )
+            ),
+            False,
+        ),
+        (
+            encode_response(
+                SuccessResponse(
+                    '{"running":true,"providers":{"old":{"type":"llm","instances":'
+                    '{"x":{"interface":"web","model":"m"}}}}}'
                 )
             ),
             False,

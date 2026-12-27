@@ -371,8 +371,6 @@ def _bind_provider(
         declaration.name,
         instances,
         kind=declaration.kind,
-        protocol=declaration.protocol,
-        api_endpoint=declaration.api_endpoint,
         use_proxy=use_proxy,
         credential_strategy=strategy,
         credentials=credentials,

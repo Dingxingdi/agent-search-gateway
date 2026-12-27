@@ -49,19 +49,43 @@ async def test_invalid_ineligible_final_instance_prevents_every_dispatch(
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     credentials = [{"api_url": "https://search.test", "api_key_env": "SEARCH_KEY"}]
     data["providers"] = {
-        "tavily": {"credentials": credentials, "search": [{"enabled": True}]},
+        "tavily": {
+            "credentials": credentials,
+            "instances": [
+                {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+            ],
+        },
         **data["providers"],
-        "antigravity": {"instances": [{"enabled": True}]},
+        "antigravity": {"instances": [{"name": "web", "interface": "web", "enabled": True}]},
         "unpaywall": {
             "credentials": [{"contact_email_env": "OA"}],
-            "doi": [{"enabled": True}],
+            "instances": [
+                {"name": "doi", "interface": "resolve", "endpoint": "doi", "enabled": True}
+            ],
         },
         "alphaxiv": {
             "credentials": credentials,
-            "discover_papers": [{"enabled": True, "extra_body": {"difficulty": 5}}],
+            "instances": [
+                {
+                    "name": "discover_papers",
+                    "interface": "academic",
+                    "endpoint": "discover_papers",
+                    "enabled": True,
+                    "extra_body": {"difficulty": 5},
+                }
+            ],
         },
     }
-    data["providers"]["local"]["instances"].append({"model": "same", "enabled": True})
+    data["providers"]["local"]["instances"].append(
+        {
+            "name": "web",
+            "interface": "web",
+            "protocol": "openai",
+            "endpoint": "responses",
+            "model": "same",
+            "enabled": True,
+        }
+    )
     config = resolve_config(
         data,
         builtin_definitions(),
@@ -112,13 +136,18 @@ async def test_generated_instances_validate_without_question_and_own_their_defau
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     data["providers"]["local"]["instances"].append(
         {
+            "protocol": "openai",
+            "endpoint": "responses",
+            "name": "academic",
             "interface": "academic",
             "model": "fixed",
             "enabled": True,
             "extra_body": {"meta": {"fields": [0, 1], "keep": True}},
         }
     )
-    data["providers"]["antigravity"] = {"instances": [{"enabled": True}]}
+    data["providers"]["antigravity"] = {
+        "instances": [{"name": "web", "interface": "web", "enabled": True}]
+    }
     config = resolve_config(data, builtin_definitions(), {"POST_KEY": "model"})
     transport, sent = recording_response_transport(500, b"")
 
@@ -185,14 +214,28 @@ async def test_explicit_instance_claims_provider_even_when_input_is_missing() ->
     credentials = [{"api_url": "https://search.test", "api_key_env": "SEARCH_KEY"}]
     data["providers"]["linkup"] = {
         "credentials": credentials,
-        "search": [
-            {"name": "fast", "enabled": True, "extra_body": {"depth": "fast"}},
-            {"name": "deep", "enabled": True, "extra_body": {"depth": "deep"}},
+        "instances": [
+            {
+                "interface": "web",
+                "endpoint": "search",
+                "name": "fast",
+                "enabled": True,
+                "extra_body": {"depth": "fast"},
+            },
+            {
+                "interface": "web",
+                "endpoint": "search",
+                "name": "deep",
+                "enabled": True,
+                "extra_body": {"depth": "deep"},
+            },
         ],
     }
     data["providers"]["tavily"] = {
         "credentials": credentials,
-        "search": [{"name": "general", "enabled": True}],
+        "instances": [
+            {"interface": "web", "endpoint": "search", "name": "general", "enabled": True}
+        ],
     }
     config = resolve_config(
         data, builtin_definitions(), {"POST_KEY": "model", "SEARCH_KEY": "synthetic"}
@@ -416,51 +459,99 @@ async def idle_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Async
     raw = {
         "providers": {
             "valyu": {
-                "search": [
-                    {"name": "general", "enabled": True},
-                    {"name": "papers", "interface": "academic", "enabled": True},
+                "instances": [
+                    {"interface": "web", "endpoint": "search", "name": "general", "enabled": True},
+                    {
+                        "endpoint": "search",
+                        "name": "papers",
+                        "interface": "academic",
+                        "enabled": True,
+                    },
                 ],
                 "credentials": [paid],
             },
-            "epochal": {"search": [{"enabled": True}], "credentials": [paid]},
+            "epochal": {
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+                ],
+                "credentials": [paid],
+            },
             "linkup": {
-                "search": [{"enabled": True, "extra_body": {"depth": "standard"}}],
+                "instances": [
+                    {
+                        "name": "search",
+                        "interface": "web",
+                        "endpoint": "search",
+                        "enabled": True,
+                        "extra_body": {"depth": "standard"},
+                    }
+                ],
                 "credentials": [paid],
             },
             "youcom": {
-                "search": [{"enabled": True}],
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+                ],
                 "credential_strategy": "fill_first",
                 "credentials": [paid, {"api_url": YOU_FREE, **limits}],
             },
             "arxiv": {
-                "query": [{"enabled": True}],
+                "instances": [
+                    {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+                ],
                 "credentials": [{"api_url": "https://paper.test/api?tenant=west", **limits}],
             },
             "alphaxiv": {
-                "get_paper_content": [{"enabled": True}],
                 "credentials": [paid],
-                "discover_papers": [
+                "instances": [
                     {
+                        "name": "get_paper_content",
+                        "interface": "fetch",
+                        "endpoint": "get_paper_content",
+                        "enabled": True,
+                    },
+                    {
+                        "name": "discover_papers",
+                        "interface": "academic",
+                        "endpoint": "discover_papers",
                         "enabled": True,
                         "extra_body": {"difficulty": 5, "published_after": "2020-01-01"},
-                    }
+                    },
                 ],
             },
             "unpaywall": {
-                "doi": [{"enabled": True}],
+                "instances": [
+                    {"name": "doi", "interface": "resolve", "endpoint": "doi", "enabled": True}
+                ],
                 "credentials": [{"contact_email_env": "OA", **limits}],
             },
             "main": {
                 "type": "llm",
                 "instances": [
-                    {"enabled": True, "model": "default"},
-                    {"enabled": True, "interface": "processing", "model": "default"},
+                    {
+                        "name": "web",
+                        "interface": "web",
+                        "protocol": "openai",
+                        "endpoint": "responses",
+                        "enabled": True,
+                        "model": "default",
+                    },
+                    {
+                        "name": "processing",
+                        "protocol": "openai",
+                        "endpoint": "responses",
+                        "enabled": True,
+                        "interface": "processing",
+                        "model": "default",
+                    },
                 ],
-                "protocol": "openai",
-                "api_endpoint": "responses",
                 "credentials": [paid],
             },
-            "antigravity": {"instances": [{"enabled": True, "model": "PRIVATE"}]},
+            "antigravity": {
+                "instances": [
+                    {"name": "web", "interface": "web", "enabled": True, "model": "PRIVATE"}
+                ]
+            },
         },
         "fetch_llm": {"providers": [{"provider": "main", "instance": "processing"}]},
     }
@@ -649,14 +740,21 @@ def test_bad_implicit_llm_default_is_checked_without_a_question(idle_runtime: Ru
     assert caught.value.__context__ is None
 
 
-def test_selection_errors_precede_any_binding(idle_runtime: Runtime) -> None:
+@pytest.mark.parametrize(
+    ("provider", "instance"),
+    [("main", "papers"), ("main", "processing"), ("alphaxiv", "get_paper_content")],
+    ids=["unknown", "processing", "fetch"],
+)
+def test_selection_errors_precede_any_binding(
+    idle_runtime: Runtime, provider: str, instance: str
+) -> None:
     request = parse_search_request(
         {
             "keywords": ["K"],
             "include_others": True,
             "providers": {
                 "valyu": [{"extra_body": {"query": "PRIVATE"}}],
-                "main": [{"instance": "papers"}],
+                provider: [{"instance": instance}],
             },
         }
     )
@@ -994,8 +1092,9 @@ async def test_budget_and_compiler_failures_remain_per_invocation(idle_runtime: 
     assert caught.value.reason == "input_budget_unfit"
 
 
-def test_missing_protocol_is_internal_and_does_not_echo_alias() -> None:
+def test_missing_llm_policy_is_internal_and_does_not_echo_alias() -> None:
     client = pooled_test_llm(FakeLLMClient("PRIVATE"))
     bound = llm_instance(client, LLMInvocation("PRIVATE", "default"))
-    with pytest.raises(RuntimeError, match="^Missing LLM protocol pair$"):
-        plan.prepare_plan(SearchRequest(question="Q"), search_view(replace(bound, protocol=None)))
+    invalid = replace(bound, resolved=replace(bound.resolved, policy=None))
+    with pytest.raises(RuntimeError, match="^Missing LLM option policy$"):
+        plan.prepare_plan(SearchRequest(question="Q"), search_view(invalid))

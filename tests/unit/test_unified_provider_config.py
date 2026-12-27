@@ -1,3 +1,4 @@
+import json
 import tomllib
 from collections.abc import Iterator, Mapping
 from dataclasses import replace
@@ -6,36 +7,523 @@ from unittest.mock import Mock
 
 import pytest
 
+from agent_search_gateway.config.declarations import ProviderDeclaration, parse_declarations
+from agent_search_gateway.config.loader import load_toml
 from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
 from agent_search_gateway.contracts.execution import AgentInvocation, LLMInvocation
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.providers.native.registry import builtin_definitions
-from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML, connect, declare
+from tests.support.instance_config import (
+    EXAMPLE_ENV,
+    PROCESSOR_TOML,
+    PUBLIC_POOL_TOML,
+    connect,
+    declare,
+)
+
+
+def test_public_loader_accepts_only_explicit_instance_arrays() -> None:
+    fixtures = Path(__file__).parents[1] / "fixtures" / "instance_config"
+    legacy, unified = fixtures / "legacy.toml", fixtures / "unified.toml"
+    before = legacy.read_bytes(), unified.read_bytes()
+    catalog = builtin_definitions()
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_config(load_toml(legacy), catalog, EXAMPLE_ENV)
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
+    for hint in (
+        "[[providers.tavily.search]]",
+        "[[providers.tavily.instances]]",
+        'endpoint = "search"',
+        "name",
+        "interface",
+    ):
+        assert hint in caught.value.message
+
+    config = resolve_config(load_toml(unified), catalog, EXAMPLE_ENV)
+    expected = json.loads((fixtures / "expected.json").read_text(encoding="utf-8"))
+    assert [
+        [
+            i.key.provider,
+            i.order,
+            i.key.instance,
+            i.interface,
+            i.enabled,
+            i.protocol,
+            i.endpoint,
+            i.model,
+            i.defaults,
+        ]
+        for p in config.providers
+        for i in p.instances
+    ] == expected["rows"]
+    assert (legacy.read_bytes(), unified.read_bytes()) == before
+
+
+def test_legacy_native_array_wins_over_incomplete_new_row(caplog: pytest.LogCaptureFixture) -> None:
+    data = tomllib.loads("""
+        [[providers.linkup.search]]
+        PRIVATE_OPTION = "PRIVATE_VALUE"
+
+        [[providers.linkup.instances]]
+        endpoint = "fetch"
+        interface = "fetch"
+    """)
+    with pytest.raises(ConfigFailure) as caught:
+        parse_declarations(data, builtin_definitions())
+    error = caught.value
+    assert error.code == ErrorCode.CONFIG_ERROR
+    assert "providers.linkup.search" in error.message
+    assert "[[providers.linkup.instances]]" in error.message
+    assert 'endpoint = "search"' in error.message
+    assert "name" in error.message and "interface" in error.message
+    assert "PRIVATE" not in repr(error) + error.message + caplog.text
+    assert error.__cause__ is error.__context__ is None
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "target", "hint"),
+    [
+        (
+            "[[providers.doubao.fetch]]",
+            "[[providers.doubao.fetch]]",
+            "doubao",
+            'endpoint = "fetch"',
+        ),
+        ("[providers.doubao.fetch]", "providers.doubao.fetch", "doubao", 'interface = "fetch"'),
+        ("[providers.arxiv.academic]", "providers.arxiv.academic", "arxiv", 'endpoint = "query"'),
+        ("[providers.linkup.search]", "providers.linkup.search", "linkup", "array"),
+        (
+            "[providers.firecrawl]\nsearch_limit=2",
+            "providers.firecrawl.search_limit",
+            "firecrawl",
+            "instances[].extra_body.limit",
+        ),
+        ("[oa_resolvers]", "oa_resolvers", "unpaywall", 'endpoint = "doi"'),
+        ("[web_providers]", "web_providers", "<name>", "fetch.order"),
+        ("[academic_providers]", "academic_providers", "<name>", "academic"),
+    ],
+)
+def test_native_migration_targets_explicit_instances(
+    source: str, path: str, target: str, hint: str
+) -> None:
+    data = tomllib.loads("[[providers.antigravity.instances]]\n" + source)
+    with pytest.raises(ConfigFailure) as caught:
+        parse_declarations(data, builtin_definitions())
+    message = caught.value.message
+    assert path in message and hint in message
+    assert f"[[providers.{target}.instances]]" in message
+    if source == "[providers.doubao.fetch]":
+        assert "[[providers.doubao.fetch]]" not in message
+
+
+@pytest.mark.parametrize("field", ["PRIVATE_OPTION", "extract"])
+def test_unregistered_arrays_are_not_treated_as_legacy_endpoints(
+    field: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    data = tomllib.loads(f'[[providers.linkup.{field}]]\nvalue = "PRIVATE_VALUE"')
+    with pytest.raises(ConfigFailure) as caught:
+        parse_declarations(data, builtin_definitions())
+    error = caught.value
+    assert error.code == ErrorCode.CONFIG_ERROR
+    assert "providers.linkup" in error.message
+    assert "removed" not in error.message and "endpoint =" not in error.message
+    assert field not in error.message
+    assert "PRIVATE" not in repr(error) + error.message + caplog.text
+    assert error.__cause__ is error.__context__ is None
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "target"),
+    [
+        ("[providers.linkup]", "linkup.api_url", "providers.linkup.credentials[].api_url"),
+        (
+            "[[providers.linkup.instances]]",
+            "linkup.instances[0].max_concurrency",
+            "providers.linkup.credentials[].max_concurrency",
+        ),
+        (
+            '[providers.primary]\ntype = "llm"',
+            "primary.api_key_env",
+            "providers.primary.credentials[].api_key_env",
+        ),
+        (
+            '[providers.primary]\ntype = "llm"\n[[providers.primary.instances]]',
+            "primary.instances[0].api_url",
+            "providers.primary.credentials[].api_url",
+        ),
+        (
+            '[providers.primary]\ntype = "llm"\n[[providers.primary.instances]]',
+            "primary.instances[0].use_proxy",
+            "belongs in providers.primary",
+        ),
+        (
+            "[[providers.linkup.credentials]]",
+            "linkup.credentials[0].credential_strategy",
+            "belongs in providers.linkup",
+        ),
+    ],
+)
+def test_misplaced_option_reports_its_owner_without_the_value(
+    source: str, path: str, target: str
+) -> None:
+    field = path.rsplit(".", 1)[-1]
+    data = tomllib.loads(f'{source}\n{field} = "PRIVATE"')
+    with pytest.raises(ConfigFailure) as caught:
+        parse_declarations(data, builtin_definitions())
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
+    assert f"providers.{path}" in caught.value.message
+    assert target in caught.value.message
+    assert "PRIVATE" not in caught.value.message
+
+
+@pytest.mark.parametrize("name", ["linkup", "antigravity"])
+def test_provider_kinds_are_known_before_legacy_checks(name: str) -> None:
+    data = tomllib.loads(f"""
+        [[providers.tavily.search]]
+        [providers.{name}]
+        type = "llm"
+    """)
+    with pytest.raises(ConfigFailure) as caught:
+        parse_declarations(data, builtin_definitions())
+    assert f"providers.{name} is reserved" in caught.value.message
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            "[[providers.linkup.instances]]\nextra_body.search.PRIVATE = true",
+            "providers.linkup.instances[0].extra_body.search",
+        ),
+        (
+            '[providers.local]\ntype = "llm"\n'
+            '[[providers.local.instances]]\napi_endpoint = "PRIVATE"',
+            "providers.local.instances[0].api_endpoint",
+        ),
+        (
+            "[[providers.linkup.instances]]\nuse_proxy = true",
+            "providers.linkup.instances[0].use_proxy",
+        ),
+    ],
+)
+def test_removed_row_fields_precede_other_incomplete_rows(source: str, expected: str) -> None:
+    data = tomllib.loads("[[providers.antigravity.instances]]\n" + source)
+    with pytest.raises(ConfigFailure) as caught:
+        parse_declarations(data, builtin_definitions())
+    assert expected in caught.value.message
+    assert "PRIVATE" not in caught.value.message
+
+
+def test_known_migrations_precede_unknown_provider_options() -> None:
+    data = tomllib.loads("""
+        [[providers.linkup.PRIVATE]]
+        [[providers.tavily.search]]
+    """)
+    with pytest.raises(ConfigFailure) as caught:
+        parse_declarations(data, builtin_definitions())
+    assert "[[providers.tavily.instances]]" in caught.value.message
+    assert "PRIVATE" not in caught.value.message
+
+
+def test_explicit_disabled_row_reserves_its_name() -> None:
+    data = tomllib.loads("""
+        [[providers.linkup.instances]]
+        name = "shared"
+        interface = "web"
+        endpoint = "search"
+        enabled = false
+
+        [[providers.linkup.instances]]
+        name = "shared"
+        interface = "fetch"
+        endpoint = "fetch"
+    """)
+    with pytest.raises(ConfigFailure) as caught:
+        parse_declarations(data, builtin_definitions())
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
+    assert "providers.linkup.instances[0]" in caught.value.message
+    assert "providers.linkup.instances[1]" in caught.value.message
+
+
+def test_explicit_name_is_case_sensitive_and_not_trimmed() -> None:
+    data = tomllib.loads("""
+        [[providers.linkup.instances]]
+        name = "Page"
+        interface = "fetch"
+        endpoint = "fetch"
+
+        [[providers.linkup.instances]]
+        name = "page"
+        interface = "fetch"
+        endpoint = "fetch"
+
+        [[providers.linkup.instances]]
+        name = " page "
+        interface = "fetch"
+        endpoint = "fetch"
+    """)
+    (provider,) = parse_declarations(data, builtin_definitions())
+    assert [(row.key.instance, row.order) for row in provider.instances] == [
+        ("Page", 0),
+        ("page", 1),
+        (" page ", 2),
+    ]
+
+
+def test_explicit_name_is_scoped_to_provider() -> None:
+    data = tomllib.loads("""
+        [[providers.linkup.instances]]
+        name = "page"
+        interface = "fetch"
+        endpoint = "fetch"
+
+        [[providers.antigravity.instances]]
+        name = "page"
+        interface = "fetch"
+    """)
+    providers = parse_declarations(data, builtin_definitions())
+    assert [(row.key, row.order) for p in providers for row in p.instances] == [
+        (InstanceKey("linkup", "page"), 0),
+        (InstanceKey("antigravity", "page"), 0),
+    ]
+
+
+def test_instances_requires_an_array_of_tables() -> None:
+    data = tomllib.loads("[providers.linkup.instances]")
+    with pytest.raises(ConfigFailure) as caught:
+        parse_declarations(data, builtin_definitions())
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
+    assert "[[providers.linkup.instances]]" in caught.value.message
+
+
+def test_instances_reports_non_table_index() -> None:
+    data = tomllib.loads("""
+        [providers.linkup]
+        instances = [{ name = "page", interface = "fetch", endpoint = "fetch" }, "PRIVATE"]
+    """)
+    with pytest.raises(ConfigFailure) as caught:
+        parse_declarations(data, builtin_definitions())
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
+    assert "providers.linkup.instances[1] must be a table" in caught.value.message
+    assert "PRIVATE" not in caught.value.message
+
+
+_INSTANCE_CASES = pytest.mark.parametrize(
+    ("name", "settings", "fields"),
+    [
+        ("linkup", {}, {"endpoint": "fetch"}),
+        (
+            "local",
+            {"type": "llm"},
+            {"protocol": "openai", "endpoint": "responses", "model": "m"},
+        ),
+        ("antigravity", {}, {}),
+    ],
+)
+
+
+@_INSTANCE_CASES
+@pytest.mark.parametrize("enabled", [1, "false"], ids=["number", "string"])
+def test_explicit_switch_rejects_non_booleans(
+    name: str, settings: dict[str, object], fields: dict[str, object], enabled: object
+) -> None:
+    row = {**fields, "name": "page", "interface": "fetch", "enabled": enabled}
+    table = {**settings, "instances": [row]}
+    with pytest.raises(ConfigFailure) as caught:
+        parse_declarations({"providers": {name: table}}, builtin_definitions())
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
+    assert f"providers.{name}.instances[0].enabled must be a boolean" in caught.value.message
+
+
+@_INSTANCE_CASES
+def test_only_omitted_switch_defaults_to_enabled(
+    name: str, settings: dict[str, object], fields: dict[str, object]
+) -> None:
+    base = {**fields, "interface": "fetch"}
+    rows = [
+        {**base, "name": "omitted"},
+        {**base, "name": "off", "enabled": False},
+        {**base, "name": "on", "enabled": True},
+    ]
+    data = {"providers": {name: {**settings, "instances": rows}}}
+    (provider,) = parse_declarations(data, builtin_definitions())
+    assert [(row.key.instance, row.enabled) for row in provider.instances] == [
+        ("omitted", True),
+        ("off", False),
+        ("on", True),
+    ]
+    assert "enabled" not in rows[0]
+
+
+@_INSTANCE_CASES
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("invalid", [None, "  ", 7], ids=["missing", "blank", "number"])
+@pytest.mark.parametrize("field", ["name", "interface"])
+def test_explicit_identity_and_interface_are_required_even_when_disabled(
+    name: str,
+    settings: dict[str, object],
+    fields: dict[str, object],
+    enabled: bool,
+    invalid: object,
+    field: str,
+) -> None:
+    row = {**fields, "name": "page", "interface": "fetch", "enabled": enabled}
+    if invalid is None:
+        del row[field]
+    else:
+        row[field] = invalid
+    table = {**settings, "instances": [row]}
+    with pytest.raises(ConfigFailure) as caught:
+        parse_declarations({"providers": {name: table}}, builtin_definitions())
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
+    assert f"providers.{name}.instances[0].{field}" in caught.value.message
+
+
+@pytest.mark.parametrize("field", ["name", "interface", "endpoint"])
+def test_misplaced_instance_fields_report_known_paths_without_values(field: str) -> None:
+    with pytest.raises(ConfigFailure) as caught:
+        declare({"providers": {"antigravity": {field: "PRIVATE"}}})
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
+    assert f"providers.antigravity.{field}" in caught.value.message
+    assert "PRIVATE" not in caught.value.message
+
+
+def test_linkup_instances_keep_interleaved_declaration_order() -> None:
+    data = tomllib.loads("""
+        [[providers.linkup.instances]]
+        name = "standard"
+        interface = "web"
+        endpoint = "search"
+        extra_body = { depth = "standard", includeDomains = ["example.org"] }
+
+        [[providers.linkup.instances]]
+        name = "page"
+        interface = "fetch"
+        endpoint = "fetch"
+
+        [[providers.linkup.instances]]
+        name = "deep"
+        interface = "web"
+        endpoint = "search"
+        extra_body = { depth = "deep" }
+    """)
+    catalog = builtin_definitions()
+    (provider,) = parse_declarations(data, catalog)
+    assert isinstance(provider, ProviderDeclaration)
+    assert [(i.key.instance, i.endpoint, i.interface, i.order) for i in provider.instances] == [
+        ("standard", "search", "web", 0),
+        ("page", "fetch", "fetch", 1),
+        ("deep", "search", "web", 2),
+    ]
+    standard, page, deep = provider.instances
+    endpoints = catalog["linkup"].endpoints
+    assert standard.binding is deep.binding is endpoints["search"].bindings["web"]
+    assert page.binding is endpoints["fetch"].bindings["fetch"]
+    assert standard.policy is deep.policy is endpoints["search"].bindings["web"].policy
+    assert page.policy is endpoints["fetch"].bindings["fetch"].policy
+    data["providers"]["linkup"]["instances"][0]["extra_body"]["includeDomains"].clear()
+    deep.defaults.clear()
+    assert standard.defaults == {"depth": "standard", "includeDomains": ["example.org"]}
+    assert page.defaults == {}
+    assert deep.defaults == {"depth": "deep"}
+
+
+@pytest.mark.parametrize(
+    ("fields", "field"),
+    [
+        pytest.param({}, "endpoint", id="missing"),
+        pytest.param({"endpoint": " "}, "endpoint", id="blank"),
+        pytest.param({"endpoint": 1}, "endpoint", id="number"),
+        pytest.param({"endpoint": "PRIVATE"}, "endpoint", id="unknown"),
+        pytest.param({"endpoint": "fetch"}, "interface", id="wrong-interface"),
+        pytest.param({"endpoint": "search", "model": "PRIVATE"}, "model", id="model"),
+        pytest.param({"endpoint": "search", "protocol": "PRIVATE"}, "protocol", id="protocol"),
+        pytest.param(
+            {"endpoint": "search", "extra_body": {"q": "PRIVATE"}},
+            "extra_body",
+            id="protected",
+        ),
+        pytest.param(
+            {"endpoint": "search", "extra_body": {"depth": "PRIVATE"}},
+            "extra_body",
+            id="invalid-depth",
+        ),
+    ],
+)
+def test_disabled_native_row_validates_explicit_fields(
+    fields: dict[str, object], field: str
+) -> None:
+    row = {"name": "test", "interface": "web", "enabled": False, **fields}
+    data = {"providers": {"linkup": {"instances": [row]}}}
+    with pytest.raises(ConfigFailure) as caught:
+        parse_declarations(data, builtin_definitions())
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
+    assert f"providers.linkup.instances[0].{field}" in caught.value.message
+    assert "PRIVATE" not in caught.value.message
+
+
+def test_linkup_fetch_does_not_require_search_depth() -> None:
+    row = {"name": "page", "interface": "fetch", "endpoint": "fetch"}
+    data = {"providers": {"linkup": {"instances": [row]}}}
+    (provider,) = parse_declarations(data, builtin_definitions())
+    assert isinstance(provider, ProviderDeclaration)
+    (page,) = provider.instances
+    assert page.enabled and page.defaults == {}
+    assert page.policy is not None and page.policy.missing_default({}) is None
+
+
+def test_explicit_native_row_respects_injected_binding_without_policy() -> None:
+    tavily = builtin_definitions()["tavily"]
+    search = tavily.endpoints["search"]
+    binding = replace(search.bindings["web"], policy=None)
+    endpoint = replace(search, bindings={"web": binding})
+    catalog = {"tavily": replace(tavily, endpoints={"search": endpoint})}
+    row: dict[str, object] = {"name": "links", "interface": "web", "endpoint": "search"}
+    data = {"providers": {"tavily": {"instances": [row]}}}
+    (provider,) = parse_declarations(data, catalog)
+    assert isinstance(provider, ProviderDeclaration)
+    assert provider.instances[0].binding is binding
+    row["extra_body"] = {}
+    with pytest.raises(ConfigFailure) as caught:
+        parse_declarations(data, catalog)
+    assert "providers.tavily.instances[0].extra_body" in caught.value.message
 
 
 @pytest.mark.parametrize("second", [{}, {"interface": "academic"}, {"name": "search"}])
-def test_native_declaration_default_name_collisions(second: dict[str, object]) -> None:
+def test_native_declaration_explicit_name_collisions(second: dict[str, object]) -> None:
     with pytest.raises(ConfigFailure) as caught:
-        declare({"providers": {"valyu": {"search": [{}, second]}}})
-    assert "providers.valyu.search[0]" in str(caught.value)
-    assert "providers.valyu.search[1]" in str(caught.value)
+        row = {"name": "search", "interface": "web", "endpoint": "search"}
+        declare({"providers": {"valyu": {"instances": [row, {**row, **second, "enabled": False}]}}})
+    assert "providers.valyu.instances[0]" in str(caught.value)
+    assert "providers.valyu.instances[1]" in str(caught.value)
 
 
 def test_native_declaration_keeps_exact_names_endpoint_order_and_binding() -> None:
 
     valyu, tavily = declare(
         tomllib.loads("""
-        [[providers.valyu.contents]]
+        [[providers.valyu.instances]]
+        name = "contents"
+        interface = "fetch"
+        endpoint = "contents"
+        enabled = false
         [[providers.valyu.credentials]]
         api_key_env = "UNSET"
-        [[providers.valyu.search]]
+        [[providers.valyu.instances]]
+        interface = "web"
+        endpoint = "search"
+        enabled = false
         name = "Fast:/a.b"
-        [[providers.valyu.search]]
+        [[providers.valyu.instances]]
+        endpoint = "search"
         name = "fast:/a.b"
         interface = "academic"
         enabled = true
-        [[providers.tavily.extract]]
+        [[providers.tavily.instances]]
+        interface = "fetch"
+        endpoint = "extract"
+        enabled = false
         name = "fast:/a.b"
     """)
     )
@@ -54,7 +542,7 @@ def test_native_declaration_keeps_exact_names_endpoint_order_and_binding() -> No
     assert last.binding is expected
     assert last.policy is expected.policy
     assert last.endpoint == "search"
-    assert last.path == "providers.valyu.search[1]"
+    assert last.path == "providers.valyu.instances[2]"
     assert last.model is None
     assert tavily.instances[0].key == InstanceKey("tavily", "fast:/a.b")
     assert valyu.active and not tavily.active
@@ -68,15 +556,15 @@ def test_native_declaration_keeps_exact_names_endpoint_order_and_binding() -> No
         ("[providers.tavily]\napi_key='private_key'", "providers.tavily.api_key", "api_key_env"),
         ("[providers.tavily]\nsearch.enabled=true", "providers.tavily.search", "array"),
         ("[providers.tavily]\nweb.enabled=false", "providers.tavily.web", "search"),
-        ("[providers.doubao.fetch]", "providers.doubao.fetch", "[[providers.doubao.fetch]]"),
+        ("[providers.doubao.fetch]", "providers.doubao.fetch", "[[providers.doubao.instances]]"),
         ("[providers.arxiv.academic]", "providers.arxiv.academic", "query"),
         ("[providers.unpaywall.resolve]", "providers.unpaywall.resolve", "doi"),
         ("[providers.tavily]\ntype='llm'", "providers.tavily", "reserved"),
         ("[providers.antigravity]\ntype='llm'", "providers.antigravity", "reserved"),
-        ("[[providers.tavily.private_unknown]]", "providers.tavily", "extract"),
-        ("[providers.tavily]\nsearch=[false]", "providers.tavily.search[0]", "table"),
+        ("[[providers.tavily.private_unknown]]", "providers.tavily", "unknown config key"),
+        ("[providers.tavily]\ninstances=[false]", "providers.tavily.instances[0]", "table"),
         ("[providers.tavily]\napi_url='private_url'", "providers.tavily.api_url", "credentials"),
-        ("[providers.firecrawl]\nsearch_limit=2", "search_limit", "search[].extra_body.limit"),
+        ("[providers.firecrawl]\nsearch_limit=2", "search_limit", "instances[].extra_body.limit"),
     ],
 )
 def test_native_declaration_safe_migration(data: str, path: str, hint: str) -> None:
@@ -89,16 +577,45 @@ def test_native_declaration_safe_migration(data: str, path: str, hint: str) -> N
 
 def test_native_declaration_duplicate_precedes_activation_requirements() -> None:
     with pytest.raises(ConfigFailure) as caught:
-        declare({"providers": {"linkup": {"search": [{"enabled": True}, {}]}}})
-    assert "providers.linkup.search[0]" in str(caught.value)
-    assert "providers.linkup.search[1]" in str(caught.value)
+        declare(
+            {
+                "providers": {
+                    "linkup": {
+                        "instances": [
+                            {
+                                "name": "search",
+                                "interface": "web",
+                                "endpoint": "search",
+                                "enabled": True,
+                            },
+                            {
+                                "name": "search",
+                                "interface": "web",
+                                "endpoint": "search",
+                                "enabled": False,
+                            },
+                        ]
+                    }
+                }
+            }
+        )
+    assert "providers.linkup.instances[0]" in str(caught.value)
+    assert "providers.linkup.instances[1]" in str(caught.value)
 
 
 def test_native_declaration_uses_only_the_injected_catalog() -> None:
     from agent_search_gateway.config.declarations import parse_declarations
     from agent_search_gateway.providers.native.registry import builtin_definitions
 
-    data: dict[str, object] = {"providers": {"tavily": {"search": [{}]}}}
+    data: dict[str, object] = {
+        "providers": {
+            "tavily": {
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": False}
+                ]
+            }
+        }
+    }
     with pytest.raises(ConfigFailure):
         parse_declarations(data, {})
     tavily = builtin_definitions()["tavily"]
@@ -109,11 +626,33 @@ def test_native_declaration_uses_only_the_injected_catalog() -> None:
     (provider,) = parse_declarations(data, catalog)
     assert provider.instances[0].binding is binding
     with pytest.raises(ConfigFailure, match="extra_body"):
-        parse_declarations({"providers": {"tavily": {"search": [{"extra_body": {}}]}}}, catalog)
+        parse_declarations(
+            {
+                "providers": {
+                    "tavily": {
+                        "instances": [
+                            {
+                                "name": "search",
+                                "interface": "web",
+                                "endpoint": "search",
+                                "enabled": False,
+                                "extra_body": {},
+                            }
+                        ]
+                    }
+                }
+            },
+            catalog,
+        )
 
 
-def test_native_declaration_endpoint_array_named_fetch_is_valid() -> None:
-    (doubao,) = declare(tomllib.loads("[[providers.doubao.fetch]]\nenabled = true"))
+def test_native_declaration_endpoint_named_fetch_is_valid() -> None:
+    (doubao,) = declare(
+        tomllib.loads(
+            "[[providers.doubao.instances]]\nname = 'fetch'\n"
+            "interface = 'fetch'\nendpoint = 'fetch'\nenabled = true"
+        )
+    )
     assert doubao.instances[0].interface == "fetch"
 
 
@@ -123,11 +662,9 @@ def _resolve(data: dict[str, object], environ: Mapping[str, str] | None = None) 
     )
 
 
-def _llm(protocol: str, endpoint: str, **settings: object) -> dict[str, object]:
+def _llm(**settings: object) -> dict[str, object]:
     return {
         "type": "llm",
-        "protocol": protocol,
-        "api_endpoint": endpoint,
         "credentials": [{"api_url": "https://test.example", "api_key_env": "KEY_C"}],
         **settings,
     }
@@ -138,21 +675,33 @@ def _with_common_pool(name: str, table: Mapping[str, object]) -> dict[str, objec
         "providers": {
             name: table,
             "common": _llm(
-                "openai",
-                "responses",
-                instances=[{"interface": "processing", "enabled": True, "model": "base"}],
+                instances=[
+                    {
+                        "name": "processing",
+                        "protocol": "openai",
+                        "endpoint": "responses",
+                        "interface": "processing",
+                        "enabled": True,
+                        "model": "base",
+                    }
+                ],
             ),
         },
         "fetch_llm": {"providers": [{"provider": "common", "instance": "processing"}]},
     }
 
 
-def test_disabled_explicit_name_collides_with_implicit_endpoint_name(tmp_path: Path) -> None:
+def test_disabled_explicit_name_collides_across_endpoints(tmp_path: Path) -> None:
     config = tmp_path / "config.toml"
     original = b"""
-        [[providers.tavily.search]]
+        [[providers.tavily.instances]]
+        name = "search"
+        interface = "web"
+        endpoint = "search"
         enabled = true
-        [[providers.tavily.extract]]
+        [[providers.tavily.instances]]
+        interface = "fetch"
+        endpoint = "extract"
         enabled = false
         name = "search"
     """
@@ -160,8 +709,8 @@ def test_disabled_explicit_name_collides_with_implicit_endpoint_name(tmp_path: P
     with pytest.raises(ConfigFailure) as caught:
         declare(tomllib.loads(config.read_text()))
     assert caught.value.code == ErrorCode.CONFIG_ERROR
-    assert "providers.tavily.search[0]" in str(caught.value)
-    assert "providers.tavily.extract[0]" in str(caught.value)
+    assert "providers.tavily.instances[0]" in str(caught.value)
+    assert "providers.tavily.instances[1]" in str(caught.value)
     assert config.read_bytes() == original
 
 
@@ -172,21 +721,27 @@ def test_valyu_defaults_are_owned_by_each_enabled_interface() -> None:
         [[providers.valyu.credentials]]
         api_url = "https://api.valyu.ai"
         api_key_env = "KEY_C"
-        [[providers.valyu.search]]
+        [[providers.valyu.instances]]
+        interface = "web"
+        endpoint = "search"
         name = "general"
         enabled = true
         extra_body.max_num_results = 5
-        [[providers.valyu.search]]
+        [[providers.valyu.instances]]
+        endpoint = "search"
         name = "papers"
         interface = "academic"
         enabled = true
         extra_body.max_num_results = 10
-        [[providers.valyu.contents]]
+        [[providers.valyu.instances]]
+        name = "contents"
+        interface = "fetch"
+        endpoint = "contents"
         enabled = true
         extra_body.extract_effort = "normal"
     """)
     for enabled in (True, False):
-        data["providers"]["valyu"]["search"][1]["enabled"] = enabled
+        data["providers"]["valyu"]["instances"][1]["enabled"] = enabled
         result = _resolve(_with_common_pool("valyu", data["providers"]["valyu"]))
         valyu = result.providers[0]
         assert valyu.name == "valyu"
@@ -201,7 +756,18 @@ def test_valyu_defaults_are_owned_by_each_enabled_interface() -> None:
         assert web.defaults == {"max_num_results": 5}
 
 
-@pytest.mark.parametrize("table", [{}, {"search": [{}]}, {"search": [{"enabled": False}]}])
+@pytest.mark.parametrize(
+    "table",
+    [
+        {},
+        {"instances": []},
+        {
+            "instances": [
+                {"name": "search", "interface": "web", "endpoint": "search", "enabled": False}
+            ]
+        },
+    ],
+)
 def test_omitted_or_disabled_interface_is_inactive(table: dict[str, object]) -> None:
     provider = _resolve(_with_common_pool("linkup", table)).providers[0]
     assert not provider.active
@@ -212,32 +778,169 @@ def test_omitted_or_disabled_interface_is_inactive(table: dict[str, object]) -> 
     ("table", "field"),
     [
         ({"search": "PRIVATE"}, "search"),
-        ({"search": [{"enabled": 1}]}, "search[0].enabled"),
-        ({"search": [{"interface": "resolve", "enabled": True}]}, "search[0].interface"),
+        (
+            {
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": 1}
+                ]
+            },
+            "instances[0].enabled",
+        ),
+        (
+            {
+                "instances": [
+                    {
+                        "name": "search",
+                        "endpoint": "search",
+                        "interface": "resolve",
+                        "enabled": True,
+                    }
+                ]
+            },
+            "instances[0].interface",
+        ),
         ({"alias": "PRIVATE"}, "alias"),
         ({"search": {}}, "search"),
-        ({"search": [{"search": {}}]}, "search[0].search"),
         (
-            {"search": [{"extra_body": {"search": {"custom": "PRIVATE"}}}]},
-            "search[0].extra_body.search",
-        ),
-        ({"search": [{"model": "PRIVATE"}]}, "search[0].model"),
-        ({"search": [{"credentials": []}]}, "search[0].credentials"),
-        ({"contents": [{"max_concurrency": 1}]}, "contents[0].max_concurrency"),
-        ({"search": [{"interface": "academic", "rate_limits": []}]}, "search[0].rate_limits"),
-        (
-            {"search": [{"interface": "academic", "min_interval_seconds": 1}]},
-            "search[0].min_interval_seconds",
-        ),
-        (
-            {"search": [{"interface": "academic", "extra_body": {"query": "PRIVATE"}}]},
-            "search[0].extra_body",
+            {
+                "instances": [
+                    {
+                        "name": "search",
+                        "interface": "web",
+                        "endpoint": "search",
+                        "enabled": False,
+                        "search": {},
+                    }
+                ]
+            },
+            "instances[0].search",
         ),
         (
-            {"contents": [{"enabled": False, "extra_body": {"urls": "PRIVATE"}}]},
-            "contents[0].extra_body",
+            {
+                "instances": [
+                    {
+                        "name": "search",
+                        "interface": "web",
+                        "endpoint": "search",
+                        "enabled": False,
+                        "extra_body": {"search": {"custom": "PRIVATE"}},
+                    }
+                ]
+            },
+            "instances[0].extra_body.search",
         ),
-        ({"search": [{"extra_body": "PRIVATE"}]}, "search[0].extra_body"),
+        (
+            {
+                "instances": [
+                    {
+                        "name": "search",
+                        "interface": "web",
+                        "endpoint": "search",
+                        "enabled": False,
+                        "model": "PRIVATE",
+                    }
+                ]
+            },
+            "instances[0].model",
+        ),
+        (
+            {
+                "instances": [
+                    {
+                        "name": "search",
+                        "interface": "web",
+                        "endpoint": "search",
+                        "enabled": False,
+                        "credentials": [],
+                    }
+                ]
+            },
+            "instances[0].credentials",
+        ),
+        (
+            {
+                "instances": [
+                    {
+                        "name": "contents",
+                        "interface": "fetch",
+                        "endpoint": "contents",
+                        "enabled": False,
+                        "max_concurrency": 1,
+                    }
+                ]
+            },
+            "instances[0].max_concurrency",
+        ),
+        (
+            {
+                "instances": [
+                    {
+                        "name": "search",
+                        "endpoint": "search",
+                        "enabled": False,
+                        "interface": "academic",
+                        "rate_limits": [],
+                    }
+                ]
+            },
+            "instances[0].rate_limits",
+        ),
+        (
+            {
+                "instances": [
+                    {
+                        "name": "search",
+                        "endpoint": "search",
+                        "enabled": False,
+                        "interface": "academic",
+                        "min_interval_seconds": 1,
+                    }
+                ]
+            },
+            "instances[0].min_interval_seconds",
+        ),
+        (
+            {
+                "instances": [
+                    {
+                        "name": "search",
+                        "endpoint": "search",
+                        "enabled": False,
+                        "interface": "academic",
+                        "extra_body": {"query": "PRIVATE"},
+                    }
+                ]
+            },
+            "instances[0].extra_body",
+        ),
+        (
+            {
+                "instances": [
+                    {
+                        "name": "contents",
+                        "interface": "fetch",
+                        "endpoint": "contents",
+                        "enabled": False,
+                        "extra_body": {"urls": "PRIVATE"},
+                    }
+                ]
+            },
+            "instances[0].extra_body",
+        ),
+        (
+            {
+                "instances": [
+                    {
+                        "name": "search",
+                        "interface": "web",
+                        "endpoint": "search",
+                        "enabled": False,
+                        "extra_body": "PRIVATE",
+                    }
+                ]
+            },
+            "instances[0].extra_body",
+        ),
         ({"use_proxy": 1}, "use_proxy"),
         ({"credential_strategy": "PRIVATE"}, "credential_strategy"),
     ],
@@ -263,13 +966,18 @@ def test_required_defaults_apply_only_when_enabled(
     name: str, interface: str, field: str, valid: object, invalid: object
 ) -> None:
     endpoint = "search" if name == "linkup" else "discover_papers"
-    entry: dict[str, object] = {"enabled": True}
+    entry: dict[str, object] = {
+        "name": endpoint,
+        "endpoint": endpoint,
+        "interface": interface,
+        "enabled": True,
+    }
     table: dict[str, object] = {
         "credentials": [{"api_url": "https://test.example", "api_key_env": "KEY_C"}],
-        endpoint: [entry],
+        "instances": [entry],
     }
     data = _with_common_pool(name, table)
-    path = f"providers.{name}.{endpoint}[0].extra_body"
+    path = f"providers.{name}.instances[0].extra_body"
     with pytest.raises(ConfigFailure) as failure:
         _resolve(data)
     assert f"{path}.{field}" in failure.value.message
@@ -313,32 +1021,46 @@ def test_fetch_order_prioritizes_enabled_names_then_follows_declarations() -> No
     data = tomllib.loads("""
         [providers.valyu]
         credentials = [{api_url = "https://api.valyu.ai", api_key_env = "KEY_C"}]
-        [[providers.valyu.contents]]
+        [[providers.valyu.instances]]
+        name = "contents"
+        interface = "fetch"
+        endpoint = "contents"
         enabled = true
         [providers.local]
         type = "llm"
-        protocol = "openai"
-        api_endpoint = "responses"
         credentials = [{api_url = "https://test.example", api_key_env = "KEY_C"}]
         [[providers.local.instances]]
+        name = "fetch"
+        protocol = "openai"
+        endpoint = "responses"
         interface = "fetch"
         enabled = true
         model = "example-model"
         [[providers.local.instances]]
+        name = "processing"
+        protocol = "openai"
+        endpoint = "responses"
         interface = "processing"
         enabled = true
         model = "example-model"
         [providers.tavily]
-        [[providers.tavily.extract]]
+        [[providers.tavily.instances]]
+        name = "extract"
+        interface = "fetch"
+        endpoint = "extract"
         enabled = false
         [providers.antigravity]
         command = "agy"
         [[providers.antigravity.instances]]
+        name = "fetch"
         interface = "fetch"
         enabled = true
         [providers.deepseek]
         credentials = [{api_url = "https://test.example", api_key_env = "KEY_C"}]
-        [[providers.deepseek.fetch]]
+        [[providers.deepseek.instances]]
+        name = "fetch"
+        interface = "fetch"
+        endpoint = "fetch"
         enabled = true
         [fetch]
         order = [
@@ -362,12 +1084,12 @@ def test_fetch_order_prioritizes_enabled_names_then_follows_declarations() -> No
 @pytest.mark.parametrize(
     "providers",
     [
-        {"valyu": _llm("openai", "responses")},
-        {"antigravity": _llm("openai", "responses")},
+        {"valyu": _llm()},
+        {"antigravity": _llm()},
         {"unknown": {}},
         {"unknown": {"type": "agent"}},
-        {"a:b": _llm("openai", "responses")},
-        {" ": _llm("openai", "responses")},
+        {"a:b": _llm()},
+        {" ": _llm()},
     ],
 )
 def test_custom_names_must_not_shadow_or_alias_builtin_providers(
@@ -382,10 +1104,15 @@ def test_custom_names_must_not_shadow_or_alias_builtin_providers(
 
 
 @pytest.mark.parametrize("agent", [True, False])
-def test_generated_default_web_collision_includes_disabled_and_precedes_model(agent: bool) -> None:
+def test_generated_explicit_name_collision_includes_disabled_and_precedes_model(
+    agent: bool,
+) -> None:
     name = "antigravity" if agent else "primary"
-    table = {} if agent else _llm("anthropic", "messages")
-    table["instances"] = [{"enabled": True}, {}]
+    table = {} if agent else _llm()
+    row = {"name": "web", "interface": "web"}
+    if not agent:
+        row.update(protocol="anthropic", endpoint="messages")
+    table["instances"] = [row, {**row, "enabled": False}]
     with pytest.raises(ConfigFailure) as caught:
         declare({"providers": {name: table}})
     for index in (0, 1):
@@ -396,7 +1123,7 @@ def test_generated_default_web_collision_includes_disabled_and_precedes_model(ag
 @pytest.mark.parametrize("field", ["web", "academic", "fetch", "resolve"])
 def test_generated_legacy_tables_point_to_instance_arrays(agent: bool, field: str) -> None:
     name = "antigravity" if agent else "primary"
-    table = {} if agent else _llm("openai", "responses")
+    table = {} if agent else _llm()
     table[field] = {"enabled": False}
     with pytest.raises(ConfigFailure) as caught:
         declare({"providers": {name: table}})
@@ -406,8 +1133,14 @@ def test_generated_legacy_tables_point_to_instance_arrays(agent: bool, field: st
 
 @pytest.mark.parametrize("interface", ["web", "academic", "fetch", "processing"])
 def test_llm_activation_requires_its_own_model_and_budget(interface: str) -> None:
-    row: dict[str, object] = {"interface": interface}
-    table = _llm("anthropic", "messages", instances=[row])
+    row: dict[str, object] = {
+        "name": "worker",
+        "interface": interface,
+        "enabled": False,
+        "protocol": "anthropic",
+        "endpoint": "messages",
+    }
+    table = _llm(instances=[row])
     data = {"providers": {"primary": table}}
     (disabled,) = declare(data)
     assert not disabled.active and disabled.instances[0].invocation is None
@@ -429,11 +1162,79 @@ def test_llm_activation_requires_its_own_model_and_budget(interface: str) -> Non
     [
         ({"instances": {}}, "instances"),
         ({"instances": [False]}, "instances[0]"),
-        ({"instances": [{"interface": "resolve"}]}, "instances[0].interface"),
-        ({"instances": [{"model": " "}]}, "instances[0].model"),
-        ({"instances": [{"protocol": "private"}]}, "instances[0].protocol"),
-        ({"instances": [{"credentials": []}]}, "instances[0].credentials"),
-        ({"instances": [{"extra_body": {"private": float("nan")}}]}, "instances[0].extra_body"),
+        (
+            {
+                "instances": [
+                    {
+                        "name": "web",
+                        "protocol": "openai",
+                        "endpoint": "responses",
+                        "enabled": False,
+                        "interface": "resolve",
+                    }
+                ]
+            },
+            "instances[0].interface",
+        ),
+        (
+            {
+                "instances": [
+                    {
+                        "name": "web",
+                        "interface": "web",
+                        "protocol": "openai",
+                        "endpoint": "responses",
+                        "enabled": False,
+                        "model": " ",
+                    }
+                ]
+            },
+            "instances[0].model",
+        ),
+        (
+            {
+                "instances": [
+                    {
+                        "name": "web",
+                        "interface": "web",
+                        "endpoint": "responses",
+                        "enabled": False,
+                        "protocol": "private",
+                    }
+                ]
+            },
+            "instances[0].protocol",
+        ),
+        (
+            {
+                "instances": [
+                    {
+                        "name": "web",
+                        "interface": "web",
+                        "protocol": "openai",
+                        "endpoint": "responses",
+                        "enabled": False,
+                        "credentials": [],
+                    }
+                ]
+            },
+            "instances[0].credentials",
+        ),
+        (
+            {
+                "instances": [
+                    {
+                        "name": "web",
+                        "interface": "web",
+                        "protocol": "openai",
+                        "endpoint": "responses",
+                        "enabled": False,
+                        "extra_body": {"private": float("nan")},
+                    }
+                ]
+            },
+            "instances[0].extra_body",
+        ),
         ({"api_endpoint": "private"}, "api_endpoint"),
         ({"protocol": "gemini"}, "protocol"),
     ],
@@ -441,7 +1242,7 @@ def test_llm_activation_requires_its_own_model_and_budget(interface: str) -> Non
 def test_llm_declaration_rejects_invalid_supplied_fields(
     fields: dict[str, object], path: str
 ) -> None:
-    table = _llm("openai", "responses") | fields
+    table = _llm() | fields
     with pytest.raises(ConfigFailure) as caught:
         declare({"providers": {"primary": table}})
     assert f"providers.primary.{path}" in str(caught.value)
@@ -451,7 +1252,7 @@ def test_llm_declaration_rejects_invalid_supplied_fields(
 @pytest.mark.parametrize("in_row", [False, True])
 def test_llm_connection_fields_point_to_credentials(in_row: bool) -> None:
     misplaced = {"api_url": "private"}
-    table = _llm("openai", "responses")
+    table = _llm()
     table.update({"instances": [misplaced]} if in_row else misplaced)
     with pytest.raises(ConfigFailure) as caught:
         declare({"providers": {"primary": table}})
@@ -463,10 +1264,24 @@ def test_llm_connection_fields_point_to_credentials(in_row: bool) -> None:
 
 def test_two_named_processing_instances_can_share_one_model() -> None:
     rows = [
-        {"interface": "processing", "name": "A", "enabled": True, "model": "fixed"},
-        {"interface": "processing", "name": "a", "enabled": True, "model": "fixed"},
+        {
+            "protocol": "openai",
+            "endpoint": "responses",
+            "interface": "processing",
+            "name": "A",
+            "enabled": True,
+            "model": "fixed",
+        },
+        {
+            "protocol": "openai",
+            "endpoint": "responses",
+            "interface": "processing",
+            "name": "a",
+            "enabled": True,
+            "model": "fixed",
+        },
     ]
-    table = _llm("openai", "responses", instances=rows)
+    table = _llm(instances=rows)
     (provider,) = declare({"providers": {"primary": table}})
     assert [instance.key.instance for instance in provider.instances] == ["A", "a"]
     first, second = (instance.invocation for instance in provider.instances)
@@ -478,19 +1293,21 @@ def test_stage_only_llm_loads_without_becoming_a_search_or_fetch_target() -> Non
     data = tomllib.loads("""
         [providers.reviewer]
         type = "llm"
-        protocol = "openai"
-        api_endpoint = "responses"
         credentials = [{api_url = "https://test.example", api_key_env = "KEY_C"}]
         [[providers.reviewer.instances]]
+        name = "processing"
+        protocol = "openai"
+        endpoint = "responses"
         interface = "processing"
         enabled = true
         model = "review"
         [providers.common]
         type = "llm"
-        protocol = "openai"
-        api_endpoint = "chat_completions"
         credentials = [{api_url = "https://test.example", api_key_env = "KEY_C"}]
         [[providers.common.instances]]
+        name = "processing"
+        protocol = "openai"
+        endpoint = "chat_completions"
         interface = "processing"
         enabled = true
         model = "base"
@@ -527,21 +1344,35 @@ def test_llm_invocations_are_independent_per_interface_and_pool(
 ) -> None:
     body = {**options, "vendor": {"nested": [1]}}
     table = _llm(
-        protocol,
-        endpoint,
         instances=[
             *(
-                {"interface": key, "enabled": True, "model": key, "extra_body": body}
+                {
+                    "name": key,
+                    "protocol": protocol,
+                    "endpoint": endpoint,
+                    "interface": key,
+                    "enabled": True,
+                    "model": key,
+                    "extra_body": body,
+                }
                 for key in ("web", "academic", "fetch")
             ),
-            {"interface": "processing", "enabled": True, "model": "stage", "extra_body": options},
+            {
+                "name": "processing",
+                "protocol": protocol,
+                "endpoint": endpoint,
+                "interface": "processing",
+                "enabled": True,
+                "model": "stage",
+                "extra_body": options,
+            },
         ],
     )
     stage = {"provider": "local", "instance": "processing"}
     result = _resolve({"providers": {"local": table}, "fetch_llm": {"providers": [stage]}})
     (provider,) = result.providers
     assert provider.active
-    assert (provider.protocol, provider.api_endpoint) == (protocol, endpoint)
+    assert {(i.protocol, i.endpoint) for i in provider.instances} == {(protocol, endpoint)}
     assert tuple(item.interface for item in provider.instances) == (
         "web",
         "academic",
@@ -562,7 +1393,7 @@ def test_llm_invocations_are_independent_per_interface_and_pool(
 @pytest.mark.parametrize(
     ("protocol", "endpoint", "entry", "field"),
     [
-        ("openai", "messages", {}, "api_endpoint"),
+        ("openai", "messages", {}, "instances[0].endpoint"),
         ("openai", "responses", {"enabled": True}, "instances[0].model"),
         ("openai", "responses", {"model": "  "}, "instances[0].model"),
         ("openai", "responses", {"extra_body": []}, "instances[0].extra_body"),
@@ -581,7 +1412,23 @@ def test_llm_defaults_check_supplied_fields_even_when_disabled(
     protocol: str, endpoint: str, entry: dict[str, object], field: str
 ) -> None:
     with pytest.raises(ConfigFailure) as failure:
-        _resolve(_with_common_pool("local", _llm(protocol, endpoint, instances=[entry])))
+        _resolve(
+            _with_common_pool(
+                "local",
+                _llm(
+                    instances=[
+                        {
+                            "name": "web",
+                            "interface": "web",
+                            "protocol": protocol,
+                            "endpoint": endpoint,
+                            "enabled": False,
+                            **entry,
+                        }
+                    ]
+                ),
+            )
+        )
     assert "providers.local" in failure.value.message
     assert field in failure.value.message
     assert "PRIVATE" not in failure.value.message
@@ -591,12 +1438,24 @@ def test_llm_defaults_check_supplied_fields_even_when_disabled(
 def test_each_stage_needs_coverage_even_if_fetch_is_enabled(stage: str) -> None:
     names = ("judge", "content_clean", "safety", "focus_summary")
     table = _llm(
-        "openai",
-        "responses",
         instances=[
-            {"interface": "fetch", "enabled": True, "model": "fetch"},
+            {
+                "name": "fetch",
+                "protocol": "openai",
+                "endpoint": "responses",
+                "interface": "fetch",
+                "enabled": True,
+                "model": "fetch",
+            },
             *(
-                {"name": key, "interface": "processing", "enabled": True, "model": key}
+                {
+                    "protocol": "openai",
+                    "endpoint": "responses",
+                    "name": key,
+                    "interface": "processing",
+                    "enabled": True,
+                    "model": key,
+                }
                 for key in names
             ),
         ],
@@ -626,16 +1485,25 @@ def test_processing_defaults_are_independent_of_fetch(
         ("anthropic", "messages") if provider == "local" else ("openai", "responses")
     )
     table = _llm(
-        protocol,
-        endpoint,
         instances=[
             {
+                "name": "fetch",
+                "protocol": protocol,
+                "endpoint": endpoint,
                 "interface": "fetch",
                 "enabled": True,
                 "model": "fetch",
                 "extra_body": {"max_tokens": 10},
             },
-            {"interface": "processing", "enabled": True, "model": model, "extra_body": body},
+            {
+                "name": "processing",
+                "protocol": protocol,
+                "endpoint": endpoint,
+                "interface": "processing",
+                "enabled": True,
+                "model": model,
+                "extra_body": body,
+            },
         ],
     )
     with pytest.raises(ConfigFailure) as failure:
@@ -677,16 +1545,19 @@ def test_stage_validates_original_index_without_inheriting_fetch_defaults(
     entry: dict[str, object], field: str
 ) -> None:
     table = _llm(
-        "anthropic",
-        "messages",
         instances=[
             {
+                "name": "fetch",
+                "protocol": "anthropic",
+                "endpoint": "messages",
                 "interface": "fetch",
                 "enabled": True,
                 "model": "fetch",
                 "extra_body": {"max_tokens": 10},
             },
             {
+                "protocol": "anthropic",
+                "endpoint": "messages",
                 "interface": "processing",
                 "name": "one",
                 "enabled": True,
@@ -717,9 +1588,9 @@ def test_antigravity_has_one_process_policy_and_optional_models() -> None:
         "min_interval_seconds": 0.5,
         "rate_limits": [{"requests": 3, "period_seconds": 10}],
         "instances": [
-            {"interface": "web", "enabled": True},
-            {"interface": "academic", "enabled": True, "model": "papers"},
-            {"interface": "fetch", "enabled": True, "model": "page"},
+            {"name": "web", "interface": "web", "enabled": True},
+            {"name": "academic", "interface": "academic", "enabled": True, "model": "papers"},
+            {"name": "fetch", "interface": "fetch", "enabled": True, "model": "page"},
         ],
     }
     provider = _resolve(_with_common_pool("antigravity", table)).providers[0]
@@ -752,10 +1623,26 @@ def test_antigravity_has_one_process_policy_and_optional_models() -> None:
         ({"timeout_seconds": 10**400}, "timeout_seconds"),
         ({"pass_env": ["PRIVATE=value"]}, "pass_env"),
         ({"rate_limits": [{"requests": -1, "period_seconds": 1}]}, "rate_limits[0].requests"),
-        ({"instances": [{"interface": "academic", "model": " --PRIVATE"}]}, "instances[0].model"),
-        ({"instances": [{"enabled": True, "model": "PRIVATE\n"}]}, "instances[0].model"),
-        ({"instances": [{"interface": "fetch", "extra_body": {}}]}, "instances[0].extra_body"),
-        ({"instances": [{"interface": "fetch", "command": "PRIVATE"}]}, "instances[0].command"),
+        (
+            {"instances": [{"name": "web", "interface": "academic", "model": " --PRIVATE"}]},
+            "instances[0].model",
+        ),
+        (
+            {
+                "instances": [
+                    {"name": "web", "interface": "web", "enabled": True, "model": "PRIVATE\n"}
+                ]
+            },
+            "instances[0].model",
+        ),
+        (
+            {"instances": [{"name": "web", "interface": "fetch", "extra_body": {}}]},
+            "instances[0].extra_body",
+        ),
+        (
+            {"instances": [{"name": "web", "interface": "fetch", "command": "PRIVATE"}]},
+            "instances[0].command",
+        ),
     ],
 )
 def test_antigravity_rejects_unsafe_or_http_fields(table: dict[str, object], field: str) -> None:
@@ -767,9 +1654,16 @@ def test_antigravity_rejects_unsafe_or_http_fields(table: dict[str, object], fie
 
 def test_fetch_interface_alone_is_not_a_postprocessing_pool() -> None:
     table = _llm(
-        "openai",
-        "chat_completions",
-        instances=[{"interface": "fetch", "enabled": True, "model": "page"}],
+        instances=[
+            {
+                "name": "fetch",
+                "protocol": "openai",
+                "endpoint": "chat_completions",
+                "interface": "fetch",
+                "enabled": True,
+                "model": "page",
+            }
+        ],
     )
     with pytest.raises(ConfigFailure, match=r"fetch_llm\.judge"):
         _resolve({"providers": {"local": table}})
@@ -777,7 +1671,16 @@ def test_fetch_interface_alone_is_not_a_postprocessing_pool() -> None:
 
 def test_disabled_anthropic_interface_may_omit_required_values() -> None:
     table = _llm(
-        "anthropic", "messages", instances=[{"enabled": False, "extra_body": {"stream": False}}]
+        instances=[
+            {
+                "name": "web",
+                "interface": "web",
+                "protocol": "anthropic",
+                "endpoint": "messages",
+                "enabled": False,
+                "extra_body": {"stream": False},
+            }
+        ]
     )
     provider = _resolve(_with_common_pool("local", table)).providers[0]
     assert not provider.active
@@ -817,8 +1720,27 @@ def _resolve_with_processor(name: str, table: dict[str, object]) -> ResolvedConf
 def test_llm_instance_rejects_protected_defaults(
     enabled: bool, interface: str, body: dict[str, object]
 ) -> None:
-    row = {"enabled": enabled, "interface": interface, "model": "same", "extra_body": body}
-    table = _llm("openai", "responses", instances=[{"name": "other"}, row])
+    row = {
+        "name": "web",
+        "protocol": "openai",
+        "endpoint": "responses",
+        "enabled": enabled,
+        "interface": interface,
+        "model": "same",
+        "extra_body": body,
+    }
+    table = _llm(
+        instances=[
+            {
+                "interface": "web",
+                "protocol": "openai",
+                "endpoint": "responses",
+                "enabled": False,
+                "name": "other",
+            },
+            row,
+        ]
+    )
     with pytest.raises(ConfigFailure) as failure:
         _resolve_with_processor("primary", table)
     assert "providers.primary.instances[1].extra_body" in failure.value.message
@@ -827,8 +1749,16 @@ def test_llm_instance_rejects_protected_defaults(
 
 def test_processing_instance_preserves_nested_custom_fields() -> None:
     body = {"tools": [{"enabled": True, "model": "custom", "strategy": "other"}]}
-    row = {"enabled": True, "interface": "processing", "model": "same", "extra_body": body}
-    table = _llm("openai", "responses", instances=[row])
+    row = {
+        "name": "processing",
+        "protocol": "openai",
+        "endpoint": "responses",
+        "enabled": True,
+        "interface": "processing",
+        "model": "same",
+        "extra_body": body,
+    }
+    table = _llm(instances=[row])
     result = _resolve_with_processor("primary", table)
     assert result.providers[1].instances[0].invocation == LLMInvocation("primary", "same", body)
 
@@ -838,9 +1768,24 @@ def test_processing_instance_preserves_nested_custom_fields() -> None:
 @pytest.mark.parametrize("host", ["例子..test", "999.999.999.999"])
 def test_instance_rejects_url_invalid_for_httpx(name: str, enabled: bool, host: str) -> None:
     table: dict[str, object] = (
-        _llm("openai", "responses", instances=[{"enabled": enabled, "model": "same"}])
+        _llm(
+            instances=[
+                {
+                    "name": "web",
+                    "interface": "web",
+                    "protocol": "openai",
+                    "endpoint": "responses",
+                    "enabled": enabled,
+                    "model": "same",
+                }
+            ]
+        )
         if name == "primary"
-        else {"search": [{"enabled": enabled}]}
+        else {
+            "instances": [
+                {"name": "search", "interface": "web", "endpoint": "search", "enabled": enabled}
+            ]
+        }
     )
     table["credentials"] = [{"api_url": f"https://{host}/PRIVATE", "api_key_env": "KEY_C"}]
     with pytest.raises(ConfigFailure) as failure:
@@ -862,9 +1807,15 @@ def test_second_member_query_key_invalidates_only_the_named_declaration(
     }
     second = {**first, "search_api_url": "https://two.test?ten%61nt=PRIVATE"}
     table = {
-        "search": [
-            {"enabled": True, "name": "basic"},
-            {"enabled": True, "name": "custom", "extra_body": {"tenant": "PRIVATE"}},
+        "instances": [
+            {"interface": "web", "endpoint": "search", "enabled": True, "name": "basic"},
+            {
+                "interface": "web",
+                "endpoint": "search",
+                "enabled": True,
+                "name": "custom",
+                "extra_body": {"tenant": "PRIVATE"},
+            },
         ],
         "credentials": [first, second],
     }
@@ -872,7 +1823,7 @@ def test_second_member_query_key_invalidates_only_the_named_declaration(
     with pytest.raises(ConfigFailure) as failure:
         connect(data, {"SYNTHETIC": "PRIVATE"})
     assert failure.value.message == (
-        "Invalid provider options at providers.tinyfish.search[1].extra_body "
+        "Invalid provider options at providers.tinyfish.instances[1].extra_body "
         "for providers.tinyfish.credentials[1]"
     )
     assert failure.value.__context__ is None
@@ -894,8 +1845,10 @@ def test_invalid_second_credential_fails_before_any_client_is_created(
     second = {**first, "api_key_env": "KEY_B"}
     del second["fetch_api_url"]
     table = {
-        "search": [{"enabled": True}],
-        "fetch": [{"enabled": True}],
+        "instances": [
+            {"name": "search", "interface": "web", "endpoint": "search", "enabled": True},
+            {"name": "fetch", "interface": "fetch", "endpoint": "fetch", "enabled": True},
+        ],
         "credentials": [first, second],
     }
     data = _with_common_pool("tinyfish", table)
@@ -903,8 +1856,7 @@ def test_invalid_second_credential_fails_before_any_client_is_created(
         _resolve(data, {"KEY_A": "first", "KEY_B": "second", "KEY_C": "common"})
     assert "providers.tinyfish.credentials[1].fetch_api_url" in failure.value.message
     assert "private.test" not in failure.value.message
-    table.pop("search")
-    table.pop("fetch")
+    table.pop("instances")
     assert not _resolve(data, _OnlyCommonKey()).providers[0].active
     http.assert_not_called()
     process.assert_not_called()
@@ -919,7 +1871,13 @@ def test_split_endpoint_factories_require_both_urls(name: str, missing: str) -> 
         "fetch_api_url": "https://private.test/fetch",
     }
     endpoint = "search" if name == "tinyfish" else "web_search"
-    data = _with_common_pool(name, {endpoint: [{"enabled": True}], "credentials": [member]})
+    data = _with_common_pool(
+        name,
+        {
+            "instances": [{"name": "web", "interface": "web", "endpoint": endpoint}],
+            "credentials": [member],
+        },
+    )
     _resolve(data)
     del member[missing]
     with pytest.raises(ConfigFailure) as failure:
@@ -935,9 +1893,9 @@ def test_members_inherit_only_registered_settings_and_keep_order() -> None:
         "credential_strategy": "fill_first",
         "search_zone": "search",
         "fetch_zone": "fetch",
-        "request": [
-            {"name": "web", "enabled": True},
-            {"interface": "fetch", "name": "fetch", "enabled": True},
+        "instances": [
+            {"interface": "web", "endpoint": "request", "name": "web", "enabled": True},
+            {"endpoint": "request", "interface": "fetch", "name": "fetch", "enabled": True},
         ],
         "credentials": [first, second],
     }
@@ -1029,10 +1987,15 @@ def test_disabled_member_still_checks_explicit_fields(
 def test_active_members_require_valid_authentication_and_transport(
     name: str, endpoint: str, interface: str, member: dict[str, object], field: str
 ) -> None:
-    entry: dict[str, object] = {"enabled": True, "interface": interface}
+    entry: dict[str, object] = {
+        "name": endpoint,
+        "endpoint": endpoint,
+        "enabled": True,
+        "interface": interface,
+    }
     if name == "alphaxiv" and interface == "academic":
         entry["extra_body"] = {"difficulty": 3}
-    table = {endpoint: [entry], "credentials": [member]}
+    table = {"instances": [entry], "credentials": [member]}
     with pytest.raises(ConfigFailure) as failure:
         _resolve(_with_common_pool(name, table))
     assert f"providers.{name}.credentials[0]" in failure.value.message
@@ -1051,9 +2014,16 @@ def test_active_members_require_valid_authentication_and_transport(
 )
 def test_stage_only_llm_checks_every_connection(member: dict[str, object], field: str) -> None:
     table = _llm(
-        "openai",
-        "responses",
-        instances=[{"interface": "processing", "enabled": True, "model": "base"}],
+        instances=[
+            {
+                "name": "processing",
+                "protocol": "openai",
+                "endpoint": "responses",
+                "interface": "processing",
+                "enabled": True,
+                "model": "base",
+            }
+        ],
     )
     table["credentials"] = [member]
     data = _with_common_pool("reviewer", table)
@@ -1065,7 +2035,17 @@ def test_stage_only_llm_checks_every_connection(member: dict[str, object], field
 
 
 def test_public_service_defaults_and_optional_authentication_are_preserved() -> None:
-    table = {"paper_search": [{"enabled": True}], "credentials": [{}, {"api_key_env": "KEY_A"}]}
+    table = {
+        "instances": [
+            {
+                "name": "paper_search",
+                "interface": "academic",
+                "endpoint": "paper_search",
+                "enabled": True,
+            }
+        ],
+        "credentials": [{}, {"api_key_env": "KEY_A"}],
+    }
     keys = {"KEY_A": "academic", "KEY_C": "common"}
     provider = _resolve(_with_common_pool("semantic_scholar", table), keys).providers[0]
     anonymous, keyed = provider.credentials
@@ -1074,7 +2054,14 @@ def test_public_service_defaults_and_optional_authentication_are_preserved() -> 
     assert not keyed.options
     fields = ["abs", "ti"]
     data = _with_common_pool(
-        "arxiv", {"query": [{"enabled": True}], "credentials": [{}], "query_fields": fields}
+        "arxiv",
+        {
+            "instances": [
+                {"name": "query", "interface": "academic", "endpoint": "query", "enabled": True}
+            ],
+            "credentials": [{}],
+            "query_fields": fields,
+        },
     )
     (credential,) = _resolve(data).providers[0].credentials
     fields.clear()
@@ -1084,13 +2071,18 @@ def test_public_service_defaults_and_optional_authentication_are_preserved() -> 
 
 
 def test_every_transport_checks_defaults_and_binds_endpoint_query_keys() -> None:
-    web: dict[str, object] = {"enabled": True}
+    web: dict[str, object] = {
+        "name": "search",
+        "interface": "web",
+        "endpoint": "search",
+        "enabled": True,
+    }
     members = [{"api_key_env": "KEY_C"}, {"api_url": "https://api.you.com/mcp/free"}]
-    table = {"search": [web], "credentials": members}
+    table = {"instances": [web], "credentials": members}
     data = _with_common_pool("youcom", table)
     assert _resolve(data).providers[0].transport_kinds == ("rest", "free_mcp")
     web["extra_body"] = {"mcp-method": "PRIVATE"}
-    with pytest.raises(ConfigFailure, match=r"providers.youcom.search\[0\].extra_body"):
+    with pytest.raises(ConfigFailure, match=r"providers.youcom.instances\[0\].extra_body"):
         _resolve(data)
 
     first = {"api_key_env": "KEY_C", "fetch_api_url": "https://private.test/fetch"}
@@ -1101,7 +2093,7 @@ def test_every_transport_checks_defaults_and_binds_endpoint_query_keys() -> None
     web["extra_body"] = {"tenant": "PRIVATE"}
     with pytest.raises(ConfigFailure) as failure:
         _resolve(_with_common_pool("tinyfish", table))
-    assert "providers.tinyfish.search[0].extra_body" in failure.value.message
+    assert "providers.tinyfish.instances[0].extra_body" in failure.value.message
     assert "PRIVATE" not in failure.value.message
     web.pop("extra_body")
     provider = _resolve(_with_common_pool("tinyfish", table)).providers[0]
@@ -1112,7 +2104,15 @@ def test_every_transport_checks_defaults_and_binds_endpoint_query_keys() -> None
 
 def test_unpaywall_checks_defaults_with_each_resolved_contact() -> None:
     table = {
-        "doi": [{"enabled": True, "extra_body": {"custom": "test"}}],
+        "instances": [
+            {
+                "name": "doi",
+                "interface": "resolve",
+                "endpoint": "doi",
+                "enabled": True,
+                "extra_body": {"custom": "test"},
+            }
+        ],
         "credentials": [{"contact_email_env": "FIRST"}, {"contact_email_env": "SECOND"}],
     }
     data = _with_common_pool("unpaywall", table)
@@ -1123,7 +2123,7 @@ def test_unpaywall_checks_defaults_with_each_resolved_contact() -> None:
     env["SECOND"] = "PRIVATE" * 10_000
     with pytest.raises(ConfigFailure) as failure:
         _resolve(data, env)
-    assert "providers.unpaywall.doi[0].extra_body" in failure.value.message
+    assert "providers.unpaywall.instances[0].extra_body" in failure.value.message
     assert "credentials[1]" in failure.value.message
     assert "PRIVATE" not in failure.value.message
     assert failure.value.__context__ is None
@@ -1142,7 +2142,9 @@ def test_registered_factories_receive_only_their_own_options() -> None:
     definitions = {**catalog, "papers": academic}
     member = {"api_key_env": "KEY_C", "api_url": "https://private.test"}
     table = {
-        "request": [{"enabled": True}],
+        "instances": [
+            {"name": "request", "interface": "web", "endpoint": "request", "enabled": True}
+        ],
         "search_zone": "search",
         "fetch_zone": "fetch",
         "credentials": [member],
@@ -1151,7 +2153,9 @@ def test_registered_factories_receive_only_their_own_options() -> None:
     providers = data["providers"]
     assert isinstance(providers, dict)
     providers["papers"] = {
-        "search": [{"interface": "academic", "enabled": True}],
+        "instances": [
+            {"name": "search", "endpoint": "search", "interface": "academic", "enabled": True}
+        ],
         "credentials": [member],
     }
     resolved = resolve_config(data, definitions, {"KEY_C": "synthetic"})
@@ -1179,7 +2183,17 @@ def test_registered_factories_receive_only_their_own_options() -> None:
 def test_instance_member_must_supply_all_active_requirements(
     name: str, endpoint: str, member: dict[str, str], field: str
 ) -> None:
-    table = {endpoint: [{"enabled": True}], "credentials": [member]}
+    interface = {
+        "web_fetch": "fetch",
+        "works": "academic",
+        "doi": "resolve",
+        "paper_search": "academic",
+        "search": "web",
+    }[endpoint]
+    table = {
+        "instances": [{"name": endpoint, "interface": interface, "endpoint": endpoint}],
+        "credentials": [member],
+    }
     with pytest.raises(ConfigFailure) as failure:
         connect({"providers": {name: table}}, {"EMPTY": ""})
     assert f"providers.{name}.credentials[0]" in failure.value.message
@@ -1214,9 +2228,21 @@ def test_instance_disabled_provider_defers_required_values_and_member_allocation
     disabled, missing, agent = connect(
         {
             "providers": {
-                "deepseek": {"search": [{}], "credentials": [{"api_key_env": "UNUSED"}]},
+                "deepseek": {
+                    "instances": [
+                        {
+                            "name": "search",
+                            "interface": "web",
+                            "endpoint": "search",
+                            "enabled": False,
+                        }
+                    ],
+                    "credentials": [{"api_key_env": "UNUSED"}],
+                },
                 "youcom": {"credentials": [{}]},
-                "antigravity": {"instances": [{"enabled": True}]},
+                "antigravity": {
+                    "instances": [{"name": "web", "interface": "web", "enabled": True}]
+                },
             }
         },
         _OnlyCommonKey(),
@@ -1256,14 +2282,16 @@ def test_instance_factory_must_accept_member_auth_before_construction() -> None:
     endpoint = replace(search, bindings={"web": binding})
     catalog = {"tavily": replace(tavily, endpoints={"search": endpoint})}
     table = {
-        "search": [{"enabled": True}],
+        "instances": [
+            {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+        ],
         "credentials": [{"api_url": "https://PRIVATE.test", "api_key_env": "A"}],
     }
     data = {"providers": {"tavily": table}}
     with pytest.raises(ConfigFailure) as failure:
         bind_connections(data, parse_declarations(data, catalog), catalog, {"A": "PRIVATE"})
     assert "providers.tavily.credentials[0]" in failure.value.message
-    assert "providers.tavily.search[0]" in failure.value.message
+    assert "providers.tavily.instances[0]" in failure.value.message
     assert "api_key_env" in failure.value.message
     assert "PRIVATE" not in failure.value.message
     assert failure.value.__context__ is None

@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+import logging
 import os
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -392,7 +393,7 @@ async def _run(
     expected_base = base or _BASE[provider]
     e = Evidence(label, provider, operation, case.family, _contract(case, "")[0])
     if not env.get(ref, "").strip():
-        pytest.skip(f"{label} missing_key {ref} (0 attempts)")
+        pytest.skip(f"{label} missing_key {ref} (zero attempts)")
     probe = Probe(case, e, expected_base, env[ref])
     clients: list[httpx.AsyncClient] = []
     close_overdue = False
@@ -420,6 +421,8 @@ async def _run(
     deadline = asyncio.get_running_loop().time() + budget
     try:
         async with AsyncExitStack() as stack, asyncio.timeout_at(deadline):
+            # HTTPX logs the full URL even on successful requests.
+            stack.enter_context(patch.object(logging.getLogger("httpx"), "disabled", True))
             runtime = await Runtime.build(
                 _resolved(case, base, ref, env[ref]),
                 paths=paths,
@@ -453,8 +456,6 @@ async def _run(
         and all(client.is_closed for client in clients)
     )
     report = {**asdict(e), "attempt_count": len(e.attempts)}
-    if expected_base == _BASE[provider]:
-        report["endpoint"] = expected_base + e.endpoint
     print(json.dumps(report, sort_keys=True))
     if e.category != "verified" or not e.cleanup:
         pytest.fail(f"{label} {e.category} cleanup={e.cleanup}", pytrace=False)

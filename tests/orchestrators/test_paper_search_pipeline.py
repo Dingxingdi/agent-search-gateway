@@ -278,16 +278,24 @@ async def test_two_bound_instances_contribute_to_one_source(
     providers = """
         [providers.openalex]
         credentials = [{api_key_env = "SEARCH_KEY"}]
-        works = [
-            {enabled = true, name = "first", extra_body = {page = 1}},
-            {enabled = true, name = "second", extra_body = {page = 2}},
+instances = [
+            {endpoint = "works", interface = "academic", name = "first", extra_body = {page = 1}},
+            {endpoint = "works", interface = "academic", name = "second", extra_body = {page = 2}},
         ]
         [providers.semantic_scholar]
         credentials = [{api_key_env = "SEARCH_KEY"}]
-        paper_search = [{enabled = true}]
+[[providers.semantic_scholar.instances]]
+name = "paper_search"
+interface = "academic"
+endpoint = "paper_search"
+enabled = true
         [providers.tavily]
         credentials = [{api_key_env = "SEARCH_KEY", api_url = "https://web.test"}]
-        search = [{enabled = true}]
+[[providers.tavily.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
+enabled = true
     """
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML + providers)
     config = resolve_config(data, builtin_definitions(), {"POST_KEY": "p", "SEARCH_KEY": "s"})
@@ -395,7 +403,7 @@ def _generated_search(
                 papers,
                 instance="papers",
                 interface="academic",
-                api_endpoint="chat_completions",
+                endpoint="chat_completions",
             ),
             *agents,
             *(web_instance(p) for p in web),

@@ -107,8 +107,8 @@ def template_row(raw: dict[str, Any], key: CaseKey) -> dict[str, Any]:
     name, endpoint, interface = key
     [row] = [
         item
-        for item in raw["providers"][name][endpoint]
-        if item.get("interface", interface) == interface
+        for item in raw["providers"][name]["instances"]
+        if item["endpoint"] == endpoint and item["interface"] == interface
     ]
     assert isinstance(row, dict)
     return row
@@ -129,7 +129,7 @@ async def check_example_request(
     table = data["providers"][name]
     row = template_row(data, key)
     row["enabled"] = True
-    selected = InstanceKey(name, row.get("name", key[1]))
+    selected = InstanceKey(name, row["name"])
     [member] = table["credentials"]
     endpoint = httpx.URL(member["api_url"])
     origin = str(endpoint.copy_with(path=""))

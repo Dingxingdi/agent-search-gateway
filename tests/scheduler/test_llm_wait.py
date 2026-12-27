@@ -13,6 +13,7 @@ import pytest
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.contracts.execution import (
     FetchLLMStage,
+    LLMAdapters,
     LLMInvocation,
     PreparedLLMClient,
     StageScheduler,
@@ -55,15 +56,18 @@ class Candidate:
         )
         self.adapter = create_autospec(PreparedLLMClient, instance=True)
         self.adapter.complete_text_prepared.return_value = name
-        credentials = CredentialPool[PreparedLLMClient](
+        self.adapter.prepare_request.return_value = PreparedInput(b"{}", 2, False)
+        pair = ("openai", "responses")
+        adapters = {pair: self.adapter}
+        credentials = CredentialPool[LLMAdapters](
             "llm",
             name,
-            [CredentialMember(self.adapter, self.capacity, self.rate)],
+            [CredentialMember(adapters, self.capacity, self.rate)],
             error_code=ErrorCode.LLM_STAGE_FAILED,
             monotonic=clock.monotonic,
             sleep=clock.sleep,
         )
-        self.client = PooledLLMClient(credentials, lambda i, m: PreparedInput(b"{}", 2, False))
+        self.client = PooledLLMClient(credentials, pair, adapters)
 
 
 def scheduler(
@@ -303,7 +307,7 @@ async def test_registration_delay_charged_before_first_observer_turn(
     await candidate.rate.permit(timeout_seconds=0)
     reserve = candidate.client.try_reserve
 
-    async def probe_then_schedule_delay() -> CredentialReservation[PreparedLLMClient] | None:
+    async def probe_then_schedule_delay() -> CredentialReservation[LLMAdapters] | None:
         first = await reserve()
         if first is None:
             asyncio.get_running_loop().call_soon(setattr, clock, "now", observer_start)

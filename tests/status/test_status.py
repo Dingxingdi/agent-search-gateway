@@ -64,7 +64,9 @@ _NOTE = (
         (
             SocketState.LIVE,
             None,
-            "[ok] daemon running\n[info] provider list unavailable\n",
+            "[ok] daemon running\n[info] provider list unavailable\n"
+            "Check that CLI, MCP server and daemon versions match. "
+            "Check which Agent instances are enabled before restarting the daemon.\n",
             0,
         ),
         (SocketState.MISSING, None, "[info] daemon not running\n", 1),
@@ -264,20 +266,110 @@ async def _snapshot(config: ResolvedConfig, *, enabled: int) -> PublicInventory:
     return snapshot
 
 
+async def test_inventory_roundtrip_requires_the_exact_llm_fields() -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"].update(
+        {
+            "jina": {
+                "credentials": [{"api_url": "https://reader.test"}],
+                "instances": [{"name": "read", "interface": "fetch", "endpoint": "reader"}],
+            },
+            "shared": {
+                "type": "llm",
+                "credentials": [{"api_url": "https://private.test", "api_key_env": "POST_KEY"}],
+                "instances": [
+                    {
+                        "name": "web",
+                        "interface": "web",
+                        "protocol": "openai",
+                        "endpoint": "responses",
+                        "model": "first",
+                    },
+                    {
+                        "name": "papers",
+                        "interface": "academic",
+                        "protocol": "anthropic",
+                        "endpoint": "messages",
+                        "model": "second",
+                        "extra_body": {"max_tokens": 99},
+                    },
+                ],
+            },
+            "antigravity": {"instances": [{"name": "auto", "interface": "web"}]},
+        }
+    )
+    config = resolve_config(data, builtin_definitions(), {"POST_KEY": "synthetic"})
+    snapshot = await _snapshot(config, enabled=5)
+    encoded = encode_inventory(snapshot)
+    payload = json.loads(encoded)
+    providers = payload["providers"]
+    assert list(providers) == ["jina", "shared", "antigravity"]
+    assert providers["jina"] == {
+        "type": "native",
+        "instances": {"read": {"interface": "fetch", "endpoint": "reader"}},
+    }
+    assert providers["antigravity"] == {
+        "type": "agent",
+        "instances": {"auto": {"interface": "web"}},
+    }
+    rows = providers["shared"]["instances"]
+    assert list(rows) == ["web", "papers"]
+    assert rows == {
+        "web": {
+            "interface": "web",
+            "protocol": "openai",
+            "endpoint": "responses",
+            "model": "first",
+        },
+        "papers": {
+            "interface": "academic",
+            "protocol": "anthropic",
+            "endpoint": "messages",
+            "model": "second",
+        },
+    }
+    assert parse_inventory(encoded) == snapshot
+    del rows["papers"]["protocol"]
+    assert parse_inventory(json.dumps(payload)) is None
+
+
 async def test_inventory_exposes_public_instances_in_declaration_order() -> None:
     credentials = [{"api_url": "https://private.test", "api_key_env": "KEY"}]
     data = {
         "providers": {
             "tavily": {
                 "credentials": credentials,
-                "search": [
-                    {"name": "fast", "enabled": True, "extra_body": {"search_depth": "basic"}},
-                    {"name": "deep", "enabled": True, "extra_body": {"search_depth": "advanced"}},
-                    {"name": "disabled", "enabled": False},
-                ],
-                "extract": [
-                    {"name": "basic", "enabled": True, "extra_body": {"extract_depth": "basic"}},
+                "instances": [
                     {
+                        "interface": "web",
+                        "endpoint": "search",
+                        "name": "fast",
+                        "enabled": True,
+                        "extra_body": {"search_depth": "basic"},
+                    },
+                    {
+                        "interface": "web",
+                        "endpoint": "search",
+                        "name": "deep",
+                        "enabled": True,
+                        "extra_body": {"search_depth": "advanced"},
+                    },
+                    {
+                        "interface": "web",
+                        "endpoint": "search",
+                        "name": "disabled",
+                        "enabled": False,
+                    },
+                    {
+                        "interface": "fetch",
+                        "endpoint": "extract",
+                        "name": "basic",
+                        "enabled": True,
+                        "extra_body": {"extract_depth": "basic"},
+                    },
+                    {
+                        "interface": "fetch",
+                        "endpoint": "extract",
                         "name": "advanced",
                         "enabled": True,
                         "extra_body": {"extract_depth": "advanced"},
@@ -286,28 +378,37 @@ async def test_inventory_exposes_public_instances_in_declaration_order() -> None
             },
             "valyu": {
                 "credentials": credentials,
-                "search": [
-                    {"name": "papers", "enabled": True, "interface": "academic"},
-                    {"name": "general", "enabled": True, "interface": "web"},
+                "instances": [
+                    {
+                        "endpoint": "search",
+                        "name": "papers",
+                        "enabled": True,
+                        "interface": "academic",
+                    },
+                    {"endpoint": "search", "name": "general", "enabled": True, "interface": "web"},
                 ],
             },
             "jina": {
                 "credentials": [{"api_url": "https://reader.test"}],
-                "reader": [{"enabled": True}],
+                "instances": [
+                    {"name": "reader", "interface": "fetch", "endpoint": "reader", "enabled": True}
+                ],
             },
             "openai_main": {
                 "type": "llm",
-                "protocol": "openai",
-                "api_endpoint": "chat_completions",
                 "credentials": credentials,
                 "instances": [
                     {
+                        "protocol": "openai",
+                        "endpoint": "chat_completions",
                         "name": "papers",
                         "enabled": True,
                         "model": "local_model",
                         "interface": "academic",
                     },
                     {
+                        "protocol": "openai",
+                        "endpoint": "chat_completions",
                         "name": "processor",
                         "enabled": True,
                         "model": "local_model",
@@ -318,7 +419,7 @@ async def test_inventory_exposes_public_instances_in_declaration_order() -> None
             "antigravity": {
                 "command": "agy",
                 "max_concurrency": 1,
-                "instances": [{"name": "general", "enabled": True}],
+                "instances": [{"interface": "web", "name": "general", "enabled": True}],
             },
         },
         "fetch": {
@@ -353,7 +454,14 @@ async def test_inventory_exposes_public_instances_in_declaration_order() -> None
         },
         "openai_main": {
             "type": "llm",
-            "instances": {"papers": {"interface": "academic", "model": "local_model"}},
+            "instances": {
+                "papers": {
+                    "interface": "academic",
+                    "protocol": "openai",
+                    "endpoint": "chat_completions",
+                    "model": "local_model",
+                }
+            },
         },
         "antigravity": {"type": "agent", "instances": {"general": {"interface": "web"}}},
     }
@@ -383,7 +491,7 @@ async def test_inventory_excludes_internal_providers_and_keeps_explicit_models(
     providers = data["providers"]
     providers["unpaywall"] = {
         "credentials": [{"api_url": "https://oa.test", "contact_email_env": "CONTACT"}],
-        "doi": [{"enabled": True}],
+        "instances": [{"name": "doi", "interface": "resolve", "endpoint": "doi", "enabled": True}],
     }
     catalog = dict(builtin_definitions())
     expected = {}
@@ -391,9 +499,13 @@ async def test_inventory_excludes_internal_providers_and_keeps_explicit_models(
         catalog["other"] = replace(catalog["jina"], name="other")
         providers["other"] = {
             "credentials": [{"api_url": "https://reader.test"}],
-            "reader": [{"name": " x:y\n", "enabled": True}],
+            "instances": [
+                {"interface": "fetch", "endpoint": "reader", "name": " x:y\n", "enabled": True}
+            ],
         }
-        providers["antigravity"] = {"instances": [{"enabled": True, "model": "chosen"}]}
+        providers["antigravity"] = {
+            "instances": [{"interface": "web", "name": "web", "enabled": True, "model": "chosen"}]
+        }
         expected = {
             "other": {
                 "type": "native",

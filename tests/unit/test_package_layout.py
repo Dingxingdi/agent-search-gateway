@@ -158,7 +158,8 @@ def test_every_builtin_endpoint_is_packaged_without_legacy_imports() -> None:
 
     smoke_config = tomllib.loads(_CONFIG)
     assert _SELECTION == {"langsearch": [{"instance": "preferred"}]}
-    rows = smoke_config["providers"]["langsearch"]["web_search"]
+    rows = smoke_config["providers"]["langsearch"]["instances"]
+    assert [(row["interface"], row["endpoint"]) for row in rows] == [("web", "web_search")] * 2
     assert [row["name"] for row in rows if row["enabled"]] == ["preferred", "other"]
     for stage in smoke_config["fetch_llm"].values():
         (target,) = stage["providers"]

@@ -148,8 +148,26 @@ def test_target_check_rejects_unselected_alias_even_when_empty(alias: str) -> No
     providers = declare(
         {
             "providers": {
-                "tavily": {"extract": [{"enabled": True}]},
-                "exa": {"contents": [{"enabled": True}]},
+                "tavily": {
+                    "instances": [
+                        {
+                            "name": "extract",
+                            "interface": "fetch",
+                            "endpoint": "extract",
+                            "enabled": True,
+                        }
+                    ]
+                },
+                "exa": {
+                    "instances": [
+                        {
+                            "name": "contents",
+                            "interface": "fetch",
+                            "endpoint": "contents",
+                            "enabled": True,
+                        }
+                    ]
+                },
             }
         }
     )
@@ -171,10 +189,15 @@ def test_target_check_allows_partial_overrides_without_changing_selection() -> N
             "providers": {
                 name: {
                     "type": "llm",
-                    "protocol": "openai",
-                    "api_endpoint": "responses",
                     "instances": [
-                        {"interface": "fetch", "name": instance, "enabled": True, "model": "reader"}
+                        {
+                            "protocol": "openai",
+                            "endpoint": "responses",
+                            "interface": "fetch",
+                            "name": instance,
+                            "enabled": True,
+                            "model": "reader",
+                        }
                         for instance in instances
                     ],
                 }
@@ -183,7 +206,7 @@ def test_target_check_allows_partial_overrides_without_changing_selection() -> N
         }
     )
     view = {
-        item.key: BoundInstance(item, Mock(), "openai", "responses")
+        item.key: BoundInstance(item, Mock())
         for item in (first.instances[0], second.instances[0], first.instances[1])
     }
     url = normalize_url("https://example.test")

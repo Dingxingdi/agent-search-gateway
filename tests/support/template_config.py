@@ -81,7 +81,9 @@ _ACADEMIC = [
 ]
 
 
-TemplateInstance = tuple[InstanceKey, str | None, str, bool, str | None, dict[str, object]]
+TemplateInstance = tuple[
+    InstanceKey, str | None, str | None, str, bool, str | None, dict[str, object]
+]
 
 
 def expected_template_instances(*, free_youcom: bool) -> list[TemplateInstance]:
@@ -110,6 +112,7 @@ def expected_template_instances(*, free_youcom: bool) -> list[TemplateInstance]:
                 expected.append(
                     (
                         InstanceKey(name, instance),
+                        None,
                         case.endpoint,
                         interface,
                         flags[interface],
@@ -120,9 +123,25 @@ def expected_template_instances(*, free_youcom: bool) -> list[TemplateInstance]:
     assert len(expected) == 64
     expected.extend(
         [
-            (InstanceKey("openai_main", "web"), None, "web", True, "gpt-4o-mini", {}),
-            (InstanceKey("openai_main", "processing"), None, "processing", True, "gpt-4o-mini", {}),
-            (InstanceKey("antigravity", "web"), None, "web", True, None, {}),
+            (
+                InstanceKey("openai_main", "web"),
+                "openai",
+                "chat_completions",
+                "web",
+                True,
+                "gpt-4o-mini",
+                {},
+            ),
+            (
+                InstanceKey("openai_main", "processing"),
+                "openai",
+                "chat_completions",
+                "processing",
+                True,
+                "gpt-4o-mini",
+                {},
+            ),
+            (InstanceKey("antigravity", "web"), None, None, "web", True, None, {}),
         ]
     )
     return expected
@@ -138,15 +157,37 @@ def anonymous_dblp_rates(source: str) -> dict[str, object]:
     return rates
 
 
-def resolve_dblp_template(*, anonymous: bool) -> ResolvedConfig:
-    source = (Path(__file__).parents[2] / "config.example.toml").read_text(encoding="utf-8")
+def resolve_dblp_template(
+    *, anonymous: bool, path: Path = Path(__file__).parents[2] / "config.example.toml"
+) -> ResolvedConfig:
+    source = path.read_text(encoding="utf-8")
     raw = tomllib.loads(source)
     if anonymous:
         provider = raw["providers"]["dblp"]
-        body = provider["search_publ"][0].pop("extra_body")
+        body = provider["instances"][0].pop("extra_body")
         assert body.keys() == {"app"}
         provider["credentials"][0].update(anonymous_dblp_rates(source))
     return resolve_config(raw, builtin_definitions(), stub_environment(raw))
+
+
+def assert_template_resolution(config: ResolvedConfig, expected: list[TemplateInstance]) -> None:
+    """Check all declarations and processing pools, including non-public rows."""
+    assert [
+        (row.key, row.protocol, row.endpoint, row.interface, row.enabled, row.model, row.defaults)
+        for provider in config.providers
+        for row in provider.instances
+    ] == expected
+    assert config.fetch_order == tuple(
+        key for key, _, _, role, enabled, _, _ in expected if role == "fetch" and enabled
+    )
+    for provider in config.providers:
+        assert [row.order for row in provider.instances] == list(range(len(provider.instances)))
+    pools = config.fetch_llm
+    assert pools.public_pool.keys == (InstanceKey("openai_main", "processing"),)
+    assert pools.public_pool.provider_strategy == "round_robin"
+    for pool in (pools.judge, pools.safety, pools.content_clean, pools.focus_summary):
+        assert pool.keys == ()
+        assert pool.provider_strategy == "round_robin"
 
 
 def assert_fresh_template(path: Path) -> None:
@@ -162,14 +203,18 @@ def assert_fresh_template(path: Path) -> None:
         "antigravity",
     ]
     expected = expected_template_instances(free_youcom=False)
-    for instance_key, endpoint, interface, enabled, _, defaults in expected:
-        if endpoint is None:
+    for instance_key, _, endpoint, interface, enabled, _, defaults in expected:
+        if instance_key.provider in {"openai_main", "antigravity"}:
             continue
-        rows = providers[instance_key.provider][endpoint]
-        [row] = [item for item in rows if item.get("name", endpoint) == instance_key.instance]
-        fields: dict[str, object] = {"enabled": enabled}
-        if instance_key.instance != endpoint:
-            fields.update(name=instance_key.instance, interface=interface)
+        assert endpoint is not None
+        rows = providers[instance_key.provider]["instances"]
+        [row] = [item for item in rows if item["name"] == instance_key.instance]
+        fields: dict[str, object] = {
+            "name": instance_key.instance,
+            "interface": interface,
+            "endpoint": endpoint,
+            "enabled": enabled,
+        }
         if defaults:
             fields["extra_body"] = defaults
         assert row == fields, instance_key
@@ -206,8 +251,6 @@ def assert_fresh_template(path: Path) -> None:
     assert providers["openai_main"] == {
         "type": "llm",
         "use_proxy": True,
-        "protocol": "openai",
-        "api_endpoint": "chat_completions",
         "credentials": [
             {
                 "api_url": "https://api.openai.com",
@@ -216,7 +259,15 @@ def assert_fresh_template(path: Path) -> None:
             }
         ],
         "instances": [
-            {"interface": role, "enabled": True, "model": "gpt-4o-mini", "extra_body": {}}
+            {
+                "name": role,
+                "protocol": "openai",
+                "endpoint": "chat_completions",
+                "interface": role,
+                "enabled": True,
+                "model": "gpt-4o-mini",
+                "extra_body": {},
+            }
             for role in ("web", "processing")
         ],
     }
@@ -229,12 +280,12 @@ def assert_fresh_template(path: Path) -> None:
         "max_concurrency": 1,
         "timeout_seconds": 300,
         "pass_env": [],
-        "instances": [{"interface": "web", "enabled": True}],
+        "instances": [{"name": "web", "interface": "web", "enabled": True}],
     }
 
     unpaywall = providers["unpaywall"]
     contact = "UNPAYWALL_CONTACT_EMAIL"
-    assert unpaywall["doi"][0]["enabled"] is False
+    assert unpaywall["instances"][0]["enabled"] is False
     [member] = unpaywall["credentials"]
     assert member["api_url"] == "https://api.unpaywall.org/v2"
     assert member["contact_email_env"] == contact
@@ -242,16 +293,22 @@ def assert_fresh_template(path: Path) -> None:
     del env[contact]
     registry = builtin_definitions()
     fresh = resolve_config(raw, registry, env)
-    assert [
-        (row.key, row.endpoint, row.interface, row.enabled, row.model, row.defaults)
-        for provider in fresh.providers
-        for row in provider.instances
-    ] == expected
-    assert fresh.fetch_order == tuple(
-        key for key, _, role, enabled, _, _ in expected if role == "fetch" and enabled
-    )
+    assert_template_resolution(fresh, expected)
 
-    unpaywall["doi"][0]["enabled"] = True
+    anonymous = resolve_dblp_template(path=path, anonymous=True)
+    [dblp] = [provider for provider in anonymous.providers if provider.name == "dblp"]
+    [search] = dblp.instances
+    assert search.enabled and search.defaults == {}
+    [credential] = dblp.credentials
+    rates = credential.rate_policy
+    assert rates.min_interval_seconds == 1
+    assert [(w.requests, w.period_seconds) for w in rates.windows] == [
+        (10, 10),
+        (60, 60),
+        (600, 86400),
+    ]
+
+    unpaywall["instances"][0]["enabled"] = True
     with pytest.raises(ConfigFailure) as error:
         resolve_config(raw, registry, env)
     assert error.value.code == "config_error"

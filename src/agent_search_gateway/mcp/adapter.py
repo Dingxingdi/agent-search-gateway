@@ -109,7 +109,9 @@ def _status_text(state: SocketState, shutting_down: bool, payload: str | None) -
     if payload is None:
         raise AdapterFailure(
             None,
-            "Provider list unavailable. Check that the daemon is running a compatible version.",
+            "Provider list unavailable. "
+            "Check that CLI, MCP server and daemon versions match. "
+            "Check which Agent instances are enabled before restarting the daemon.",
         )
     return payload
 

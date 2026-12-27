@@ -61,8 +61,10 @@ async def test_runtime_injects_optional_credential_only_when_present(
     )
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     data["providers"]["optional"] = {
-        "find": [{"enabled": True}],
-        "read": [{"enabled": True}],
+        "instances": [
+            {"name": "find", "endpoint": "find", "interface": "web"},
+            {"name": "read", "endpoint": "read", "interface": "fetch", "enabled": True},
+        ],
         "credentials": [{"api_key_env": "ENV_A"} if with_key else {}],
     }
     resolved = resolve_config(

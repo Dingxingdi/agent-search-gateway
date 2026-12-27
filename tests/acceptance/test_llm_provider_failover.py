@@ -5,6 +5,7 @@ import json
 import logging
 import shlex
 from collections.abc import Callable
+from functools import partial
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,21 +15,23 @@ import pytest
 
 from agent_search_gateway.config import load_toml
 from agent_search_gateway.contracts.instances import InstanceKey
-from agent_search_gateway.contracts.requests import URLFetchRequest
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, URLFetchRequest
 from agent_search_gateway.contracts.results import ErrorResponse
 from agent_search_gateway.daemon.protocol import send_request
 from agent_search_gateway.daemon.server import ForegroundDaemon
-from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ConfigFailure, ErrorCode
+from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ConfigFailure, ErrorCode, InputFailure
 from agent_search_gateway.input_limits import TRUNCATION_MARKER
 from agent_search_gateway.llm.prompts import (
     content_clean_messages,
     fetch_content_messages,
     focus_summary_messages,
     judge_messages,
+    llm_search_messages,
     safety_messages,
 )
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
 from agent_search_gateway.observability.request_ids import current_request_id
+from agent_search_gateway.providers.llm.openai_responses import OpenAIResponsesClient
 from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.url_store import URLStatus
@@ -49,6 +52,8 @@ from tests.support.agent_cli import write_fake_cli
 from tests.support.agent_search import web_markdown
 from tests.support.controlled import ControlledProvider
 from tests.support.http import llm_text_response
+from tests.support.mixed_llm import ENDPOINTS as _ENDPOINTS
+from tests.support.mixed_llm import mixed_instance, mixed_runtime, mixed_toml, wire_bytes
 from tests.support.unified_quotas import QuotaClock, quota_runtime
 from tests.support.unified_search import (
     LATE_LAST,
@@ -81,12 +86,201 @@ def paths(tmp_path: Path) -> RuntimePaths:
     return RuntimePaths(tmp_path / "config.toml", tmp_path / "daemon.sock", tmp_path / "results")
 
 
-_ENDPOINTS = {
-    "chat_completions": ("openai", "/v1/chat/completions", "authorization"),
-    "responses": ("openai", "/v1/responses", "authorization"),
-    "messages": ("anthropic", "/v1/messages", "x-api-key"),
-    "interactions": ("gemini", "/v1beta/interactions", "x-goog-api-key"),
-}
+@pytest.mark.parametrize("reverse_rows", [False, True])
+@pytest.mark.parametrize("reverse_calls", [False, True])
+async def test_one_alias_routes_four_pairs_with_one_rotation(
+    tmp_path: Path, reverse_rows: bool, reverse_calls: bool
+) -> None:
+    rows = tuple(reversed(_ENDPOINTS)) if reverse_rows else tuple(_ENDPOINTS)
+    endpoints = tuple(reversed(_ENDPOINTS)) if reverse_calls else tuple(_ENDPOINTS)
+
+    query = "version=v1&route=a%2Fb&route="
+    queries: list[bytes] = []
+    toml = mixed_toml(rows).replace("https://a.test", f"https://a.test/?{query}")
+    toml = toml.replace("https://b.test", f"https://b.test?{query}#section")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        queries.append(request.url.query)
+        reply = web_markdown(f"https://example.test/{model}", model + " result")
+        return llm_text_response(request, reply)
+
+    async with mixed_runtime(tmp_path, toml, respond) as (runtime, calls):
+        for index, endpoint in enumerate(endpoints):
+            name = f"web-{endpoint}"
+            question = f"Find {endpoint}"
+            search = SearchRequest(question=question, providers={"mixed": (SearchEntry(name),)})
+            path = await runtime.search_orchestrator.search(search, request_id=f"{index:08d}")
+            assert json.loads(Path(path).read_text()) == {
+                "type": "web",
+                "url": f"https://example.test/{name}",
+                "abstract": name + " result",
+            }
+            assert len(calls) == index + 1
+            calls[-1].check(endpoint, name, llm_search_messages(question))
+    assert [call.member for call in calls] == ["A", "B", "A", "B"]
+    assert queries == [query.encode()] * 4
+
+
+@pytest.mark.parametrize(
+    ("sibling", "endpoint", "model", "options"),
+    [
+        ("web-chat_completions", "chat_completions", "web-chat_completions", {}),
+        ("web-messages", "messages", "web-messages", {}),
+        ("web-interactions", "interactions", "web-interactions", {}),
+        ("other-model", "responses", "other-model", {}),
+        ("other-default", "responses", "web-responses", {"temperature": 0.25}),
+    ],
+)
+async def test_interleaved_mixed_search_keeps_each_invocation_private(
+    tmp_path: Path, sibling: str, endpoint: str, model: str, options: dict[str, object]
+) -> None:
+    toml = (
+        mixed_toml()
+        + mixed_instance("other-model", "web", "responses")
+        + mixed_instance(
+            "other-default", "web", "responses", model="web-responses", options="temperature = 0.25"
+        )
+    )
+    gate = ControlledProvider()
+    labels = iter(("held", "sibling", "again"))
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        label = next(labels)
+        reply = llm_text_response(request, web_markdown(f"https://example.test/{label}", label))
+        return await gate.run(reply) if label == "held" else reply
+
+    async with mixed_runtime(tmp_path, toml, respond) as (runtime, calls), asyncio.timeout(3):
+
+        async def lookup(entry: SearchEntry, label: str, request_id: str) -> None:
+            query = SearchRequest(question=label, providers={"mixed": (entry,)})
+            path = await runtime.search_orchestrator.search(query, request_id=request_id)
+            assert json.loads(Path(path).read_text())["abstract"] == label
+
+        async with asyncio.TaskGroup() as group:
+            held = SearchEntry("web-responses", {"temperature": 0.75})
+            group.create_task(lookup(held, "held", "00000001"))
+            await gate.entered.wait()
+            await lookup(SearchEntry(sibling), "sibling", "00000002")
+            gate.release.set()
+        await lookup(SearchEntry("web-responses"), "again", "00000003")
+
+    first, second, third = calls
+    first.check("responses", "web-responses", llm_search_messages("held"), temperature=0.75)
+    second.check(endpoint, model, llm_search_messages("sibling"), **options)
+    third.check("responses", "web-responses", llm_search_messages("again"))
+
+
+async def test_mixed_search_rejects_invalid_override_before_selecting_any_member(
+    tmp_path: Path,
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return llm_text_response(request, web_markdown())
+
+    async with mixed_runtime(tmp_path, mixed_toml(), respond) as (runtime, calls):
+        search = runtime.search_orchestrator.search
+        valid = SearchEntry("web-messages")
+        invalid = SearchEntry("web-responses", {"model": "substitute"})
+        batch = SearchRequest(question="query", providers={"mixed": (valid, invalid)})
+        with pytest.raises(InputFailure) as failure:
+            await search(batch, request_id="00000001")
+        assert failure.value.code is ErrorCode.BAD_REQUEST
+        assert not calls
+
+        single = SearchRequest(question="query", providers={"mixed": (valid,)})
+        await search(single, request_id="00000002")
+        [only] = calls
+        assert only.member == "A"
+        only.check("messages", "web-messages", llm_search_messages("query"))
+
+
+@pytest.mark.parametrize(
+    ("failure", "attempts"),
+    [
+        ("refused", [(1, 1)]),
+        ("timeout", [(1, 1), (1, 2)]),
+        ("unparseable", [(1, 1), (2, 1)]),
+    ],
+)
+async def test_mixed_member_retry_preserves_search_and_charges_each_send(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: str,
+    attempts: list[tuple[int, int]],
+) -> None:
+    clock = QuotaClock(monkeypatch)
+    # Protocol retries have their own sleep, separate from the HTTP executor's.
+    monkeypatch.setattr(
+        "agent_search_gateway.runtime.resources.OpenAIResponsesClient",
+        partial(OpenAIResponsesClient, sleep=clock.sleep),
+    )
+    toml = (
+        mixed_toml()
+        .replace(
+            "max_attempts = 1",
+            "max_attempts = 2\nbase_delay_seconds = 1\nmax_delay_seconds = 1",
+        )
+        .replace("max_concurrency = 1", "max_concurrency = 1\nmin_interval_seconds = 3")
+    )
+    times: list[float] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        times.append(clock.now)
+        if request.url.host == "a.test" and request.url.path == "/v1/responses":
+            if failure == "timeout":
+                raise httpx.ReadTimeout("no reply")
+            if failure == "unparseable":
+                return httpx.Response(200, json={"status": "completed", "output": []})
+            assert failure == "refused"
+            return httpx.Response(403)
+        return llm_text_response(request, web_markdown())
+
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
+    async with mixed_runtime(tmp_path, toml, respond) as (runtime, calls), asyncio.timeout(3):
+        search = runtime.search_orchestrator.search
+        entry = SearchEntry("web-responses", {"temperature": 0.75})
+        query = SearchRequest(question="find", providers={"mixed": (entry,)})
+        async with asyncio.TaskGroup() as group:
+            result = group.create_task(search(query, request_id="00000001"))
+            if len(attempts) == 2:
+                # Backoff ends before the quota permits a second physical attempt.
+                await clock.wait_until_sleeping(1)
+                await clock.advance_to(1)
+                await clock.wait_until_sleeping(3)
+                assert times == [0]
+                await clock.advance_to(3)
+        path = result.result()
+        assert json.loads(Path(path).read_text())["abstract"] == "Agent result"
+        assert [call.member for call in calls] == ["A"] * len(attempts) + ["B"]
+        for call in calls:
+            call.check("responses", "web-responses", llm_search_messages("find"), temperature=0.75)
+        selected = [
+            vars(record)["gateway_fields"]["credential_index"]
+            for record in caplog.records
+            if getattr(record, "gateway_event", None) == "credential_selected"
+        ]
+        assert selected == [0, 1]
+        physical = [
+            vars(record)["gateway_fields"]
+            for record in caplog.records
+            if getattr(record, "gateway_event", None) == "http_attempt_started"
+        ]
+        assert [(e["protocol_attempt"], e["attempt"]) for e in physical] == [*attempts, (1, 1)]
+        assert {e["instance"] for e in physical} == {"web-responses"}
+
+        sibling = SearchRequest(
+            question="next", providers={"mixed": (SearchEntry("web-messages"),)}
+        )
+        next_slot = 3 * len(attempts)
+        async with asyncio.TaskGroup() as group:
+            group.create_task(search(sibling, request_id="00000002"))
+            await clock.wait_until_sleeping(next_slot)
+            await clock.advance_to(next_slot)
+        assert times == ([0, 0, 3] if failure == "refused" else [0, 3, 3, 6])
+        assert calls[-1].member == "A"
+        calls[-1].check("messages", "web-messages", llm_search_messages("next"))
+        assert not clock.sleepers
 
 
 def _alias(
@@ -99,13 +293,15 @@ def _alias(
     search: tuple[dict[str, object], ...] = (),
     **limits: int,
 ) -> dict[str, object]:
-    instances = list(search)
+    pair = {"protocol": _ENDPOINTS[endpoint][0], "endpoint": endpoint}
+    instances = [{**pair, **item} for item in search]
     for model in processing:
         body = dict((defaults or {}).get(model, {}))
         if endpoint == "messages":
             body.setdefault("max_tokens", 64)
         instances.append(
             {
+                **pair,
                 "name": f"process-{model}",
                 "model": model,
                 "enabled": True,
@@ -116,8 +312,6 @@ def _alias(
     return {
         "instances": instances,
         "type": "llm",
-        "protocol": _ENDPOINTS[endpoint][0],
-        "api_endpoint": endpoint,
         "credentials": [
             {
                 "api_url": f"https://{name}.test",
@@ -230,6 +424,70 @@ async def test_mixed_protocol_fetch_runs_four_stages(paths: RuntimePaths) -> Non
         }
         assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, _CLEAN + "\n", "")
         assert len(calls) == 6
+
+
+@pytest.mark.parametrize("stage", _STAGES)
+async def test_same_provider_stage_fallback_prepares_original_for_new_pair(
+    tmp_path: Path, stage: str
+) -> None:
+    focus = "细节"
+    # Every character costs three bytes. Responses can retain exactly 80 + 20
+    # characters, including the witness at the end of the head. Messages cannot.
+    body = "文" * 78 + "证" + "中" * 80 + "尾" * 20
+    raw, clean = "原" + body, "净" + body
+    fitted = "文" * 78 + "证" + TRUNCATION_MARKER + "尾" * 20
+    messages = {
+        "judge": judge_messages("原" + fitted),
+        "content_clean": content_clean_messages("原" + fitted),
+        "safety": safety_messages("净" + fitted),
+        "focus_summary": focus_summary_messages("净" + fitted, focus),
+    }[stage]
+    expected = wire_bytes("responses", "processor", messages)
+    toml = (
+        mixed_toml(())
+        + mixed_instance("preferred", "processing", "messages")
+        + f"""
+[[fetch_llm.{stage}.providers]]
+provider = "mixed"
+instance = "preferred"
+[input_limits]
+llm_request_body_bytes = {len(expected)}
+"""
+    )
+    replies = iter((_ACCEPT, clean, _ACCEPT, "Summary"))
+    decision = stage in {"judge", "safety"}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/messages":
+            if decision:
+                return llm_text_response(request, '{"ok":"true"}')
+            return httpx.Response(401)
+        return llm_text_response(request, next(replies))
+
+    url = normalize_url(_TARGET)
+    async with mixed_runtime(tmp_path, toml, respond) as (runtime, calls):
+        [provider] = runtime.public_providers
+        assert [row.name for row in provider.instances] == ["reader"]
+        await runtime.store.admit_candidate(url, "Article", raw_content=raw)
+        fetch = runtime.fetch_orchestrator.url_fetch
+        assert await fetch(URLFetchRequest(url, focus)) == "Summary"
+        assert await fetch(URLFetchRequest(url)) == clean
+
+    # Invalid decisions switch instances immediately. HTTP failure first
+    # exhausts both credentials with the same prepared Messages request.
+    index = _STAGES.index(stage)
+    attempts = 1 if decision else 2
+    assert len(calls) == len(_STAGES) + attempts
+    first = calls[index]
+    assert first.path == "/v1/messages" and len(first.content) <= len(expected)
+    sent = json.loads(first.content)["messages"][0]["content"]
+    assert TRUNCATION_MARKER in sent and "证" not in sent
+    if not decision:
+        assert calls[index + 1].member != first.member
+        assert calls[index + 1].content == first.content
+    fallback = calls[index + attempts]
+    fallback.check("responses", "processor", messages)
+    assert fallback.content == expected
 
 
 async def test_native_nested_llm_provider_failover_refits_original_page(
@@ -422,13 +680,24 @@ async def test_mixed_protocol_search_selects_models_and_native_tools(
                 processing=_STAGES,
                 defaults={"judge": {"tools": tools}},
                 search=tuple(
-                    {"name": name, "enabled": True, "model": name, "extra_body": default_options}
+                    {
+                        "interface": "web",
+                        "name": name,
+                        "enabled": True,
+                        "model": name,
+                        "extra_body": default_options,
+                    }
                     for name in ("plain", "lookup")
                 ),
             ),
-            "chat": _alias("chat", search=({"enabled": True, "model": "lookup"},)),
+            "chat": _alias(
+                "chat",
+                search=({"name": "web", "interface": "web", "enabled": True, "model": "lookup"},),
+            ),
             "unpaywall": {
-                "doi": [{"enabled": True}],
+                "instances": [
+                    {"name": "doi", "interface": "resolve", "endpoint": "doi", "enabled": True}
+                ],
                 "credentials": [{"api_url": "https://oa.test", "contact_email_env": "OA_EMAIL"}],
             },
         },
@@ -487,7 +756,14 @@ async def test_mixed_protocol_search_selects_models_and_native_tools(
         httpx.MockTransport(respond),
         academic={
             "crossref": {
-                "works": [{"name": "academic", "enabled": True}],
+                "instances": [
+                    {
+                        "interface": "academic",
+                        "endpoint": "works",
+                        "name": "academic",
+                        "enabled": True,
+                    }
+                ],
                 "credentials": [{"api_url": "https://crossref.test"}],
             }
         },
@@ -554,7 +830,12 @@ async def test_mixed_protocol_search_isolates_parser_and_preflight_failures(
 ) -> None:
     # A fixed native option cannot fit even after truncating the user prompt.
     oversized = "private-preflight-value" * 400
-    search_default: dict[str, object] = {"enabled": True, "model": native_model}
+    search_default: dict[str, object] = {
+        "name": "web",
+        "interface": "web",
+        "enabled": True,
+        "model": native_model,
+    }
     if native_model == "oversized":
         search_default["extra_body"] = {"generation_config": {"padding": oversized}}
     caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
@@ -563,7 +844,10 @@ async def test_mixed_protocol_search_isolates_parser_and_preflight_failures(
             "primary": _alias(
                 "primary", endpoint="interactions", processing=_STAGES, search=(search_default,)
             ),
-            "chat": _alias("chat", search=({"enabled": True, "model": "valid"},)),
+            "chat": _alias(
+                "chat",
+                search=({"name": "web", "interface": "web", "enabled": True, "model": "valid"},),
+            ),
         },
         "fetch_llm": _stage_pools(),
         "retry": _RETRY,
@@ -677,7 +961,7 @@ async def test_search_holding_shared_quota_sends_judge_to_public_until_release(
                 endpoint=endpoint,
                 max_concurrency=1,
                 processing=("strict",),
-                search=({"enabled": True, "model": "lookup"},),
+                search=({"name": "web", "interface": "web", "enabled": True, "model": "lookup"},),
             ),
             "backup": _alias("backup", processing=("safety", "general")),
         },
@@ -792,9 +1076,7 @@ async def test_invalid_decision_changes_invocation_then_valid_refusal_ends_selec
         paths,
         httpx.MockTransport(respond),
         web=("firecrawl", "jina"),
-        web_options={
-            "jina": {"web": {"enabled": False}, "credentials": [{"api_url": "https://jina.test"}]}
-        },
+        web_options={"jina": {"credentials": [{"api_url": "https://jina.test"}]}},
         fetch_order=["firecrawl", "jina"],
         overrides=overrides,
         environ=_ENV,
@@ -1095,18 +1377,21 @@ async def test_parallel_search_preserves_duplicates_filters_and_fetch_public_ord
                 processing=("lookup",),
                 search=(
                     {
+                        "interface": "web",
                         "name": "lookup",
                         "enabled": True,
                         "model": "lookup",
                         "extra_body": {"metadata": {"variant": "one"}},
                     },
-                    {"name": "other", "enabled": True, "model": "other"},
+                    {"interface": "web", "name": "other", "enabled": True, "model": "other"},
                 ),
             ),
             "backup": _alias(
                 "backup",
                 processing=("lookup",),
-                search=({"name": "lookup", "enabled": True, "model": "lookup"},),
+                search=(
+                    {"interface": "web", "name": "lookup", "enabled": True, "model": "lookup"},
+                ),
             ),
             "fetchonly": _alias("fetchonly", processing=("third", "safety")),
         },
@@ -1480,7 +1765,10 @@ async def test_legacy_disk_config_is_rejected_by_doctor_and_daemon_before_bindin
     for diagnostic in (stdout, failure.value.message):
         assert removed + " was removed" in diagnostic
         if table == "global_default_llm":
-            assert "explicit LLM instances and fetch_llm pools" in diagnostic
+            assert (
+                '[[providers.<name>.instances]] with interface = "processing" and fetch_llm pools'
+                in diagnostic
+            )
         else:
             assert "processing instance" in diagnostic and "provider and instance" in diagnostic
         assert (
@@ -1501,6 +1789,7 @@ async def test_migrated_disk_config_runs_every_fetch_stage(
         assert marker
         document = aliases + "\n".join(
             f'[[providers.primary.instances]]\nname = "{stage}"\ninterface = "processing"\n'
+            'protocol = "openai"\nendpoint = "chat_completions"\n'
             f'enabled = true\nmodel = "{stage}"\n'
             f'[[fetch_llm.{stage}.providers]]\nprovider = "primary"\ninstance = "{stage}"\n'
             for stage in _STAGES
@@ -1512,19 +1801,29 @@ api_key_env = "MEMBER_2"
 
 [providers.searchonly]
 type = "llm"
-protocol = "openai"
-api_endpoint = "chat_completions"
 [[providers.searchonly.credentials]]
 api_url = "https://searchonly.test"
 api_key_env = "MEMBER_1"
 
 [[providers.searchonly.instances]]
+name = "web"
+interface = "web"
+protocol = "openai"
+endpoint = "chat_completions"
 enabled = true
 model = "lookup"
 
 [providers.firecrawl]
-search = [{name = "web", enabled = true}]
-scrape = [{name = "fetch", enabled = true}]
+[[providers.firecrawl.instances]]
+name = "web"
+interface = "web"
+endpoint = "search"
+enabled = true
+[[providers.firecrawl.instances]]
+name = "fetch"
+interface = "fetch"
+endpoint = "scrape"
+enabled = true
 [[providers.firecrawl.credentials]]
 api_url = "https://firecrawl.test"
 api_key_env = "MEMBER_1"
@@ -1632,8 +1931,6 @@ max_attempts = 1
 
 [providers.primary]
 type = "llm"
-protocol = "openai"
-api_endpoint = "chat_completions"
 [[providers.primary.credentials]]
 api_url = "https://primary.test"
 api_key_env = "MEMBER_1"
@@ -1641,6 +1938,7 @@ max_concurrency = 1
 """
 _STAGE_MODELS = "".join(
     f'\n[[providers.primary.instances]]\nname = "{stage}"\ninterface = "processing"\n'
+    'protocol = "openai"\nendpoint = "chat_completions"\n'
     f'enabled = true\nmodel = "{stage}"\n'
     + ('extra_body = { tag = "judge" }\n' if stage == "judge" else "")
     + f'[[fetch_llm.{stage}.providers]]\nprovider = "primary"\ninstance = "{stage}"\n'
@@ -1648,6 +1946,9 @@ _STAGE_MODELS = "".join(
 )
 _BODY_MODEL = """
 [[providers.primary.instances]]
+name = "fetch"
+protocol = "openai"
+endpoint = "chat_completions"
 interface = "fetch"
 enabled = true
 model = "fetch"
@@ -1729,6 +2030,8 @@ async def test_generated_body_stage_failover_keeps_body_and_respects_refusal(
         + _STAGE_MODELS
         + f"""
 [[providers.primary.instances]]
+protocol = "openai"
+endpoint = "chat_completions"
 enabled = true
 interface = "processing"
 name = "alternate"
@@ -1804,7 +2107,7 @@ async def test_agent_generated_body_runs_one_process_then_three_http_stages(tmp_
 [providers.antigravity]
 command = {json.dumps(str(command))}
 max_concurrency = 1
-instances = [{{ interface = "fetch", enabled = true }}]
+instances = [{{ name = "fetch", interface = "fetch", enabled = true }}]
 """
         )
         async with quota_runtime(tmp_path, toml, _ENV, client) as runtime, asyncio.timeout(5):

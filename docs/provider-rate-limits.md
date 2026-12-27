@@ -57,10 +57,10 @@ The provider may impose shared account, organization, endpoint or IP limits; con
 
 ## Native request options and costs
 
-Use the provider and endpoint columns to find the instance table, for example `[[providers.tavily.search]]`. Put request settings under that row’s `extra_body`. Keep connection settings and limits on credentials. **Require** identifies a configuration prerequisite. **Suggest** identifies a useful choice, with a selection shown in the [sample](../config.example.toml). **Skip** explains why a control is left out of the sample. Explicit supported values still pass through. Omission here assumes no configured or per-call value. The provider can change its defaults.
+Match the provider, endpoint and interface columns to an instance row. For example, select `[[providers.tavily.instances]]` with `endpoint = "search"` and `interface = "web"`. Put request settings under that row’s `extra_body`. Keep connection settings and limits on credentials. **Require** identifies a configuration prerequisite. **Suggest** identifies a useful choice, with a selection shown in the [sample](../config.example.toml). **Skip** explains why a control is left out of the sample. Explicit supported values still pass through. Omission here assumes no configured or per-call value. The provider can change its defaults.
 
 - **Search.** Omitting `providers` selects all enabled search instances. An entry without `instance` expands to all enabled searches for that provider. With explicit selections, `include_others = true` adds eligible searches from unlisted providers only. Each occurrence with suitable inputs is a separate call, even when an instance repeats or results merge. Select one named instance to limit that provider to one logical call.
-- **Endpoint choice.** Zhihu site and global search, Qianfan Web and Agentic Search, and alphaXiv discovery and lookup each run independently. Each selected call reserves its own concurrency slot. For multi-interface endpoints, omitting `interface` in the configuration selects one default, `web` for `valyu.search` and `brightdata.request`, or `fetch` for `zenrows.scrape`. Declare distinct instances to use both interfaces.
+- **Endpoint choice.** Zhihu site and global search, Qianfan Web and Agentic Search, and alphaXiv discovery and lookup each run independently. Each selected call reserves its own concurrency slot. Always set `name`, `interface` and `endpoint`, even for a disabled Native row. For multi-interface endpoints such as Valyu `search`, Bright Data `request` and ZenRows `scrape`, give each interface a different instance name. See the [migration guide](../README.md#provider-configuration-migration).
 - **Attempts.** Budget for retries on each credential and for failover to other members of the same pool. Each HTTP send counts against its quota. Upstream billing depends on the units below. A timeout or a result rejected by the gateway can still cost money. An enabled OA resolver can add separate requests for distinct eligible DOI cache misses.
 - **Fetch.** A cached body can avoid a new read. Concurrent requests with the same normalized URL and focus can share work even when options differ. On a miss, fallback can try several instances. Generated Fetch can add a model call or Agent process before Judge, any needed cleaning, Safety and an optional focus summary. Budget for each processing stage separately.
 
@@ -204,14 +204,20 @@ Budget for repeated Search entries, retries, credential failover and Fetch fallb
 
 ## Optional Web provider configurations
 
-The example file omits these two providers. To enable one, copy its table into your configuration and supply the named environment variable to the daemon. If the table already exists, edit its fields in place.
+The example file omits these two providers. To enable one, copy its table into your configuration and supply the named environment variable to the daemon. If the table already exists, edit its fields in place. Each example enables both Search and Fetch. Set `enabled = false` on any unwanted row. Omitting the switch would leave it active.
 
 ```toml
 [providers.scrapingdog]
-[[providers.scrapingdog.google]]
+[[providers.scrapingdog.instances]]
+name = "google"
+interface = "web"
+endpoint = "google"
 enabled = true
 
-[[providers.scrapingdog.scrape]]
+[[providers.scrapingdog.instances]]
+name = "scrape"
+interface = "fetch"
+endpoint = "scrape"
 enabled = true
 
 [[providers.scrapingdog.credentials]]
@@ -220,10 +226,16 @@ api_key_env = "SCRAPINGDOG_API_KEY"
 max_concurrency = 1
 
 [providers.scrapegraphai]
-[[providers.scrapegraphai.search]]
+[[providers.scrapegraphai.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
 enabled = true
 
-[[providers.scrapegraphai.scrape]]
+[[providers.scrapegraphai.instances]]
+name = "scrape"
+interface = "fetch"
+endpoint = "scrape"
 enabled = true
 
 [[providers.scrapegraphai.credentials]]

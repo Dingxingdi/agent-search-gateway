@@ -9,13 +9,13 @@ from types import MappingProxyType
 import httpx
 
 from ..academic.cached_resolver import CachedOAResolver
-from ..config.connections import ResolvedProvider
 from ..config.declarations import ResolvedInstance
 from ..config.references import ResolvedFetchLLM, ResolvedProcessingPool
 from ..config.resolve import ResolvedConfig
 from ..contracts.execution import AgentInvocation, LLMInvocation, ReservableFetchProvider
 from ..contracts.instances import EndpointBinding, InstanceKey
 from ..contracts.options import prepare_options
+from ..errors import ConfigFailure, ErrorCode
 from ..fetch.generated import AgentFetchProvider, LLMFetchProvider
 from ..fetch.processing import ProcessingCandidate, ProcessingPool, ProcessingScheduler
 from ..providers.agent.runner import AntigravityRunner
@@ -27,6 +27,7 @@ from .resources import (
     ProviderResources,
     RuntimeResources,
     _prepare_direct_ssl_context,
+    llm_adapter_key,
     native_adapter_key,
 )
 
@@ -41,8 +42,6 @@ class BoundInstance:
         | AntigravityRunner
         | PooledLLMClient
     )
-    protocol: str | None = None
-    api_endpoint: str | None = None
 
     def fetch_provider(self) -> ReservableFetchProvider:
         """Bind generation to this instance without creating a new pool or process runner."""
@@ -52,9 +51,9 @@ class BoundInstance:
             return self.target
         invocation = self.resolved.invocation
         if isinstance(self.target, PooledLLMClient) and isinstance(invocation, LLMInvocation):
-            assert self.protocol is not None and self.api_endpoint is not None
+            protocol, endpoint = llm_adapter_key(self.resolved)
             return LLMFetchProvider(
-                self.target, invocation, protocol=self.protocol, api_endpoint=self.api_endpoint
+                self.target, invocation, key=self.resolved.key, protocol=protocol, endpoint=endpoint
             )
         if isinstance(self.target, AntigravityRunner) and isinstance(invocation, AgentInvocation):
             return AgentFetchProvider(self.target, invocation)
@@ -114,12 +113,19 @@ def bind_processing(
     )
 
 
-def _bind_instance(
-    shared: ProviderResources, provider: ResolvedProvider, item: ResolvedInstance
-) -> BoundInstance:
+def _bind_instance(shared: ProviderResources, item: ResolvedInstance) -> BoundInstance:
     """Keep invocation defaults on the instance and transport state on the provider."""
-    if isinstance(shared.target, (PooledLLMClient, AntigravityRunner)):
-        return BoundInstance(item, shared.target, provider.protocol, provider.api_endpoint)
+    if isinstance(shared.target, Mapping):
+        pair = llm_adapter_key(item)
+        try:
+            client = shared.target[pair]
+        except KeyError:
+            raise ConfigFailure(
+                ErrorCode.CONFIG_ERROR, f"Missing LLM adapter for {item.key.provider}"
+            ) from None
+        return BoundInstance(item, client)
+    if isinstance(shared.target, AntigravityRunner):
+        return BoundInstance(item, shared.target)
 
     key = native_adapter_key(item)
     binding = item.binding
@@ -170,7 +176,7 @@ async def build_bindings(
             for item in provider.instances:
                 if not item.enabled:
                     continue
-                bound = _bind_instance(shared, provider, item)
+                bound = _bind_instance(shared, item)
                 directory[item.key] = bound
                 if isinstance(bound.target, CachedOAResolver):
                     resolver = bound.target

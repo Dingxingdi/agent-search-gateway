@@ -11,6 +11,7 @@ from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.contracts.execution import (
     ChatMessage,
     FetchLLMStage,
+    LLMAdapters,
     LLMInvocation,
     PreparedLLMClient,
     ReservableLLMClient,
@@ -19,7 +20,6 @@ from agent_search_gateway.contracts.execution import (
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.credentials.pool import (
     CredentialMember,
-    CredentialPool,
     CredentialReservation,
 )
 from agent_search_gateway.credentials.rate_limit import SelectionBudget
@@ -35,7 +35,7 @@ from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from tests.support.controlled import ControlledProvider
-from tests.support.llm_stages import processing_pool, same_model_scheduler
+from tests.support.llm_stages import processing_pool, same_model_scheduler, single_pair_client
 
 
 def client(
@@ -60,8 +60,8 @@ def client(
 
     member = create_autospec(PreparedLLMClient, instance=True)
     member.complete_text_prepared.side_effect = complete
-    pool = CredentialPool[PreparedLLMClient]("llm", name, [CredentialMember(member, gate)])
-    return PooledLLMClient(pool, lambda invocation, messages: PreparedInput(b"{}", 2, False))
+    member.prepare_request.return_value = PreparedInput(b"{}", 2, False)
+    return single_pair_client(name, [CredentialMember(member, gate)])
 
 
 async def execute_text(
@@ -69,7 +69,7 @@ async def execute_text(
     invocation: LLMInvocation,
     messages: Sequence[ChatMessage],
     prepared: PreparedInput,
-    first: CredentialReservation[PreparedLLMClient],
+    first: CredentialReservation[LLMAdapters],
     budget: SelectionBudget,
 ) -> str:
     return await client.complete_text_reserved(
@@ -239,7 +239,7 @@ async def test_stage_identity_shadows_public_even_if_capacity_returns_during_sca
     held = await reserve()
     assert held is not None
 
-    async def reserve_then_free_capacity() -> CredentialReservation[PreparedLLMClient] | None:
+    async def reserve_then_free_capacity() -> CredentialReservation[LLMAdapters] | None:
         reservation = await reserve()
         await held.release()
         return reservation
@@ -296,7 +296,7 @@ async def test_independent_calls_have_fresh_candidate_budgets() -> None:
         invocation: LLMInvocation,
         messages: Sequence[ChatMessage],
         prepared: PreparedInput,
-        first: CredentialReservation[PreparedLLMClient],
+        first: CredentialReservation[LLMAdapters],
         budget: SelectionBudget,
     ) -> str:
         assert budget.remaining_seconds == 3
@@ -322,7 +322,7 @@ async def test_overlapping_probes_share_one_atomic_public_cursor(
     original_reserve = clients["A"].try_reserve
     entered, resume, second_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    async def delayed_probe() -> CredentialReservation[PreparedLLMClient] | None:
+    async def delayed_probe() -> CredentialReservation[LLMAdapters] | None:
         if not entered.is_set():
             entered.set()
             await resume.wait()
@@ -578,10 +578,8 @@ async def test_stage_and_shared_pool_skip_only_the_same_instance(
     members = [create_autospec(PreparedLLMClient, instance=True) for _ in range(member_count)]
     for member in members:
         member.complete_text_prepared.side_effect = complete
-    shared = CredentialPool[PreparedLLMClient](
-        "llm", "local", [CredentialMember(member) for member in members]
-    )
-    pooled = PooledLLMClient(shared, lambda invocation, messages: PreparedInput(b"{}", 2, False))
+    members[0].prepare_request.return_value = PreparedInput(b"{}", 2, False)
+    pooled = single_pair_client("local", [CredentialMember(member) for member in members])
     router = same_model_scheduler(pooled, stage, strategy)
     messages = [{"role": "user", "content": "same input"}]
     result = await router.run_stage(stage, messages, execute_text, str.lower, input_chars=10)

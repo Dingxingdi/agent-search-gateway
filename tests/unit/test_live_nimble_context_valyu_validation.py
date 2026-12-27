@@ -76,6 +76,7 @@ async def test_nimble_live_search_requires_positive_retrieval(
         )
     report = json.loads(capsys.readouterr().out)
     assert report["accepted"] == 0 and report["cleanup"]
+    assert report["endpoint"] == _SEARCH["nimble"][0]
     assert len(set(queries)) == len(queries) == report["commands"] == 2
 
 
@@ -584,6 +585,7 @@ async def test_safe_failure_diagnostics_under_debug_capture(
         )
     captured = capsys.readouterr()
     diagnostics = captured.out + captured.err + str(failure.value) + caplog.text
+    assert "://" not in diagnostics
     for sensitive in (_MARKER, "private_marker", "private-body-marker", "UPSTREAM_ACCOUNT_CODE"):
         assert sensitive not in diagnostics
 

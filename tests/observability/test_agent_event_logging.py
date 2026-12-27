@@ -315,6 +315,65 @@ async def test_agent_terminal_diagnostic_preserves_safe_status_and_byte_counts(
     assert "event=provider_failed" not in combined
 
 
+@pytest.mark.parametrize("status", ["ERROR", "SUCCESS"])
+async def test_agent_echoed_environment_is_scrubbed_from_diagnostics_and_previews(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+) -> None:
+    marker = "ordinary-opaque-marker"
+    escaped = 'quoted-"marker"-界'
+    monkeypatch.setenv("AGENT_CUSTOM", marker)
+    monkeypatch.setenv("AGENT_EXTRA", escaped)
+    command = write_fake_cli(
+        tmp_path,
+        """
+        status = sys.argv[sys.argv.index("--model") + 1]
+        echoed = os.environ["AGENT_CUSTOM"] + " " + os.environ["AGENT_EXTRA"]
+        print(json.dumps({"status": status, "response": "reply " + echoed,
+            "error": {"code": "busy", "message": "retry later " + echoed}}))
+        """,
+    )
+
+    stream = StringIO()
+    log_file = tmp_path / "debug.log"
+    session = configure_debug_logging(log_file, stderr=stream)
+    try:
+        run = adapter.run_antigravity(
+            status,
+            [{"role": "user", "content": "sample prompt"}],
+            provider_name="agy",
+            command=str(command),
+            timeout_seconds=5,
+            pass_env=("AGENT_CUSTOM", "AGENT_EXTRA"),
+            quota=CapacityGate(1),
+        )
+        if status == "ERROR":
+            with pytest.raises(ExecutionFailure) as caught:
+                await run
+            assert caught.value.reason == "terminal_status_failure"
+        else:
+            assert await run == f"reply {marker} {escaped}"
+    finally:
+        session.close()
+
+    lines = stream.getvalue().splitlines()
+    [process] = [line for line in lines if "event=agent_process_diagnostic" in line]
+    [preview] = [line for line in lines if "event=upstream_body_preview" in line]
+    assert f"upstream_status={status}" in process and "exit_code=0" in process
+    assert "sample prompt" in preview and "reply" in preview
+    assert "response_preview_truncated=false" in preview
+    if status == "ERROR":
+        assert "upstream_code=busy" in process and "retry later" in process
+        message = f"retry later {marker} {escaped}"
+        assert f"upstream_message_chars={len(message)}" in process
+        assert f"upstream_message_bytes={len(message.encode())}" in process
+        assert "marker" not in str(caught.value)
+        for value in caught.value.diagnostics.values():
+            assert "marker" not in getattr(value, "text", "")
+    assert "marker" not in stream.getvalue() + log_file.read_text()
+
+
 async def test_agent_success_diagnostic_follows_cleanup(tmp_path: Path) -> None:
     stdout = b'{"status":"SUCCESS","response":"RESPONSE_SENTINEL"}'
     command = write_fake_cli(tmp_path, f"sys.stdout.buffer.write({stdout!r})")

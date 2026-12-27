@@ -7,7 +7,7 @@ import ssl
 import tomllib
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pytest
@@ -28,6 +28,7 @@ from agent_search_gateway.contracts.requests import (
     parse_fetch_request,
     parse_search_request,
 )
+from agent_search_gateway.doctor.checks import run_doctor
 from agent_search_gateway.errors import ConfigFailure
 from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.providers.native.pooled import PooledAcademicProvider, PooledWebProvider
@@ -51,15 +52,18 @@ from tests.support.provider_option_examples import (
     run_search_example,
     template_row,
 )
-from tests.support.template_config import anonymous_dblp_rates, assert_fresh_template
+from tests.support.template_config import (
+    anonymous_dblp_rates,
+    assert_fresh_template,
+    assert_template_resolution,
+    expected_template_instances,
+)
 from tests.support.template_config import stub_environment as _stub_environment
 
 _ROOT = Path(__file__).parents[2]
 
 
 async def test_example_preserves_enabled_operations_after_branch_split(tmp_path: Path) -> None:
-    from tests.support.template_config import expected_template_instances
-
     example = _ROOT / "config.example.toml"
     raw = tomllib.loads(example.read_text(encoding="utf-8"))
     fragment = tomllib.loads((_ROOT / "config.youcom-free.fragment.toml").read_text("utf-8"))
@@ -96,15 +100,10 @@ async def test_example_preserves_enabled_operations_after_branch_split(tmp_path:
             assert "YDC_API_KEY" not in env
         expected = expected_template_instances(free_youcom=free)
         config = resolve_instances(raw, builtin_definitions(), env)
-        assert [
-            (row.key, row.endpoint, row.interface, row.enabled, row.model, row.defaults)
-            for provider in config.providers
-            for row in provider.instances
-        ] == expected
-        enabled = {key: role for key, _, role, active, _, _ in expected if active}
+        assert_template_resolution(config, expected)
+        enabled = {key: role for key, _, _, role, active, _, _ in expected if active}
         assert len(enabled) == (37 if free else 35)
-        assert config.fetch_order == tuple(key for key, role in enabled.items() if role == "fetch")
-        assert config.fetch_llm.public_pool.keys == (InstanceKey("openai_main", "processing"),)
+        assert len(expected) - len(enabled) == (30 if free else 32)
         runtime = await InstanceRuntime.build(
             config,
             RuntimePaths.from_home(tmp_path),
@@ -114,11 +113,23 @@ async def test_example_preserves_enabled_operations_after_branch_split(tmp_path:
         )
         try:
             assert list(runtime.bindings.directory) == list(enabled)
-            assert [
-                InstanceKey(provider.name, row.name)
+            public = [
+                (
+                    InstanceKey(provider.name, row.name),
+                    row.interface,
+                    row.model,
+                    row.protocol,
+                    row.endpoint,
+                )
                 for provider in runtime.public_providers
                 for row in provider.instances
-            ] == [key for key, role in enabled.items() if role != "processing"]
+            ]
+            assert len(public) == (36 if free else 34)
+            assert public == [
+                (key, role, model, protocol, endpoint)
+                for key, protocol, endpoint, role, active, model, _ in expected
+                if active and role in {"web", "academic", "fetch"}
+            ]
             assert calls == []
             if free:
                 search = runtime.bindings.search_view[InstanceKey("youcom", "search")].target
@@ -148,8 +159,10 @@ def _configured(config: InstanceConfig, name: str) -> InstanceProvider:
 
 def _enable_native_search_and_fetch(tables: dict[str, Any]) -> None:
     for case in ENDPOINT_CASES:
-        if case.provider in tables and case.default_interface != "resolve":
-            for row in tables[case.provider][case.endpoint]:
+        if case.provider not in tables:
+            continue
+        for row in tables[case.provider]["instances"]:
+            if row["endpoint"] == case.endpoint and row["interface"] != "resolve":
                 row["enabled"] = True
 
 
@@ -177,10 +190,60 @@ def test_stub_environment_distinguishes_keys_and_contacts_by_field() -> None:
     assert env["CONTACT"] == "docs@example.test"
 
 
+def test_unified_release_matches_dblp_and_migration_notice() -> None:
+    from scripts.release_migration.manifest import load_manifest
+
+    history = {row.target_tag: row for row in load_manifest()}
+    old = history["v0.28.0"]
+    assert old.source_tag == "v12.0.0" and old.mode == "rebuild"
+    assert old.source_commit == "19d01878b82f01f9b7b0af30f4222c50a4719970"
+    assert old.target_oid == "594865f21b39420f2d89e4dfd5f60cea80e4647b"
+    assert old.target_commit == "52be7f87d1c47037a23cd87bad8f079e9e23c153"
+
+    version = "0.29.0"
+    assert f"v{version}" not in history
+    project = tomllib.loads((_ROOT / "pyproject.toml").read_text("utf-8"))["project"]
+    assert project["version"] == version
+    assert agent_search_gateway.__version__ == version
+    lock = tomllib.loads((_ROOT / "uv.lock").read_text("utf-8"))
+    [package] = [item for item in lock["package"] if item["name"] == "agent-search-gateway"]
+    assert package["version"] == version
+
+    template = tomllib.loads((_ROOT / "config.example.toml").read_text("utf-8"))
+    [academic] = [
+        row
+        for row in template["providers"]["dblp"]["instances"]
+        if row["endpoint"] == "search_publ" and row["interface"] == "academic"
+    ]
+    identifier = f"agent-search-gateway_{version}"
+    assert academic["extra_body"]["app"] == identifier
+    readme = (_ROOT / "README.md").read_text("utf-8")
+    assert f'extra_body.app = "{identifier}"' in readme
+    assert f"@v{version}'" in readme
+    assert f"agent_search_gateway-{version}-py3-none-any.whl" in readme
+    assert f"agent_search_gateway-{version}.tar.gz" in readme
+
+    site = (_ROOT / "docs/site/index.html").read_text("utf-8")
+    assert "Source version {{PROJECT_VERSION}}" in site
+    for document in (readme, site):
+        assert f"v{version}" in document and "after verified publication" in document.lower()
+        assert f"/blob/{old.source_commit}/README.md#provider-configuration-migration" in document
+        assert "enabled = false" in document
+
+    policy = (_ROOT / "docs/public-interface.md").read_text("utf-8")
+    assert f"v{version}" in policy and f"/blob/{old.source_commit}/" in policy
+    changelog = (_ROOT / "CHANGELOG.md").read_text("utf-8")
+    assert f"\n## [{version}]\n" in changelog
+    notes = changelog.split(f"## [{version}]\n", 1)[1].split("\n## ", 1)[0]
+    assert "enabled = false" in notes and "Status" in notes and "rollback" in notes
+    assert "README.md#provider-configuration-migration" in notes
+
+
 def test_dblp_template_identifies_this_package() -> None:
     raw = tomllib.loads((_ROOT / "config.example.toml").read_text(encoding="utf-8"))
     dblp = raw.get("providers", {}).get("dblp", {})
-    [academic] = dblp["search_publ"]
+    [academic] = dblp["instances"]
+    assert academic["endpoint"] == "search_publ"
     assert academic.get("extra_body") == {
         "app": "agent-search-gateway_" + agent_search_gateway.__version__
     }
@@ -195,18 +258,18 @@ def test_dblp_template_guard_requires_prerelease_suffix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
 ) -> None:
     source = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
-    current = "agent-search-gateway_" + agent_search_gateway.__version__
-    base = "agent-search-gateway_12.0.0"
-    monkeypatch.setattr(agent_search_gateway, "__version__", "12.0.0" + suffix)
+    version = agent_search_gateway.__version__
+    current = f"agent-search-gateway_{version}"
+    monkeypatch.setattr(agent_search_gateway, "__version__", version + suffix)
     copy = tmp_path / "config.toml"
-    copy.write_text(source.replace(current, base), encoding="utf-8")
+    copy.write_text(source, encoding="utf-8")
     with pytest.raises(AssertionError):
         assert_fresh_template(copy)
-    copy.write_text(source.replace(current, base + suffix), encoding="utf-8")
+    copy.write_text(source.replace(current, current + suffix), encoding="utf-8")
     assert_fresh_template(copy)
 
 
-@pytest.mark.parametrize("mutation", ["stale", "credential", "extra"])
+@pytest.mark.parametrize("mutation", ["stale", "credential", "extra", "anonymous"])
 def test_dblp_template_guard_rejects_drift(tmp_path: Path, mutation: str) -> None:
     source = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
     version = agent_search_gateway.__version__
@@ -218,6 +281,10 @@ def test_dblp_template_guard_rejects_drift(tmp_path: Path, mutation: str) -> Non
         source = source.replace(line, "").replace(header, header + "\n" + line)
     elif mutation == "extra":
         source = source.replace(line, line + "\nextra_body.h = 9")
+    elif mutation == "anonymous":
+        setting = "# min_interval_seconds = 1\n"
+        assert source.count(setting) == 1
+        source = source.replace(setting, "# min_interval_seconds = 0.5\n")
     else:
         source = source.replace(line, line.replace(version, "1.0.0"))
         raw = tomllib.loads(source)
@@ -279,7 +346,7 @@ async def test_epochal_omits_optional_fields(tmp_path: Path, operation: str) -> 
 async def test_alphaxiv_template_requires_explicit_discovery_effort(tmp_path: Path) -> None:
     source = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
     raw = tomllib.loads(source.replace("extra_body.difficulty = 5", "extra_body.difficulty = 8"))
-    table = raw["providers"]["alphaxiv"]["discover_papers"][0]
+    table = template_row(raw, ("alphaxiv", "discover_papers", "academic"))
     assert table["extra_body"] == {"difficulty": 8}
     await check_example_request(
         tmp_path, raw, ("alphaxiv", "discover_papers", "academic"), {"difficulty": 8}
@@ -287,7 +354,7 @@ async def test_alphaxiv_template_requires_explicit_discovery_effort(tmp_path: Pa
 
     table["enabled"] = True
     del table["extra_body"]["difficulty"]
-    path = "providers.alphaxiv.discover_papers[0].extra_body.difficulty"
+    path = "providers.alphaxiv.instances[0].extra_body.difficulty"
     with pytest.raises(ConfigFailure, match=re.escape(path)):
         resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
 
@@ -295,24 +362,26 @@ async def test_alphaxiv_template_requires_explicit_discovery_effort(tmp_path: Pa
 def _native_options(source: str) -> dict[tuple[CaseKey, str], int]:
     lines: dict[tuple[CaseKey, str], int] = {}
     header = ""
-    role = ""
+    role = endpoint = ""
     for index, line in enumerate(source.splitlines()):
         if line.startswith("["):
             header = line
-            role = ""
+            role = endpoint = ""
+        if line.startswith("endpoint = "):
+            endpoint = tomllib.loads(line)["endpoint"]
         if line.startswith("interface = "):
             role = tomllib.loads(line)["interface"]
         if not re.match(r"#\s*(?:\w+\.)?extra_body\.", line):
             continue
-        provider = re.fullmatch(r"\[\[providers\.(\w+)\.(\w+)\]\]", header)
+        provider = re.fullmatch(r"\[\[providers\.(\w+)\.instances\]\]", header)
         assignment = re.fullmatch(r"# extra_body\.([\w.]+) = .+", line)
         assert provider and assignment, (header, line)
         matches = [
             (case.provider, case.endpoint, interface)
             for case in ENDPOINT_CASES
-            if (case.provider, case.endpoint) == provider.groups()
+            if (case.provider, case.endpoint) == (provider[1], endpoint)
             for interface in case.interfaces
-            if not role or interface == role
+            if interface == role
         ]
         assert len(matches) == 1, (header, line)
         key = matches[0], assignment[1]
@@ -403,7 +472,6 @@ def test_template_rejects_native_option_in_credentials() -> None:
 async def test_example_config_resolves_each_credential_with_stub_secrets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enable_templates: bool
 ) -> None:
-    from agent_search_gateway.doctor.checks import run_doctor
 
     raw = load_toml(_ROOT / "config.example.toml")
     registry = builtin_definitions()
@@ -412,7 +480,7 @@ async def test_example_config_resolves_each_credential_with_stub_secrets(
         providers = raw["providers"]
         assert isinstance(providers, dict)
         _enable_native_search_and_fetch(providers)
-        providers["unpaywall"]["doi"][0]["enabled"] = True
+        providers["unpaywall"]["instances"][0]["enabled"] = True
     config = resolve_instances(raw, registry, _stub_environment(raw))
     enabled = [p for p in config.providers if p.kind == "native" and p.active]
     assert all(provider.credentials for provider in enabled)
@@ -441,9 +509,16 @@ async def test_example_config_resolves_each_credential_with_stub_secrets(
     example = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
     if enable_templates:
         for endpoint in ("search", "fetch_web"):
-            disabled = f"[[providers.open_websearch.{endpoint}]]\nenabled = false"
-            assert example.count(disabled) == 1
-            example = example.replace(disabled, disabled.replace("false", "true"), 1)
+            disabled = f'endpoint = "{endpoint}"\nenabled = false'
+            start = example.index("[providers.open_websearch]")
+            end = example.index("[[providers.open_websearch.credentials]]", start)
+            section = example[start:end]
+            assert section.count(disabled) == 1
+            example = (
+                example[:start]
+                + section.replace(disabled, disabled.replace("false", "true"))
+                + example[end:]
+            )
     paths.config_file.write_text(example, encoding="utf-8")
     observed: list[httpx.Request] = []
 
@@ -506,7 +581,10 @@ def test_documented_native_llm_examples_resolve(
         "openai_main"
     }
     chat = defaults["providers"]["openai_main"]
-    assert (chat["protocol"], chat["api_endpoint"]) == ("openai", "chat_completions")
+    assert "protocol" not in chat and "api_endpoint" not in chat
+    assert [(row["protocol"], row["endpoint"]) for row in chat["instances"]] == [
+        ("openai", "chat_completions")
+    ] * 2
 
     block = re.search(
         rf"^# BEGIN {alias}\n(.*?)^# END {alias}$", example, flags=re.MULTILINE | re.DOTALL
@@ -519,7 +597,7 @@ def test_documented_native_llm_examples_resolve(
     config = resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
 
     provider = _configured(config, alias)
-    assert (provider.protocol, provider.api_endpoint) == (protocol, endpoint)
+    assert {(row.protocol, row.endpoint) for row in provider.instances} == {(protocol, endpoint)}
     (credential,) = provider.credentials
     assert credential.options["api_url"] == base_url
     assert credential.api_key_env == env_name
@@ -549,7 +627,87 @@ def test_template_judge_example_uses_only_its_processing_instance() -> None:
     assert judge.model == "gpt-4o" and judge.defaults == {"temperature": 0}
 
 
-def test_documented_fetch_pool_migrations_resolve_with_synthetic_credentials() -> None:
+async def test_migration_warns_before_restart_and_preserves_processing_keys(tmp_path: Path) -> None:
+    from tests.support.instance_config import EXAMPLE_ENV
+
+    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    guide = readme.split("### Provider configuration migration\n")[1].split("\n### ", 1)[0]
+    before_start, start, _ = guide.partition("`asg start`")
+    assert start
+    assert "omitted `enabled` meant `false`" in before_start
+    assert "old Agent row" in before_start and "cannot identify it" in before_start
+    assert "`enabled = false`" in before_start
+    assert "`resolve`" in before_start and "`processing`" in before_start
+    assert 'HOME="$review_home" asg doctor' in before_start
+
+    fixtures = _ROOT / "tests/fixtures/instance_config"
+    expected = json.loads((fixtures / "expected.json").read_text(encoding="utf-8"))
+    paths = RuntimePaths.from_home(tmp_path)
+    paths.config_file.parent.mkdir(parents=True)
+    original = (fixtures / "legacy.toml").read_bytes()
+    paths.config_file.write_bytes(original)
+    assert (await run_doctor(paths, environ=EXAMPLE_ENV)).exit_code == 1
+    assert paths.config_file.read_bytes() == original
+
+    named = readme.split("### Named instance example\n")[1].split("\n### ", 1)[0]
+    (fragment,) = re.findall(r"^```toml\n(.*?)^```", named, re.M | re.S)
+    # Supply the same ordered credentials as the old installation.
+    migrated = tomllib.loads(fragment)
+    legacy = tomllib.loads(original.decode())
+    for name, provider in legacy["providers"].items():
+        if "credentials" in provider:
+            migrated["providers"][name]["credentials"] = provider["credentials"]
+    resolved = resolve_instances(migrated, builtin_definitions(), EXAMPLE_ENV)
+    assert [
+        [p.name, row.key.instance, row.interface, row.enabled]
+        for p in resolved.providers
+        for row in p.instances
+    ] == [[p, name, role, enabled] for p, _, name, role, enabled, *_ in expected["rows"]]
+    pool = resolved.fetch_llm.public_pool
+    assert [[key.provider, key.instance] for key in pool.keys] == expected["processing_pools"][
+        "public_pool"
+    ]["keys"]
+    assert migrated["fetch_llm"] == legacy["fetch_llm"]
+    assert migrated["fetch"] == legacy["fetch"]
+    paths.config_file.write_bytes((fixtures / "unified.toml").read_bytes())
+    assert (await run_doctor(paths, environ=EXAMPLE_ENV)).exit_code == 0
+
+
+async def test_mixed_protocol_migration_example(tmp_path: Path) -> None:
+
+    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    section = readme.partition("#### Mixed protocols in one pool\n")[2].split("\n### ", 1)[0]
+    assert "split the LLM provider" in section and "every member" in section
+    (example,) = re.findall(r"^```toml\n(.*?)^```", section, re.M | re.S)
+    paths = RuntimePaths.from_home(tmp_path)
+    paths.config_file.parent.mkdir(parents=True)
+    paths.config_file.write_text(example, encoding="utf-8")
+    raw = load_toml(paths.config_file)
+    env = _stub_environment(raw)
+    config = resolve_instances(raw, builtin_definitions(), env)
+    assert [
+        (row.key.instance, row.endpoint, row.enabled, row.defaults)
+        for row in _configured(config, "linkup").instances
+    ] == [
+        ("standard", "search", True, {"depth": "standard"}),
+        ("deep", "search", False, {"depth": "deep"}),
+        ("page", "fetch", True, {}),
+    ]
+    relay = _configured(config, "relay")
+    assert [(row.interface, row.protocol, row.endpoint) for row in relay.instances] == [
+        ("web", "openai", "responses"),
+        ("processing", "anthropic", "messages"),
+    ]
+    assert config.fetch_llm.public_pool.keys == (InstanceKey("relay", "review"),)
+    assert (await run_doctor(paths, environ=env)).exit_code == 0
+
+
+async def test_documented_fetch_pool_migrations_resolve_with_synthetic_credentials(
+    tmp_path: Path,
+) -> None:
+
+    paths = RuntimePaths.from_home(tmp_path)
+    paths.config_file.parent.mkdir(parents=True)
     readme = (_ROOT / "README.md").read_text(encoding="utf-8")
     migration_heading = "### Fetch LLM configuration migration"
     assert migration_heading in readme
@@ -578,8 +736,11 @@ def test_documented_fetch_pool_migrations_resolve_with_synthetic_credentials() -
         section = migration.split(heading, 1)[1].split("\n#### ", 1)[0]
         blocks = re.findall(r"^```toml\n(.*?)^```", section, flags=re.MULTILINE | re.DOTALL)
         assert len(blocks) == 1, f"Expected one complete TOML block under {heading}"
+        paths.config_file.write_text(blocks[0], encoding="utf-8")
         raw = tomllib.loads(blocks[0])
-        config = resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
+        env = _stub_environment(raw)
+        config = resolve_instances(raw, builtin_definitions(), env)
+        assert (await run_doctor(paths, environ=env)).exit_code == 0
         llm = config.fetch_llm
         assert {provider.name for provider in config.providers} == {"openai_main", "openai_review"}
         assert all(p.kind == "llm" and p.credentials for p in config.providers)
@@ -620,7 +781,6 @@ def test_documented_fetch_pool_migrations_resolve_with_synthetic_credentials() -
 
 
 async def test_doctor_points_to_fetch_migration_and_preserves_the_old_file(tmp_path: Path) -> None:
-    from agent_search_gateway.doctor.checks import run_doctor
     from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 
     paths = RuntimePaths.from_home(tmp_path)
@@ -633,13 +793,15 @@ async def test_doctor_points_to_fetch_migration_and_preserves_the_old_file(tmp_p
     report = await run_doctor(paths, environ={"POST_KEY": "synthetic"})
     assert report.exit_code == 1
     assert "global_default_llm" in report.checks[0].message
-    assert "explicit LLM instances and fetch_llm pools" in report.checks[0].message
+    assert (
+        '[[providers.<name>.instances]] with interface = "processing" and fetch_llm pools'
+        in report.checks[0].message
+    )
     assert "migration-marker" not in repr(report)
     assert paths.config_file.read_bytes() == original
 
 
 async def test_free_fragment_doctor_and_shared_anonymous_limits(tmp_path: Path) -> None:
-    from agent_search_gateway.doctor.checks import run_doctor
     from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 
     paths = RuntimePaths.from_home(tmp_path)
@@ -842,7 +1004,8 @@ def test_alphaxiv_and_epochal_quota_and_usage_guidance() -> None:
     for path in ("README.md", "docs/public-interface.md"):
         guide = (_ROOT / path).read_text(encoding="utf-8")
         for term in (
-            "[[providers.alphaxiv.discover_papers]]",
+            "[[providers.alphaxiv.instances]]",
+            'endpoint = "discover_papers"',
             "extra_body.difficulty",
             "[providers.epochal]",
             "https://api.alphaxiv.org/mcp/v1",
@@ -853,7 +1016,7 @@ def test_alphaxiv_and_epochal_quota_and_usage_guidance() -> None:
         ):
             assert term in guide, (path, term)
     changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    added = changelog.partition("## [10.1.0]")[2].split("\n## ")[0]
+    added = changelog.partition("## [0.24.0]")[2].split("\n## ")[0]
     assert "alphaXiv" in added and "Epochal" in added and "disabled" in added
 
 
@@ -868,10 +1031,13 @@ def test_optional_web_provider_appendix_contains_only_omitted_templates() -> Non
     omitted = {case.provider for case in ENDPOINT_CASES} - set(template)
     assert set(optional) == omitted == {"scrapingdog", "scrapegraphai"}
     for name, provider in optional.items():
-        endpoints = {case.endpoint for case in ENDPOINT_CASES if case.provider == name}
-        assert set(provider) == endpoints | {"credentials"}
-        for endpoint in endpoints:
-            assert provider[endpoint] == [{"enabled": True}]
+        assert set(provider) == {"instances", "credentials"}
+        assert provider["instances"] == [
+            {"name": case.endpoint, "interface": role, "endpoint": case.endpoint, "enabled": True}
+            for case in ENDPOINT_CASES
+            if case.provider == name
+            for role in case.interfaces
+        ]
 
 
 def test_example_input_limits_and_provider_rate_policies() -> None:
@@ -943,8 +1109,8 @@ def test_example_input_limits_and_provider_rate_policies() -> None:
     assert not _configured(resolved, "unpaywall").active
     resolvers = tables
     unpaywall = resolvers["unpaywall"]
-    assert unpaywall["doi"][0]["enabled"] is False
-    unpaywall["doi"][0]["enabled"] = True
+    assert unpaywall["instances"][0]["enabled"] is False
+    unpaywall["instances"][0]["enabled"] = True
     with_oa = resolve_instances(raw, web, _stub_environment(raw))
     enabled = _configured(with_oa, "unpaywall")
     assert enabled is not None
@@ -972,7 +1138,7 @@ def test_agent_example_config_matches_documented_command() -> None:
     agents = raw["providers"]
     assert isinstance(agents, dict)
     search = agents["antigravity"]["instances"][0]
-    assert search == {"enabled": True, "interface": "web"}
+    assert search == {"name": "web", "enabled": True, "interface": "web"}
     search["model"] = "MODEL"
     pinned = resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
     assert _configured(pinned, "antigravity").instances[0].invocation == AgentInvocation(
@@ -1072,9 +1238,10 @@ async def test_alphaxiv_and_epochal_examples_reach_the_documented_operations(
         ("epochal", ("search", "fetch")),
     ):
         for endpoint in endpoints:
-            web[name][endpoint][0]["enabled"] = True
+            [entry] = [item for item in web[name]["instances"] if item["endpoint"] == endpoint]
+            entry["enabled"] = True
     # The README's per-entry 5 must override a different configured effort.
-    web["alphaxiv"]["discover_papers"][0]["extra_body"]["difficulty"] = 8
+    template_row(raw, ("alphaxiv", "discover_papers", "academic"))["extra_body"]["difficulty"] = 8
     config = resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
     rpc = AlphaXivRecorder()
     rest: list[tuple[str, object]] = []
@@ -1142,6 +1309,8 @@ def _check_instance_examples(source: str, path: str) -> None:
             assert not re.search(
                 r"^\s*(?:web|academic|fetch|resolve)\.(?:enabled|extra_body)\b"
                 r"|^\s*\[providers\.\w+\.(?:web|academic|fetch|resolve)\]"
+                r"|^\s*\[\[providers\.\w+\.(?!instances\]|credentials\])"
+                r"|^\s*api_endpoint\s*="
                 r'|^\s*order\s*=\s*\[\s*"',
                 body,
                 re.M,
@@ -1541,7 +1710,7 @@ def test_readme_documents_request_scoped_instance_selection() -> None:
 def test_request_selectors_are_documented_in_public_policy_and_changelog() -> None:
     public = (_ROOT / "docs/public-interface.md").read_text(encoding="utf-8")
     changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    release = changelog.split("## [9.0.0]", 1)[1].split("\n## ", 1)[0]
+    release = changelog.split("## [0.22.0]", 1)[1].split("\n## ", 1)[0]
     assert "breaking" in release.lower()
     for term in ("--providers", "include_others", "search_llm", "search_agent", "fetch_llm"):
         assert term in public and term in release
@@ -1560,7 +1729,7 @@ _V9_ENGINES = [
     "juejin",
     "hackernews",
 ]
-_V9_PARALLEL = {
+_V9_PARALLEL: dict[str, dict[str, object]] = {
     "search": {
         "extra_body": {
             "mode": "turbo",
@@ -1592,20 +1761,39 @@ def _v9_request_options() -> dict[str, Any]:
     assert len(V9_FIELDS) == 37
     for field in V9_FIELDS:
         name, endpoint, role = field.binding
-        rows = providers.setdefault(name, {}).setdefault(endpoint, [])
-        selector = {}
+        rows = providers.setdefault(name, {}).setdefault("instances", [])
+        instance = endpoint
         if (name, endpoint) in {("valyu", "search"), ("zenrows", "scrape")}:
-            selector = {"name": role, "interface": role}
-        if not rows or rows[-1].get("interface") != selector.get("interface"):
-            rows.append({**selector, "extra_body": {}})
+            instance = role
+        if not rows or (rows[-1]["endpoint"], rows[-1]["interface"]) != (endpoint, role):
+            rows.append(
+                {
+                    "name": instance,
+                    "interface": role,
+                    "endpoint": endpoint,
+                    "enabled": False,
+                    "extra_body": {},
+                }
+            )
         node = rows[-1]["extra_body"]
         for part in field.option_path[:-1]:
             node = node.setdefault(part, {})
         node[field.option_path[-1]] = field.former
 
     # These were explicit choices in the old template.
-    providers["open_websearch"]["search"][0]["extra_body"]["engines"] = _V9_ENGINES
-    providers["parallel"] = {endpoint: [row] for endpoint, row in _V9_PARALLEL.items()}
+    providers["open_websearch"]["instances"][0]["extra_body"]["engines"] = _V9_ENGINES
+    providers["parallel"] = {
+        "instances": [
+            {
+                "name": endpoint,
+                "endpoint": endpoint,
+                "interface": role,
+                "enabled": False,
+                **_V9_PARALLEL[endpoint],
+            }
+            for endpoint, role in (("search", "web"), ("extract", "fetch"))
+        ]
+    }
     return {"providers": providers}
 
 
@@ -1613,11 +1801,10 @@ async def _check_v9_requests(tmp_path: Path, pins: dict[str, Any]) -> dict[str, 
     template = tomllib.loads((_ROOT / "config.example.toml").read_text(encoding="utf-8"))
     await check_example_request(tmp_path, template, ("open_websearch", "search", "web"), {})
     for name, table in pins["providers"].items():
-        for endpoint, settings in table.items():
-            rows = template["providers"][name][endpoint]
-            for row, defaults in zip(rows, settings, strict=True):
-                assert row.get("interface") == defaults.get("interface")
-                row.update(defaults)
+        for defaults in table["instances"]:
+            row = template_row(template, (name, defaults["endpoint"], defaults["interface"]))
+            assert row["name"] == defaults["name"]
+            row["extra_body"] = defaults["extra_body"]
 
     for key in dict.fromkeys(field.binding for field in V9_FIELDS):
         fields = template_row(pins, key)["extra_body"]
@@ -1627,6 +1814,15 @@ async def _check_v9_requests(tmp_path: Path, pins: dict[str, Any]) -> dict[str, 
 
 async def test_template_reproduces_v9_requests_by_endpoint(tmp_path: Path) -> None:
     await _check_v9_requests(tmp_path, _v9_request_options())
+
+
+def test_readme_places_native_options_on_matching_instance_rows() -> None:
+    guide = (_ROOT / "README.md").read_text(encoding="utf-8")
+    budget = next(line for line in guide.splitlines() if "`extra_body.limit = 50`" in line)
+    assert "[[providers.open_websearch.instances]]" in budget and 'endpoint = "search"' in budget
+    firecrawl = guide.split("#### Firecrawl search and explicit fetch", 1)[1].split("\n#### ", 1)[0]
+    assert "[[providers.firecrawl.instances]]" in firecrawl
+    assert 'endpoint = "search"' in firecrawl and 'endpoint = "scrape"' in firecrawl
 
 
 async def test_provider_default_migration_reproduces_v9_requests(tmp_path: Path) -> None:
@@ -1716,7 +1912,12 @@ def _check_provider_option_migration(readme: str) -> None:
     heading = "### Provider options migration"
     assert heading in readme
     migration = readme.split(heading, 1)[1].split("\n## ", 1)[0]
-    rows = re.findall(r"^\| `([\w.]+)` \| `(\w+)` \| `([\w.]+)` \|", migration, re.M)
+    rows = [
+        (provider, old, f"{endpoint}.{field}")
+        for provider, old, endpoint, field in re.findall(
+            r"^\| `([\w.]+)` \| `(\w+)` \| `(\w+)` \| `([\w.]+)` \|", migration, re.M
+        )
+    ]
     assert sorted(rows) == sorted((m.provider, m.legacy, m.replacement) for m in MIGRATIONS)
     assert rows == [
         ("providers.parallel", "mode", "search.extra_body.mode"),
@@ -1740,7 +1941,7 @@ def _check_provider_option_migration(readme: str) -> None:
         ("providers.arxiv", "sort_order", "query.extra_body.sortOrder"),
     ]
     changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    release = changelog.split("## [8.0.0]", 1)[1].split("\n## ", 1)[0]
+    release = changelog.split("## [0.21.0]", 1)[1].split("\n## ", 1)[0]
     assert "breaking" in release.lower() and "README.md#provider-options-migration" in release
 
 
@@ -1751,7 +1952,7 @@ def _check_provider_option_defaults(section: str) -> None:
     sample = tomllib.loads((_ROOT / "config.example.toml").read_text(encoding="utf-8"))
     for name in ("openai_main", "parallel", "semantic_scholar", "unpaywall"):
         data["providers"][name] = sample["providers"][name] | data["providers"][name]
-    data["providers"]["unpaywall"]["doi"][0]["enabled"] = True
+    data["providers"]["unpaywall"]["instances"][0]["enabled"] = True
     free = tomllib.loads((_ROOT / "config.youcom-free.fragment.toml").read_text(encoding="utf-8"))
     data["providers"].update(free["providers"])
 
@@ -1781,7 +1982,7 @@ def test_updated_provider_tables_in_readme_resolve() -> None:
     for header in ("[providers.open_websearch]", "[providers.arxiv]"):
         (block,) = (example for example in examples if header in example)
         data["providers"].update(tomllib.loads(block)["providers"])
-    data["providers"]["open_websearch"]["search"][0]["enabled"] = True
+    data["providers"]["open_websearch"]["instances"][0]["enabled"] = True
     resolved = resolve_instances(data, builtin_definitions(), _stub_environment(data))
     assert _configured(resolved, "open_websearch").instances[0].defaults == {
         "engines": ["bing", "duckduckgo"]
@@ -1812,16 +2013,16 @@ async def test_example_http_options_reach_runtime_requests(
     assert arxiv["use_proxy"] is unpaywall["use_proxy"] is chat["use_proxy"] is True
     assert all(
         "extra_body" not in t
-        for t in (firecrawl["search"][0], firecrawl["scrape"][0], arxiv["query"][0])
+        for t in (firecrawl["instances"][0], firecrawl["instances"][1], arxiv["instances"][0])
     )
     assert arxiv["query_fields"] == ["ti", "abs"]
     # Retain the example's policies; only one arXiv request is made per case.
-    unpaywall["doi"][0]["enabled"] = True
+    unpaywall["instances"][0]["enabled"] = True
     custom = case == "custom-direct"
     if case == "v9":
-        firecrawl["search"][0]["extra_body"] = {"limit": 10, "highlights": True}
-        firecrawl["scrape"][0]["extra_body"] = {"formats": ["markdown"], "parsers": []}
-        arxiv["query"][0]["extra_body"] = {
+        firecrawl["instances"][0]["extra_body"] = {"limit": 10, "highlights": True}
+        firecrawl["instances"][1]["extra_body"] = {"formats": ["markdown"], "parsers": []}
+        arxiv["instances"][0]["extra_body"] = {
             "max_results": 10,
             "sortBy": "relevance",
             "sortOrder": "descending",
@@ -1830,13 +2031,13 @@ async def test_example_http_options_reach_runtime_requests(
         for table in (firecrawl, arxiv, unpaywall, chat):
             table["use_proxy"] = False
         zhihu["use_proxy"] = True
-        firecrawl["search"][0]["extra_body"] = {"limit": 7, "highlights": False}
-        firecrawl["scrape"][0]["extra_body"] = {
+        firecrawl["instances"][0]["extra_body"] = {"limit": 7, "highlights": False}
+        firecrawl["instances"][1]["extra_body"] = {
             "formats": ["rawHtml", "markdown"],
             "parsers": ["pdf", "image"],
         }
         arxiv["query_fields"] = ["abs"]
-        arxiv["query"][0]["extra_body"] = {
+        arxiv["instances"][0]["extra_body"] = {
             "max_results": 8,
             "sortBy": "lastUpdatedDate",
             "sortOrder": "ascending",
@@ -1956,10 +2157,11 @@ async def test_parallel_example_search_and_extract(tmp_path: Path, historical: b
     web = data["providers"]
     assert isinstance(web, dict)
     parallel = web["parallel"]
-    assert all("extra_body" not in parallel[key][0] for key in ("search", "extract"))
+    assert all("extra_body" not in row for row in parallel["instances"])
     if historical:
         for key, defaults in _V9_PARALLEL.items():
-            parallel[key][0].update(defaults)
+            role: Literal["web", "fetch"] = "web" if key == "search" else "fetch"
+            template_row(data, ("parallel", key, role)).update(defaults)
     data["providers"] = {"parallel": parallel, "openai_main": web["openai_main"]}
     config = resolve_instances(data, builtin_definitions(), _stub_environment(data))
     requests: list[httpx.Request] = []
@@ -2054,8 +2256,12 @@ def test_new_web_provider_examples_are_disabled_and_complete() -> None:
     for name, (root, key_env) in expected.items():
         table = web[name]
         assert isinstance(table, dict)
-        rows = [
-            row for case in ENDPOINT_CASES if case.provider == name for row in table[case.endpoint]
+        rows = table["instances"]
+        assert [(row["endpoint"], row["interface"]) for row in rows] == [
+            (case.endpoint, role)
+            for case in ENDPOINT_CASES
+            if case.provider == name
+            for role in case.interfaces
         ]
         assert rows and all(row["enabled"] is False for row in rows)
         assert table["credentials"][0]["api_url"] == root
@@ -2131,14 +2337,17 @@ def test_opt_in_web_example_enables_one_capability(
     table = web[name]
     assert table["credentials"] == [{"api_url": base, "api_key_env": key_env, **gates}]
     cases = [case for case in ENDPOINT_CASES if case.provider == name]
-    assert table.keys() == {"credentials", *(case.endpoint for case in cases)}
-    for case in cases:
-        expected = (
-            [{"name": role, "interface": role, "enabled": False} for role in case.interfaces]
-            if len(case.interfaces) > 1
-            else [{"enabled": False}]
-        )
-        assert table[case.endpoint] == expected
+    assert table.keys() == {"credentials", "instances"}
+    assert table["instances"] == [
+        {
+            "name": role if len(case.interfaces) > 1 else case.endpoint,
+            "endpoint": case.endpoint,
+            "interface": role,
+            "enabled": False,
+        }
+        for case in cases
+        for role in case.interfaces
+    ]
     without_key = _stub_environment(data)
     del without_key[key_env]
     registry = builtin_definitions()
@@ -2183,7 +2392,7 @@ def test_apify_example_is_opt_in(search: bool, fetch: bool) -> None:
         "fetch_api_url": "https://web-fetch.apify.actor",
     }
     assert table["credentials"] == [{**endpoints, "api_key_env": key_env}]
-    table["web_search"][0]["enabled"], table["web_fetch"][0]["enabled"] = search, fetch
+    table["instances"][0]["enabled"], table["instances"][1]["enabled"] = search, fetch
     environment[key_env] = "synthetic"
     config = resolve_instances(data, registry, environment)
     apify = _configured(config, "apify")
@@ -2212,7 +2421,7 @@ def test_deepseek_example_accepts_configured_environment_reference(key_env: str)
     assert not _enabled(provider) and not provider.credentials
 
     # Enable only the parsed copy; the checked-in template stays opt-in.
-    table["search"][0]["enabled"] = table["fetch"][0]["enabled"] = True
+    table["instances"][0]["enabled"] = table["instances"][1]["enabled"] = True
     environment[key_env] = "synthetic"
     enabled = resolve_instances(data, registry, environment)
     provider = _configured(enabled, "deepseek")
@@ -2298,11 +2507,11 @@ def test_academic_valyu_example_enables_paper_search_independently() -> None:
     table = academic["valyu"]
     key_env = "VALYU_API_KEY"
     assert table == {
-        "search": [
-            {"name": "web", "interface": "web", "enabled": False},
-            {"name": "academic", "interface": "academic", "enabled": False},
+        "instances": [
+            {"name": "web", "interface": "web", "endpoint": "search", "enabled": False},
+            {"name": "academic", "interface": "academic", "endpoint": "search", "enabled": False},
+            {"name": "contents", "interface": "fetch", "endpoint": "contents", "enabled": False},
         ],
-        "contents": [{"enabled": False}],
         "credentials": [{"api_url": "https://api.valyu.ai", "api_key_env": key_env}],
     }
     without_key = _stub_environment(data)
@@ -2311,7 +2520,7 @@ def test_academic_valyu_example_enables_paper_search_independently() -> None:
     disabled = resolve_instances(data, web_registry, without_key)
     assert _configured(disabled, "valyu").credentials == ()
 
-    table["search"][1]["enabled"] = True
+    table["instances"][1]["enabled"] = True
     with pytest.raises(ConfigFailure, match=key_env):
         resolve_instances(data, web_registry, without_key)
     config = resolve_instances(data, web_registry, _stub_environment(data))
@@ -2346,7 +2555,7 @@ def test_langsearch_example_enables_search_with_its_member_rate_window() -> None
     disabled = _configured(resolve_instances(data, registry, environment), "langsearch")
     assert disabled.credentials == ()
 
-    table["web_search"][0]["enabled"] = True
+    table["instances"][0]["enabled"] = True
     environment[key_env] = "example"
     enabled = _configured(resolve_instances(data, registry, environment), "langsearch")
     assert _enabled(enabled) == {"web"}
@@ -2371,7 +2580,7 @@ def test_baiduqianfan_example_can_enable_search_with_its_configured_key() -> Non
     disabled = _configured(resolve_instances(data, registry, environment), "baiduqianfan")
     assert disabled.credentials == ()
 
-    table["web_search"][0]["enabled"] = True
+    table["instances"][0]["enabled"] = True
     environment[key_env] = "example-service-key"
     enabled = _configured(resolve_instances(data, registry, environment), "baiduqianfan")
     assert [row.key.instance for row in enabled.instances if row.enabled] == ["web_search"]
@@ -2395,6 +2604,7 @@ def test_baiduqianfan_example_can_enable_search_with_its_configured_key() -> Non
 async def test_documented_youcom_mcp_example_builds_without_credentials(
     tmp_path: Path, source: str, existing_key: bool
 ) -> None:
+
     source_path = _ROOT / source
     assert source_path.is_file(), f"Missing free MCP configuration example: {source}"
     text = source_path.read_text(encoding="utf-8")
@@ -2425,12 +2635,17 @@ async def test_documented_youcom_mcp_example_builds_without_credentials(
     [member] = table["credentials"]
     assert member["api_url"] == "https://api.you.com/mcp/free"
     assert "api_key_env" not in member
-    assert table["search"] == table["contents"] == [{"enabled": True}]
+    assert table["instances"] == [
+        {"name": "search", "interface": "web", "endpoint": "search", "enabled": True},
+        {"name": "contents", "interface": "fetch", "endpoint": "contents", "enabled": True},
+    ]
 
     template = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
     start = template.index("[providers.youcom]\n")
     end = template.index("\n[providers.", start + 1)
-    path = tmp_path / "config.toml"
+    paths = RuntimePaths.from_home(tmp_path)
+    path = paths.config_file
+    path.parent.mkdir(parents=True)
     path.write_text(template[:start] + blocks[0] + template[end:], encoding="utf-8")
     data = load_toml(path)
     environment = _stub_environment(data)
@@ -2439,6 +2654,7 @@ async def test_documented_youcom_mcp_example_builds_without_credentials(
     else:
         environment.pop("YDC_API_KEY", None)
     resolved = resolve_instances(data, builtin_definitions(), environment)
+    assert (await run_doctor(paths, environ=environment)).exit_code == 0
     configured = _configured(resolved, "youcom")
     assert configured.name == "youcom"
     [credential] = configured.credentials
@@ -2496,7 +2712,8 @@ def test_zenrows_decodo_usage_documents_opt_in_and_manual_migration(
         "credentials",
         "credential_strategy",
         "use_proxy",
-        "[[providers.zenrows.scrape]]",
+        "[[providers.zenrows.instances]]",
+        'endpoint = "scrape"',
         "`search` and `scrape`",
         "--providers",
         "restart",
@@ -2541,7 +2758,9 @@ def test_readme_dblp_policies_match_template() -> None:
     ]
     source = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
     assert identified == tomllib.loads(source)["providers"]["dblp"]
-    assert anonymous["search_publ"] == [{"enabled": True}]
+    assert anonymous["instances"] == [
+        {"name": "search_publ", "interface": "academic", "endpoint": "search_publ", "enabled": True}
+    ]
     [credential] = anonymous["credentials"]
     assert credential == {
         "api_url": identified["credentials"][0]["api_url"],
@@ -2598,14 +2817,14 @@ async def test_open_websearch_example_engine_options(tmp_path: Path, case: str) 
     assert isinstance(table, dict)
     engines = _V9_ENGINES
     assert "engines" not in table
-    assert "extra_body" not in table["search"][0]
+    assert "extra_body" not in table["instances"][0]
     assert len(engines) == len(set(engines))
-    assert table["search"][0]["enabled"] is False and table["fetch_web"][0]["enabled"] is False
+    assert table["instances"][0]["enabled"] is False and table["instances"][1]["enabled"] is False
     if case != "fresh":
-        table["search"][0]["extra_body"] = {"engines": engines.copy()}
+        table["instances"][0]["extra_body"] = {"engines": engines.copy()}
     if case == "pinned-50":
-        table["search"][0]["extra_body"]["limit"] = 50
-    table["search"][0]["enabled"] = True
+        table["instances"][0]["extra_body"]["limit"] = 50
+    table["instances"][0]["enabled"] = True
     data["providers"] = {"open_websearch": table, "openai_main": web["openai_main"]}
     resolved = resolve_instances(data, builtin_definitions(), _stub_environment(data))
     requests: list[httpx.Request] = []

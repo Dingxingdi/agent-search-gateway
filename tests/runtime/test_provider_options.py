@@ -48,11 +48,11 @@ def _config() -> dict[str, object]:
         "providers": {
             "llm": {
                 "type": "llm",
-                "protocol": "openai",
-                "api_endpoint": "chat_completions",
                 "credentials": [{"api_url": "https://llm.test", "api_key_env": "LLM"}],
                 "instances": [
                     {
+                        "protocol": "openai",
+                        "endpoint": "chat_completions",
                         "name": "processor",
                         "interface": "processing",
                         "enabled": True,
@@ -73,8 +73,22 @@ async def test_tavily_defaults_reach_pool_but_never_factory_kwargs(tmp_path: Pat
     assert isinstance(providers, dict)
     raw["providers"] = {
         "tavily": {
-            "search": [{"enabled": True, "extra_body": {"include_domains": domains}}],
-            "extract": [{"enabled": True, "extra_body": {"extract_depth": "advanced"}}],
+            "instances": [
+                {
+                    "name": "search",
+                    "interface": "web",
+                    "endpoint": "search",
+                    "enabled": True,
+                    "extra_body": {"include_domains": domains},
+                },
+                {
+                    "name": "extract",
+                    "interface": "fetch",
+                    "endpoint": "extract",
+                    "enabled": True,
+                    "extra_body": {"extract_depth": "advanced"},
+                },
+            ],
             "credential_strategy": "fill_first",
             "credentials": [
                 {"api_url": "https://a.test", "api_key_env": "A"},
@@ -137,7 +151,9 @@ async def test_endpoint_purpose_and_deepseek_primary_limit_are_independent(tmp_p
     assert isinstance(providers, dict)
     raw["providers"] = {
         "tinyfish": {
-            "search": [{"enabled": True}],
+            "instances": [
+                {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+            ],
             "credentials": [
                 {
                     "api_key_env": key,
@@ -148,7 +164,9 @@ async def test_endpoint_purpose_and_deepseek_primary_limit_are_independent(tmp_p
             ],
         },
         "deepseek": {
-            "search": [{"enabled": True}],
+            "instances": [
+                {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+            ],
             "credentials": [{"api_key_env": "d", "api_url": "https://d.test"}],
         },
         **providers,
@@ -206,8 +224,16 @@ async def test_preflight_checks_all_query_endpoints_before_reservation(tmp_path:
     assert isinstance(providers, dict)
     raw["providers"] = {
         "tinyfish": {
-            "search": [{"enabled": True}],
-            "fetch": [{"enabled": True, "extra_body": {"tenant": {"nested": True}}}],
+            "instances": [
+                {"name": "search", "interface": "web", "endpoint": "search", "enabled": True},
+                {
+                    "name": "fetch",
+                    "interface": "fetch",
+                    "endpoint": "fetch",
+                    "enabled": True,
+                    "extra_body": {"tenant": {"nested": True}},
+                },
+            ],
             "credentials": [
                 {
                     "api_key_env": key,
@@ -227,7 +253,14 @@ async def test_preflight_checks_all_query_endpoints_before_reservation(tmp_path:
     providers.update(
         {
             "semantic_scholar": {
-                "paper_search": [{"enabled": True}],
+                "instances": [
+                    {
+                        "name": "paper_search",
+                        "interface": "academic",
+                        "endpoint": "paper_search",
+                        "enabled": True,
+                    }
+                ],
                 "credentials": [{"api_url": "https://academic.test/root?group+name=alpha"}],
             }
         }
@@ -313,9 +346,9 @@ async def test_zenrows_validates_independent_endpoints_without_merging_queries(
     assert isinstance(providers, dict)
     raw["providers"] = {
         "zenrows": {
-            "scrape": [
-                {"name": "web", "interface": "web", "enabled": True},
-                {"name": "fetch", "interface": "fetch", "enabled": True},
+            "instances": [
+                {"endpoint": "scrape", "name": "web", "interface": "web", "enabled": True},
+                {"endpoint": "scrape", "name": "fetch", "interface": "fetch", "enabled": True},
             ],
             "credential_strategy": "fill_first",
             "credentials": [
@@ -497,10 +530,24 @@ async def test_runtime_keeps_web_transports_and_academic_defaults_separate(tmp_p
     assert isinstance(providers, dict)
     raw["providers"] = {
         "custom": {
-            "search": [{"enabled": True, "extra_body": {"limit": 4}}],
-            "reader": [{"enabled": True}],
+            "instances": [
+                {
+                    "name": "search",
+                    "interface": "web",
+                    "endpoint": "search",
+                    "enabled": True,
+                    "extra_body": {"limit": 4},
+                },
+                {"name": "reader", "interface": "fetch", "endpoint": "reader", "enabled": True},
+                {
+                    "name": "papers",
+                    "interface": "academic",
+                    "endpoint": "papers",
+                    "enabled": True,
+                    "extra_body": {"limit": 5, "format": "text"},
+                },
+            ],
             "credentials": [{"api_key_env": "KEY"}, {}],
-            "papers": [{"enabled": True, "extra_body": {"limit": 5, "format": "text"}}],
         },
         **providers,
     }

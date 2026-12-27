@@ -22,7 +22,7 @@ def _native_binding(provider: PooledWebProvider, order: int) -> BoundInstance:
         interface=interface,
         order=order,
         enabled=True,
-        path=f"providers.{provider.name}.{endpoint}[0]",
+        path=f"providers.{provider.name}.instances[0]",
         binding=EndpointBinding(
             FakeURLFetchProvider, policy, URLFetchCandidate, supports_url=provider.supports_url
         ),

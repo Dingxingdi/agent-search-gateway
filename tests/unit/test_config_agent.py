@@ -1,10 +1,12 @@
 """Agent configuration stays independent of LLM Search and Fetch pools."""
 
 import copy
+import tomllib
 
 import pytest
 
 from agent_search_gateway.config import AgentProviderConfig, ResolvedConfig, resolve_config
+from agent_search_gateway.config.declarations import ProviderDeclaration, parse_declarations
 from agent_search_gateway.contracts.execution import AgentInvocation
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
@@ -15,6 +17,108 @@ from tests.unit.test_config_llm import (
     _processing_invocations,
     _web_invocations,
 )
+
+
+@pytest.mark.parametrize(
+    ("source", "field", "target"),
+    [
+        ("[providers.antigravity.web]", "web", "[[providers.antigravity.instances]]"),
+        ("[providers.antigravity.model]", "model", "[[providers.antigravity.instances]]"),
+        (
+            '[[providers.antigravity.instances]]\ncommand = "PRIVATE"',
+            "instances[0].command",
+            "belongs in providers.antigravity",
+        ),
+    ],
+)
+def test_agent_removed_table_and_misplaced_process_setting(
+    source: str, field: str, target: str
+) -> None:
+    with pytest.raises(ConfigFailure) as caught:
+        parse_declarations(tomllib.loads(source), {})
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert f"providers.antigravity.{field}" in caught.value.message
+    assert target in caught.value.message
+    assert "PRIVATE" not in caught.value.message
+
+
+def test_named_agent_without_enabled_becomes_active() -> None:
+    data = tomllib.loads("""
+        [[providers.antigravity.instances]]
+        name = "general"
+        interface = "web"
+
+        [[providers.antigravity.instances]]
+        name = "off"
+        interface = "fetch"
+        enabled = false
+    """)
+    original = copy.deepcopy(data)
+    (provider,) = parse_declarations(data, {})
+    assert isinstance(provider, ProviderDeclaration)
+    assert provider.kind == "agent" and provider.active
+    general, off = provider.instances
+    assert general.enabled and general.invocation == AgentInvocation("antigravity", None)
+    assert not off.enabled and off.invocation is None
+    assert data == original
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("command", "agy --private"),
+        ("command", "/opt/agy;private"),
+        ("command", False),
+        ("timeout_seconds", 0),
+        ("max_concurrency", True),
+        ("pass_env", ["NAME=private"]),
+        ("type", "llm"),
+        ("credentials", []),
+        ("model", "private"),
+        ("harness", "private"),
+    ],
+)
+def test_agent_process_options_are_checked_without_active_instances(
+    field: str, value: object
+) -> None:
+    with pytest.raises(ConfigFailure) as caught:
+        parse_declarations({"providers": {"antigravity": {field: value}}}, {})
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert "providers.antigravity" in caught.value.message
+    if field != "type":
+        assert f"providers.antigravity.{field}" in caught.value.message
+    assert "private" not in caught.value.message
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("model", " --private"),
+        ("model", "m\nprivate"),
+        ("model", ""),
+        ("model", None),
+        ("model", False),
+        ("interface", "processing"),
+        ("interface", "resolve"),
+        ("interface", "private"),
+        ("protocol", "openai"),
+        ("endpoint", "responses"),
+        ("extra_body", {}),
+        ("command", "agy"),
+        ("timeout_seconds", 1),
+        ("pass_env", ["NAME"]),
+        ("max_concurrency", 1),
+        ("rate_limits", []),
+        ("min_interval_seconds", 1),
+    ],
+)
+def test_disabled_agent_validates_explicit_instance_fields(field: str, value: object) -> None:
+    row = {"name": "off", "interface": "web", "enabled": False, field: value}
+    with pytest.raises(ConfigFailure) as caught:
+        parse_declarations({"providers": {"antigravity": {"instances": [row]}}}, {})
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert f"providers.antigravity.instances[0].{field}" in caught.value.message
+    assert "private" not in caught.value.message
 
 
 @pytest.mark.parametrize(
@@ -35,11 +139,38 @@ from tests.unit.test_config_llm import (
     ],
 )
 def test_agent_instance_accepts_only_one_optional_safe_model(search: object, suffix: str) -> None:
+    if isinstance(search, dict):
+        search = {"name": "web", "interface": "web", **search}
     with pytest.raises(ConfigFailure) as caught:
         resolve_config(_agent_data(instances=[search]), {}, _environment())
     assert caught.value.code is ErrorCode.CONFIG_ERROR
     assert f"providers.antigravity.instances[0]{suffix}" in str(caught.value)
     assert "private-value" not in str(caught.value)
+
+
+def test_agent_declarations_bind_models_without_starting_a_process() -> None:
+    from unittest.mock import patch
+
+    table = {
+        "command": "/opt/Agent Tools/agy",
+        "timeout_seconds": 12,
+        "max_concurrency": 2,
+        "pass_env": ["ALLOWED"],
+        "instances": [
+            {"name": "papers", "interface": "academic"},
+            {"name": "pages", "interface": "fetch", "model": " pinned "},
+        ],
+    }
+    with patch("asyncio.create_subprocess_exec") as spawn, patch("subprocess.Popen") as popen:
+        (provider,) = parse_declarations({"providers": {"antigravity": table}}, {})
+        spawn.assert_not_called()
+        popen.assert_not_called()
+    assert provider.agent == AgentProviderConfig(
+        "antigravity", "antigravity", "/opt/Agent Tools/agy", 2, 12, ("ALLOWED",)
+    )
+    papers, pages = provider.instances
+    assert papers.invocation == AgentInvocation("antigravity")
+    assert pages.invocation == AgentInvocation("antigravity", " pinned ")
 
 
 def test_agent_instances_bind_optional_models_to_one_process_policy() -> None:
@@ -51,10 +182,10 @@ def test_agent_instances_bind_optional_models_to_one_process_policy() -> None:
         "pass_env": ["ALLOWED"],
         "max_concurrency": 2,
         "instances": [
-            {"enabled": True},
-            {"enabled": True, "model": "same", "interface": "academic"},
-            {"enabled": True, "model": "same", "interface": "fetch"},
-            {"enabled": True, "model": "same", "name": "another"},
+            {"name": "web", "interface": "web", "enabled": True},
+            {"name": "academic", "enabled": True, "model": "same", "interface": "academic"},
+            {"name": "fetch", "enabled": True, "model": "same", "interface": "fetch"},
+            {"interface": "web", "enabled": True, "model": "same", "name": "another"},
         ],
     }
     (provider,) = declare({"providers": {"antigravity": table}})
@@ -76,12 +207,51 @@ def test_agent_instances_bind_optional_models_to_one_process_policy() -> None:
 @pytest.mark.parametrize(
     ("table", "path"),
     [
-        ({"instances": [{"model": " --private"}]}, "instances[0].model"),
-        ({"instances": [{"model": "unsafe\x00private"}]}, "instances[0].model"),
-        ({"instances": [{"extra_body": {}}]}, "instances[0].extra_body"),
-        ({"instances": [{"interface": "processing"}]}, "instances[0].interface"),
-        ({"instances": [{"interface": "resolve"}]}, "instances[0].interface"),
-        ({"instances": [{"command": "agy"}]}, "instances[0].command"),
+        (
+            {
+                "instances": [
+                    {"name": "web", "interface": "web", "enabled": False, "model": " --private"}
+                ]
+            },
+            "instances[0].model",
+        ),
+        (
+            {
+                "instances": [
+                    {
+                        "name": "web",
+                        "interface": "web",
+                        "enabled": False,
+                        "model": "unsafe\x00private",
+                    }
+                ]
+            },
+            "instances[0].model",
+        ),
+        (
+            {
+                "instances": [
+                    {"name": "web", "interface": "web", "enabled": False, "extra_body": {}}
+                ]
+            },
+            "instances[0].extra_body",
+        ),
+        (
+            {"instances": [{"name": "web", "enabled": False, "interface": "processing"}]},
+            "instances[0].interface",
+        ),
+        (
+            {"instances": [{"name": "web", "enabled": False, "interface": "resolve"}]},
+            "instances[0].interface",
+        ),
+        (
+            {
+                "instances": [
+                    {"name": "web", "interface": "web", "enabled": False, "command": "agy"}
+                ]
+            },
+            "instances[0].command",
+        ),
         ({"command": "agy --private"}, "command"),
         ({"command": "/opt/agy\x85private"}, "command"),
         ({"pass_env": ["GOOD", "NAME=private"]}, "pass_env"),
@@ -104,7 +274,10 @@ def test_agent_instance_configuration_checks_disabled_fields(
 
 def test_agent_interfaces_use_only_the_builtin_harness() -> None:
     data = _agent_data(
-        instances=[{"enabled": True, "model": " m "}, {"interface": "academic", "enabled": True}]
+        instances=[
+            {"name": "web", "interface": "web", "enabled": True, "model": " m "},
+            {"name": "academic", "interface": "academic", "enabled": True},
+        ]
     )
     provider = resolve_config(data, {}, _environment()).providers[-1]
     web, academic = provider.instances
@@ -116,7 +289,10 @@ def test_agent_interfaces_use_only_the_builtin_harness() -> None:
     for enabled in (True, False):
         with pytest.raises(ConfigFailure, match="providers.antigravity.harness"):
             resolve_config(
-                _agent_data(harness="unknown", instances=[{"enabled": enabled}]),
+                _agent_data(
+                    harness="unknown",
+                    instances=[{"name": "web", "interface": "web", "enabled": enabled}],
+                ),
                 {},
                 _environment(),
             )
@@ -131,8 +307,8 @@ def _agent(config: ResolvedConfig) -> AgentProviderConfig:
 def test_resolve_config_builds_independent_agent_invocations() -> None:
     data = _agent_data(
         instances=[
-            {"enabled": True},
-            {"interface": "academic", "enabled": True, "model": " pinned "},
+            {"name": "web", "interface": "web", "enabled": True},
+            {"name": "academic", "interface": "academic", "enabled": True, "model": " pinned "},
         ],
         command="/opt/Agent Tools/agy",
         max_concurrency=2,
@@ -176,7 +352,9 @@ def test_search_namespaces_are_independently_optional(
     if agent_enabled:
         tables = data["providers"]
         assert isinstance(tables, dict)
-        tables["antigravity"] = {"instances": [{"enabled": True}]}
+        tables["antigravity"] = {
+            "instances": [{"name": "web", "interface": "web", "enabled": True}]
+        }
     resolved = resolve_config(data, {}, _environment())
     assert (
         any(
@@ -199,7 +377,7 @@ def test_search_namespaces_are_independently_optional(
 
 
 def test_agent_config_without_search_is_inactive() -> None:
-    data = _agent_data(instances=[{}])
+    data = _agent_data(instances=[{"name": "web", "interface": "web", "enabled": False}])
     resolved = resolve_config(data, {}, _environment())
     provider = resolved.providers[-1]
     assert provider.name == "antigravity"
@@ -212,7 +390,10 @@ def _agent_data(**provider_values: object) -> dict[str, object]:
     data = _config()
     tables = data["providers"]
     assert isinstance(tables, dict)
-    tables["antigravity"] = {"instances": [{"enabled": True}], **provider_values}
+    tables["antigravity"] = {
+        "instances": [{"name": "web", "interface": "web", "enabled": True}],
+        **provider_values,
+    }
     return data
 
 
@@ -283,7 +464,7 @@ def test_agent_legacy_default_max_concurrency_is_rejected(level: str) -> None:
     else:
         group["antigravity"] = {
             "default_max_concurrency": 1,
-            "instances": [{"enabled": level == "alias"}],
+            "instances": [{"name": "web", "interface": "web", "enabled": level == "alias"}],
         }
         path = "providers.antigravity.default_max_concurrency"
     with pytest.raises(ConfigFailure) as caught:
@@ -311,7 +492,10 @@ def test_agent_rejects_http_credentials_and_credential_strategy(key: str, refere
     data = _agent_data()
     group = data["providers"]
     assert isinstance(group, dict)
-    group["antigravity"] = {"instances": [{"enabled": referenced}], key: "private-auth-value"}
+    group["antigravity"] = {
+        "instances": [{"name": "web", "interface": "web", "enabled": referenced}],
+        key: "private-auth-value",
+    }
     with pytest.raises(ConfigFailure) as caught:
         resolve_config(data, {}, _environment())
     assert f"providers.antigravity.{key}" in str(caught.value)
@@ -330,7 +514,11 @@ def test_agent_invalid_explicit_limits_report_alias_field_path(
 
 
 def test_agent_legacy_default_is_rejected_in_search_instances() -> None:
-    data = _agent_data(instances=[{"default_max_concurrency": 1}])
+    data = _agent_data(
+        instances=[
+            {"name": "web", "interface": "web", "enabled": False, "default_max_concurrency": 1}
+        ]
+    )
     path = "providers.antigravity.instances[0].default_max_concurrency"
     with pytest.raises(ConfigFailure) as caught:
         resolve_config(data, {}, _environment())
@@ -407,6 +595,8 @@ def test_agent_config_rejects_invalid_provider_fields(key: str, value: object) -
 )
 def test_agent_config_rejects_invalid_invocation(entry: object) -> None:
 
+    if isinstance(entry, dict):
+        entry = {"name": "web", "interface": "web", **entry}
     data = _agent_data(instances=[entry])
     with pytest.raises(ConfigFailure) as caught:
         resolve_config(data, {}, _environment())

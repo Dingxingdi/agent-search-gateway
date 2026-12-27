@@ -14,9 +14,9 @@ import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation, PreparedLLMClient
+from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation
 from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest
-from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.pool import CredentialMember
 from agent_search_gateway.credentials.rate_limit import (
     RateGate,
     ResolvedRatePolicy,
@@ -28,11 +28,11 @@ from agent_search_gateway.llm.prompts import focus_summary_messages
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.llm.common import ProtocolLLMClient
-from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.search.plan import LLMCall, prepare_plan
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.support.controlled import ControlledProvider, ManualClock
+from tests.support.llm_stages import single_pair_client
 from tests.support.logging import structured_test_logger
 from tests.support.native_config import resolve_with_postprocessor
 from tests.support.response_decoding import wire_decode_counts
@@ -55,10 +55,16 @@ async def native_web_call(
     """Resolve and plan one named web instance with a recording transport."""
     provider = {
         "type": "llm",
-        "protocol": protocol,
-        "api_endpoint": endpoint,
         "instances": [
-            {"name": "lookup", "enabled": True, "model": "m", "extra_body": dict(options)}
+            {
+                "interface": "web",
+                "protocol": protocol,
+                "endpoint": endpoint,
+                "name": "lookup",
+                "enabled": True,
+                "model": "m",
+                "extra_body": dict(options),
+            }
         ],
         "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_TOKEN"}],
     }
@@ -218,10 +224,7 @@ class NativeContract:
         async with self.client(
             respond, attempts=2, logger=logger, rate=rate, sleep=sleep, monotonic=clock.monotonic
         ) as physical:
-            pool = CredentialPool[PreparedLLMClient](
-                "llm", "proxy", [CredentialMember(physical, rate=rate)]
-            )
-            client = PooledLLMClient(pool, physical.prepare_request)
+            client = single_pair_client("proxy", [CredentialMember(physical, rate=rate)])
             if first_status == 401:
                 with pytest.raises(HttpStatusFailure) as caught:
                     await client.complete_text(invocation, messages)
@@ -282,13 +285,9 @@ class NativeContract:
             self.client(respond, attempts=2) as first,
             self.client(respond, attempts=2, secret=SecretValue("backup")) as second,
         ):
-            pool = CredentialPool[PreparedLLMClient](
-                "llm",
-                "proxy",
-                [CredentialMember(first), CredentialMember(second)],
-                strategy="fill_first",
+            provider = single_pair_client(
+                "proxy", [CredentialMember(first), CredentialMember(second)], strategy="fill_first"
             )
-            provider = PooledLLMClient(pool, first.prepare_request)
             result = await provider.complete_text(
                 LLMInvocation("proxy", "m", self.options), [{"role": "user", "content": "q"}]
             )
@@ -335,10 +334,7 @@ class NativeContract:
             return httpx.Response(503) if scope == "http" else httpx.Response(200, json={})
 
         async with self.client(respond, attempts=2, rate=rate, sleep=sleep) as physical:
-            pool = CredentialPool[PreparedLLMClient](
-                "llm", "proxy", [CredentialMember(physical, capacity, rate)]
-            )
-            client = PooledLLMClient(pool, physical.prepare_request)
+            client = single_pair_client("proxy", [CredentialMember(physical, capacity, rate)])
             async with asyncio.timeout(2), asyncio.TaskGroup() as group:
                 task = group.create_task(
                     client.complete_text(

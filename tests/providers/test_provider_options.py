@@ -106,7 +106,14 @@ def test_youcom_validate_declared_options_and_free_transport_controls(operation:
     endpoint = case_key[1]
     policy = _policy(case_key)
     marker = {"future": {"name": "ordinary sibling", "id": 2}}
-    table: dict[str, object] = {endpoint: [{"extra_body": marker}]}
+    row: dict[str, object] = {
+        "name": endpoint,
+        "endpoint": endpoint,
+        "interface": case_key[2],
+        "enabled": False,
+        "extra_body": marker,
+    }
+    table: dict[str, object] = {"instances": [row]}
     raw = {"providers": {"youcom": table}}
     [disabled, _] = resolve_with_postprocessor(raw, {}).providers
     assert disabled.credentials == ()
@@ -128,19 +135,25 @@ def test_youcom_validate_declared_options_and_free_transport_controls(operation:
         "X-API-Key",
     ):
         fields = {key: _REFLECTION}
-        table[endpoint] = [{"extra_body": fields}]
-        with pytest.raises(ConfigFailure, match=rf"youcom\.{endpoint}\[0\]\.extra_body") as config:
+        row["extra_body"] = fields
+        with pytest.raises(ConfigFailure, match=r"youcom\.instances\[0\]\.extra_body") as config:
             resolve_with_postprocessor(raw, {})
         with pytest.raises(provider_options.OptionError) as request:
             provider_options.prepare_options(policy, {}, fields)
         assert _REFLECTION not in str(config.value) + str(request.value)
 
     table.update(
-        search=[{"enabled": True}],
-        contents=[{"enabled": True}],
+        instances=[
+            row,
+            {
+                "name": "other",
+                "endpoint": "contents" if operation == "search" else "search",
+                "interface": "fetch" if operation == "search" else "web",
+            },
+        ],
         credentials=[{"api_key_env": "PAID"}, {"api_url": _YOU_FREE}],
     )
-    table[endpoint] = [{"enabled": True, "extra_body": marker}]
+    row.update(enabled=True, extra_body=marker)
     env = {"PAID": "PRIVATE_AUTH"}
     with patch.object(youcom, "_use_free_mcp", wraps=youcom._use_free_mcp) as classify:
         [mixed, _] = resolve_with_postprocessor(raw, env).providers
@@ -160,8 +173,8 @@ def test_youcom_validate_declared_options_and_free_transport_controls(operation:
         "io.modelcontextprotocol/clientInfo",
         "io.modelcontextprotocol/protocolVersion",
     ):
-        table[endpoint] = [{"enabled": True, "extra_body": {key: _REFLECTION}}]
-        with pytest.raises(ConfigFailure, match=rf"youcom\.{endpoint}\[0\]\.extra_body") as config:
+        row["extra_body"] = {key: _REFLECTION}
+        with pytest.raises(ConfigFailure, match=r"youcom\.instances\[0\]\.extra_body") as config:
             resolve_with_postprocessor(raw, env)
         assert _REFLECTION not in str(config.value)
 
@@ -209,11 +222,21 @@ async def test_youcom_member_fallback_preserves_arguments_and_rpc_metadata(
     raw = {
         "providers": {
             "youcom": {
-                "search": [
-                    {"enabled": True, "extra_body": configured if operation == "search" else {}}
-                ],
-                "contents": [
-                    {"enabled": True, "extra_body": configured if operation == "fetch" else {}}
+                "instances": [
+                    {
+                        "name": "search",
+                        "interface": "web",
+                        "endpoint": "search",
+                        "enabled": True,
+                        "extra_body": configured if operation == "search" else {},
+                    },
+                    {
+                        "name": "contents",
+                        "interface": "fetch",
+                        "endpoint": "contents",
+                        "enabled": True,
+                        "extra_body": configured if operation == "fetch" else {},
+                    },
                 ],
                 "credential_strategy": "fill_first",
                 "credentials": credentials,
@@ -1033,10 +1056,20 @@ def test_scrapingant_options_cannot_enable_search() -> None:
     assert _interfaces("scrapingant") == {"fetch"}
     data = {
         "providers": {
-            "scrapingant": {"markdown": [{"interface": "web", "extra_body": {"country": "us"}}]}
+            "scrapingant": {
+                "instances": [
+                    {
+                        "name": "markdown",
+                        "endpoint": "markdown",
+                        "enabled": False,
+                        "interface": "web",
+                        "extra_body": {"country": "us"},
+                    }
+                ]
+            }
         }
     }
-    with pytest.raises(ConfigFailure, match=r"scrapingant\.markdown\[0\]\.interface"):
+    with pytest.raises(ConfigFailure, match=r"scrapingant\.instances\[0\]\.interface"):
         resolve_with_postprocessor(data, {})
 
 
@@ -1067,12 +1100,14 @@ def test_zenrows_manual_controls_conflict_by_presence(
     interface = "web" if operation == "search" else "fetch"
     rows: list[dict[str, object]] = [
         {
+            "endpoint": "scrape",
             "name": "web",
             "interface": "web",
             "enabled": True,
             "extra_body": auto if interface == "web" else manual,
         },
         {
+            "endpoint": "scrape",
             "name": "fetch",
             "interface": "fetch",
             "enabled": True,
@@ -1080,7 +1115,7 @@ def test_zenrows_manual_controls_conflict_by_presence(
         },
     ]
     table = {
-        "scrape": rows,
+        "instances": rows,
         "credentials": [{"api_key_env": "ZEN", "api_url": "https://zen.test"}],
     }
     raw = {"providers": {"zenrows": table}}
@@ -1088,7 +1123,7 @@ def test_zenrows_manual_controls_conflict_by_presence(
     assert [item.defaults for item in provider.instances] == [row["extra_body"] for row in rows]
     index = 0 if interface == "web" else 1
     rows[index]["extra_body"] = both
-    with pytest.raises(ConfigFailure, match=rf"zenrows\.scrape\[{index}\]\.extra_body"):
+    with pytest.raises(ConfigFailure, match=rf"zenrows\.instances\[{index}\]\.extra_body"):
         resolve_with_postprocessor(raw, {"ZEN": "test"})
 
 
@@ -1447,7 +1482,18 @@ def test_invalid_search_branch_is_rejected_before_dispatch(provider: str) -> Non
             resolve_with_postprocessor(
                 {
                     "providers": {
-                        provider: {name: [{"extra_body": value}] for name, value in row.items()}
+                        provider: {
+                            "instances": [
+                                {
+                                    "name": name,
+                                    "endpoint": name,
+                                    "interface": "web",
+                                    "enabled": False,
+                                    "extra_body": value,
+                                }
+                                for name, value in row.items()
+                            ]
+                        }
                     }
                 },
                 {},
@@ -1478,9 +1524,24 @@ def test_invalid_search_branch_is_rejected_before_dispatch(provider: str) -> Non
         for fields in bad:
             with pytest.raises(provider_options.OptionError):
                 gateway.prepare_options("search", fields)
-            with pytest.raises(ConfigFailure, match=rf"{branch}\[0\]\.extra_body"):
+            with pytest.raises(ConfigFailure, match=r"instances\[0\]\.extra_body"):
                 resolve_with_postprocessor(
-                    {"providers": {provider: {branch: [{"extra_body": fields}]}}}, {}
+                    {
+                        "providers": {
+                            provider: {
+                                "instances": [
+                                    {
+                                        "name": branch,
+                                        "endpoint": branch,
+                                        "interface": "web",
+                                        "enabled": False,
+                                        "extra_body": fields,
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                    {},
                 )
     assert not http.requests
 
@@ -1590,8 +1651,16 @@ async def test_cancelling_private_search_waits_for_both_branch_finalizers(
             "providers": {
                 provider: {
                     "credentials": [{"api_key_env": "KEY"}],
-                    first: [{"enabled": True, "extra_body": {"marker": _REFLECTION}}],
-                    second: [{"enabled": True}],
+                    "instances": [
+                        {
+                            "name": first,
+                            "endpoint": first,
+                            "interface": "web",
+                            "enabled": True,
+                            "extra_body": {"marker": _REFLECTION},
+                        },
+                        {"name": second, "interface": "web", "endpoint": second, "enabled": True},
+                    ],
                 }
             }
         },
@@ -1683,8 +1752,18 @@ def test_operation_cases_equal_registered_capabilities() -> None:
         for endpoint, target in definition.endpoints.items():
             assert all(binding.policy is not None for binding in target.bindings.values())
             for unsupported in {"web", "academic", "fetch", "resolve"} - target.bindings.keys():
-                table = {endpoint: [{"interface": unsupported, "extra_body": {}}]}
-                with pytest.raises(ConfigFailure, match=rf"{name}\.{endpoint}\[0\]\.interface"):
+                table = {
+                    "instances": [
+                        {
+                            "name": endpoint,
+                            "endpoint": endpoint,
+                            "enabled": False,
+                            "interface": unsupported,
+                            "extra_body": {},
+                        }
+                    ]
+                }
+                with pytest.raises(ConfigFailure, match=rf"{name}\.instances\[0\]\.interface"):
                     resolve_with_postprocessor({"providers": {name: table}}, {})
     you = registry["youcom"]
     classify = you.transport_kind

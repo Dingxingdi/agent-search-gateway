@@ -311,29 +311,35 @@ class _Probe:
         return len(pairs)
 
 
+class _MissingPrerequisite(_Rejected):
+    """No configured account is available for the opt-in probe."""
+
+
 def _resolved(stage: str, source: Mapping[str, object], env: Mapping[str, str]) -> ResolvedConfig:
     """Copy only one member. Normal resolution merges shared zones and its overrides."""
-    web = source.get("providers")
-    provider = web.get("brightdata") if isinstance(web, dict) else None
+    providers = source.get("providers", {})
+    if not isinstance(providers, dict):
+        raise _Rejected("invalid_configuration")
+    if "brightdata" not in providers:
+        raise _MissingPrerequisite("missing_configuration")
+    provider = providers["brightdata"]
     if not isinstance(provider, dict) or not isinstance(provider.get("credentials"), list):
-        raise _Rejected("missing_configuration")
+        raise _Rejected("invalid_configuration")
     for member in provider["credentials"]:
         if not isinstance(member, dict):
-            continue
+            raise _Rejected("invalid_configuration")
         ref = member.get("api_key_env")
-        if not isinstance(ref, str) or not env.get(ref, "").strip():
-            continue
+        if not isinstance(ref, str) or not ref.strip():
+            raise _Rejected("invalid_configuration")
         effective = {**provider, **member}
-        zones = [effective.get(name) for name in ("search_zone", "fetch_zone")]
-        if all(
-            isinstance(zone, str)
-            and zone.strip()
-            and zone not in {"example_serp_zone", "example_unlocker_zone"}
-            for zone in zones
-        ):
+        zones = [effective.get(name, "") for name in ("search_zone", "fetch_zone")]
+        if not all(isinstance(zone, str) for zone in zones):
+            raise _Rejected("invalid_configuration")
+        placeholders = {"", "example_serp_zone", "example_unlocker_zone"}
+        if all(zone.strip() not in placeholders for zone in zones) and env.get(ref, "").strip():
             break
     else:
-        raise _Rejected("missing_key_or_zones")
+        raise _MissingPrerequisite("missing_key_or_zones")
 
     # Only account-specific settings come from the selected user member.
     # Never forward this credential to an arbitrary endpoint from a local file.
@@ -461,6 +467,7 @@ async def _run_case(
     report = {
         "provider": "brightdata",
         **asdict(probe),
+        "endpoint": _ENDPOINT.removeprefix(_BASE) if probe.endpoint == _ENDPOINT else None,
         "gateway": gateway,
         "accepted": accepted,
         "cleanup": cleanup,
@@ -481,8 +488,12 @@ def _verify_live(report: dict[str, Any]) -> None:
 async def _live(stage: str, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.CRITICAL + 1)
     try:
-        source = load_toml(RuntimePaths.default().config_file)
-        config = _resolved(stage, source, os.environ)
+        path = RuntimePaths.default().config_file
+        if not path.exists():
+            pytest.skip(f"brightdata {stage} missing_configuration (zero attempts)")
+        config = _resolved(stage, load_toml(path), os.environ)
+    except _MissingPrerequisite as error:
+        pytest.skip(f"brightdata {stage} {error} (zero attempts)")
     except _Rejected as error:
         pytest.fail(f"brightdata {stage} {error} (zero attempts)", pytrace=False)
     except Exception:

@@ -7,7 +7,6 @@ from ..contracts.instances import InstanceKey
 from ..contracts.options import OptionError, PreparedOptions, prepare_options
 from ..contracts.requests import FetchOverrides
 from ..errors import ErrorCode, InputFailure
-from ..providers.llm.options import llm_policy
 from ..providers.native.pooled import PooledWebProvider
 from ..url_normalization import NormalizedURL
 
@@ -36,16 +35,16 @@ def _prepare_instance(
             if row.extra_body is not None or entry is not None:
                 raise OptionError("Unsupported fetch options")
             return None
+        if body and local:
+            # Check the provider-wide request against this endpoint and every
+            # transport before the instance can replace an invalid field.
+            target.prepare_options("fetch", body, target=url)
         return target.prepare_options("fetch", body, target=url, instance_override=local)
 
-    if bound.protocol is None or bound.api_endpoint is None:
-        raise RuntimeError("Missing LLM protocol pair")
-    return prepare_options(
-        llm_policy(bound.protocol, bound.api_endpoint),
-        bound.resolved.defaults,
-        body,
-        instance_override=local,
-    )
+    policy = bound.resolved.policy
+    if policy is None:
+        raise RuntimeError("Missing LLM option policy")
+    return prepare_options(policy, bound.resolved.defaults, body, instance_override=local)
 
 
 class FetchPreflight:

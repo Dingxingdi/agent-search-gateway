@@ -20,7 +20,10 @@ from tests.acceptance.test_gateway_workflows import (
     _running_daemon,
     _successful_path,
 )
-from tests.acceptance.test_search_cost_arxiv_proxy_cli import native_case, processing_instances
+from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
+    processing_instances,
+    web_fetch_instances,
+)
 
 _NAMES = ("nimble", "context_dev", "valyu")
 _URL = "https://article.test/story"
@@ -63,6 +66,15 @@ def _member(name: str) -> dict[str, str]:
     return {"api_key_env": "TEST_WEB", "api_url": f"https://{name.replace('_', '-')}.test"}
 
 
+def _instances(name: str, *, fetch: bool = True) -> list[dict[str, object]]:
+    endpoints = {
+        "nimble": ("search", "extract"),
+        "valyu": ("search", "contents"),
+        "context_dev": ("web_search", "web_scrape"),
+    }
+    return web_fetch_instances(*endpoints[name], fetch=fetch)
+
+
 @asynccontextmanager
 async def _gateway(
     tmp_path: Path,
@@ -74,11 +86,9 @@ async def _gateway(
     paths = RuntimePaths.from_home(tmp_path)
     config: dict[str, object] = {
         "providers": {
-            **{n: native_case(n, v) for n, v in web.items() if isinstance(v, dict)},
+            **web,
             "primary": {
                 "type": "llm",
-                "protocol": "openai",
-                "api_endpoint": "chat_completions",
                 "credentials": [
                     {"api_key_env": "TEST_LLM", "api_url": "https://primary.example.test"}
                 ],
@@ -143,15 +153,16 @@ async def test_doctor_checks_rest_credentials_without_network(
     data["providers"] = {
         **providers,
         **{
-            n: native_case(
-                n,
-                {
-                    "web": {"enabled": True},
-                    "fetch": {"enabled": True},
-                    **({"academic": {"enabled": True}} if n == "valyu" else {}),
-                    "credentials": [_member(n)],
-                },
-            )
+            n: {
+                "instances": [
+                    {"name": "web", "endpoint": "search", "interface": "web"},
+                    {"name": "academic", "endpoint": "search", "interface": "academic"},
+                    {"name": "fetch", "endpoint": "contents", "interface": "fetch"},
+                ]
+                if n == "valyu"
+                else _instances(n),
+                "credentials": [_member(n)],
+            }
             for n in _NAMES
         },
     }
@@ -174,9 +185,9 @@ async def test_doctor_checks_rest_credentials_without_network(
         messages = [check.message for check in report.checks]
         assert messages.count("providers.valyu.credentials[0]: configuration valid") == 1
         assert {
-            "providers.valyu.search[0]: interface=web",
-            "providers.valyu.search[1]: interface=academic",
-            "providers.valyu.contents[0]: interface=fetch",
+            "providers.valyu.instances[0]: interface=web",
+            "providers.valyu.instances[1]: interface=academic",
+            "providers.valyu.instances[2]: interface=fetch",
         } <= set(messages)
 
 
@@ -203,8 +214,7 @@ async def test_selected_keyword_search_and_explicit_fetch(
 ) -> None:
     web: dict[str, object] = {
         n: {
-            "web": {"enabled": True},
-            "fetch": {"enabled": n == name},
+            "instances": _instances(n, fetch=n == name),
             "credentials": [_member(n)],
         }
         for n in _NAMES
@@ -274,9 +284,7 @@ async def test_selected_keyword_search_and_explicit_fetch(
 async def test_invalid_extraction_preserves_admitted_metadata(
     tmp_path: Path, name: str, invalid: str
 ) -> None:
-    web: dict[str, object] = {
-        name: {"web": {"enabled": True}, "fetch": {"enabled": True}, "credentials": [_member(name)]}
-    }
+    web: dict[str, object] = {name: {"instances": _instances(name), "credentials": [_member(name)]}}
 
     def respond(request: httpx.Request) -> httpx.Response:
         if request.url.path == _SEARCH[name][0]:
@@ -304,11 +312,23 @@ async def test_default_fanout_preserves_success_and_failure_contract(
     tmp_path: Path, family: str, outcome: str
 ) -> None:
     web: dict[str, object] = {
-        name: {"web": {"enabled": True}, "credentials": [_member(name)]}
+        name: {
+            "instances": [{"name": "web", "interface": "web", "endpoint": "search"}],
+            "credentials": [_member(name)],
+        }
         for name in ("valyu", "nimble")
     }
     academic: dict[str, object] = {
-        name: {"academic": {"enabled": True}, "credentials": [_member(name)]}
+        name: {
+            "instances": [
+                {
+                    "name": "academic",
+                    "interface": "academic",
+                    "endpoint": "search" if name == "valyu" else "search_works",
+                }
+            ],
+            "credentials": [_member(name)],
+        }
         for name in ("valyu", "core")
     }
     paper = family == "academic"
@@ -350,11 +370,18 @@ async def test_default_fanout_preserves_success_and_failure_contract(
 async def test_selected_paper_search_uses_only_academic_valyu(tmp_path: Path) -> None:
     providers: dict[str, object] = {
         "valyu": {
-            "web": {"enabled": True},
-            "academic": {"enabled": True},
+            "instances": [
+                {"name": "web", "interface": "web", "endpoint": "search"},
+                {"name": "academic", "interface": "academic", "endpoint": "search"},
+            ],
             "credentials": [_member("valyu")],
         },
-        "core": {"academic": {"enabled": True}, "credentials": [_member("core")]},
+        "core": {
+            "instances": [
+                {"name": "academic", "interface": "academic", "endpoint": "search_works"}
+            ],
+            "credentials": [_member("core")],
+        },
     }
     requests: list[httpx.Request] = []
 
@@ -407,11 +434,13 @@ async def test_selected_paper_search_uses_only_academic_valyu(tmp_path: Path) ->
 async def test_invalid_first_extraction_falls_back_and_cleans_raw_body(tmp_path: Path) -> None:
     web: dict[str, object] = {
         "valyu": {
-            "web": {"enabled": True},
-            "fetch": {"enabled": True},
+            "instances": _instances("valyu"),
             "credentials": [_member("valyu")],
         },
-        "tavily": {"fetch": {"enabled": True}, "credentials": [_member("tavily")]},
+        "tavily": {
+            "instances": [{"name": "fetch", "interface": "fetch", "endpoint": "extract"}],
+            "credentials": [_member("tavily")],
+        },
     }
     calls: list[str] = []
 

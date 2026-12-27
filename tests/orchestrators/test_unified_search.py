@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import tomllib
-from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -78,13 +78,20 @@ async def _instance_search(
     respond: Callable[[httpx.Request], Coroutine[None, None, httpx.Response]],
     *,
     provider: str = "tavily",
-    endpoints: Mapping[str, object] | None = None,
+    instances: list[dict[str, object]] | None = None,
 ) -> AsyncIterator[execution.SearchExecutor]:
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     data["retry"] = {"max_attempts": 1}
     if provider == "local":
         data["providers"]["local"]["instances"].extend(
-            {"name": name, "interface": interface, "enabled": True, "model": name}
+            {
+                "protocol": "openai",
+                "endpoint": "responses",
+                "name": name,
+                "interface": interface,
+                "enabled": True,
+                "model": name,
+            }
             for name, interface in (("papers", "academic"), ("pages", "web"))
         )
     else:
@@ -93,7 +100,8 @@ async def _instance_search(
             credentials["api_url"] = "https://search.test"
         data["providers"][provider] = {
             "credentials": [credentials],
-            **(endpoints or {"search": [{"enabled": True, "name": "fast"}]}),
+            "instances": instances
+            or [{"name": "fast", "interface": "web", "endpoint": "search", "enabled": True}],
         }
     config = resolve_instances(
         data, builtin_definitions(), {"POST_KEY": "post", "SEARCH_KEY": "synthetic"}
@@ -227,17 +235,23 @@ async def test_split_endpoints_send_only_selected_operations(
             return httpx.Response(200, json={"references": []})
         return httpx.Response(200, json={"card_result": {"cards": []}})
 
-    endpoints: dict[str, object] = {
-        name: [{"enabled": i in enabled}] for i, name in enumerate(names)
-    }
+    instances: list[dict[str, object]] = [
+        {
+            "name": name,
+            "endpoint": name,
+            "interface": "academic" if provider == "alphaxiv" else "web",
+            "enabled": i in enabled,
+        }
+        for i, name in enumerate(names)
+    ]
     if provider == "alphaxiv":
-        endpoints[first] = [{"enabled": 0 in enabled, "extra_body": {"difficulty": 5}}]
+        instances[0]["extra_body"] = {"difficulty": 5}
     fields: dict[str, object] = {"keywords": ["K"], "question": "Q"}
     if select_one:
         fields["providers"] = {provider: [{"instance": first}]}
     request = requests.parse_search_request(fields)
     async with _instance_search(
-        tmp_path, respond, provider=provider, endpoints=endpoints
+        tmp_path, respond, provider=provider, instances=instances
     ) as executor:
         if select_one and timeout:
             with pytest.raises(ExecutionFailure) as exc:
@@ -269,14 +283,12 @@ async def test_valyu_bad_papers_leave_the_web_batch_intact(
         results = [row] if kind == "web" else "invalid"
         return httpx.Response(200, json={"success": True, "results": results})
 
-    endpoints = {
-        "search": [
-            {"name": "general", "enabled": True},
-            {"name": "papers", "interface": "academic", "enabled": True},
-        ]
-    }
+    instances: list[dict[str, object]] = [
+        {"endpoint": "search", "interface": "web", "name": "general", "enabled": True},
+        {"endpoint": "search", "name": "papers", "interface": "academic", "enabled": True},
+    ]
     async with _instance_search(
-        tmp_path, respond, provider="valyu", endpoints=endpoints
+        tmp_path, respond, provider="valyu", instances=instances
     ) as executor:
         path = await executor.search(requests.SearchRequest(keywords=("K",)), request_id="cc000030")
     assert sorted(sent) == ["proprietary", "web"]
@@ -385,12 +397,23 @@ async def test_skipped_instance_keeps_its_position_without_a_terminal_event(
 ) -> None:
     caplog.set_level("DEBUG", logger=execution.__name__)
     alpha = AlphaXivRecorder()
-    endpoints = {
-        "discover_papers": [{"enabled": True, "extra_body": {"difficulty": 5}}],
-        "lookup_paper": [{"enabled": True}],
-    }
+    instances: list[dict[str, object]] = [
+        {
+            "name": "discover_papers",
+            "interface": "academic",
+            "endpoint": "discover_papers",
+            "enabled": True,
+            "extra_body": {"difficulty": 5},
+        },
+        {
+            "name": "lookup_paper",
+            "interface": "academic",
+            "endpoint": "lookup_paper",
+            "enabled": True,
+        },
+    ]
     async with _instance_search(
-        tmp_path, alpha, provider="alphaxiv", endpoints=endpoints
+        tmp_path, alpha, provider="alphaxiv", instances=instances
     ) as executor:
         await executor.search(requests.SearchRequest(keywords=("K",)), request_id="cc000034")
     assert alpha.tool_names == ["lookup_paper"]
@@ -439,13 +462,13 @@ async def test_generated_academic_uses_its_own_model_and_never_falls_back_to_web
         pooled = pooled_test_llm(client)
         coordinator = execution.SearchExecutor(
             search_view=search_view(
-                llm_instance(pooled, web, api_endpoint="chat_completions"),
+                llm_instance(pooled, web, endpoint="chat_completions"),
                 llm_instance(
                     pooled,
                     academic,
                     instance="papers",
                     interface="academic",
-                    api_endpoint="chat_completions",
+                    endpoint="chat_completions",
                 ),
             ),
             store=URLStore(),
@@ -1294,6 +1317,7 @@ async def test_input_incompatible_calls_have_private_safe_diagnostics(
             "ordinal": index,
             "position": 2 * group + index + int(not all_skipped),
             "reason": "input_incompatible",
+            **({"endpoint": "responses"} if provider == "llm" else {}),
         }
         for group, provider in enumerate(("llm", "agent"))
         for index in (0, 1)

@@ -794,7 +794,8 @@ async def test_probe_sends_once_and_closes(stage: _Stage) -> None:
 
 async def test_probe_checks_resolved_search_options() -> None:
     template = live_config.provider_template("deepseek")
-    template["search"][0]["extra_body"] = {"count": 5, "localization": "192.0.2.1"}
+    (search,) = (row for row in template["instances"] if row["name"] == "search")
+    search["extra_body"] = {"count": 5, "localization": "192.0.2.1"}
     transport = _MockTransport(lambda _: httpx.Response(200, json=_pair("search")))
     with patch.object(live_config, "provider_template", return_value=template):
         await _probe("search", _ENV, transport=transport)

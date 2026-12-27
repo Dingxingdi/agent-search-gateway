@@ -311,7 +311,7 @@ async def test_live_agent_large_input(monkeypatch: pytest.MonkeyPatch) -> None:
     agent, row = selected_template(InstanceKey("antigravity", "web"))
     command = shutil.which(agent["command"])
     if command is None:
-        pytest.skip("Configured Agent command is not installed")
+        pytest.skip("Configured Agent command is not installed (zero attempts)")
     obs = _Observation(
         "agent_large_input", "installed_session", cap=input_limit("agent_prompt_bytes")
     )

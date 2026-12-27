@@ -476,7 +476,16 @@ async def test_config_only_query_is_private_on_rejection_malformed_reply_and_suc
         httpx.MockTransport(respond),
         web=("brave",),
         web_options={
-            "brave": {"fetch": {"enabled": False}, "web": {"enabled": True, "extra_body": defaults}}
+            "brave": {
+                "instances": [
+                    {
+                        "name": "web",
+                        "endpoint": "web_search",
+                        "interface": "web",
+                        "extra_body": defaults,
+                    }
+                ]
+            }
         },
         environ={"TEST_KEY": _AUTH["FIRST"]},
     ) as runtime:
@@ -525,14 +534,28 @@ async def test_shutdown_cancels_private_backoff_follower_and_capacity_waiter(
         {
             "providers": {
                 "jina": {
-                    "reader": [{"enabled": True}],
+                    "instances": [
+                        {
+                            "name": "reader",
+                            "interface": "fetch",
+                            "endpoint": "reader",
+                            "enabled": True,
+                        }
+                    ],
                     "credentials": [{"api_url": "https://jina.test", "max_concurrency": 1}],
                 },
                 "chat": {
                     "type": "llm",
-                    "instances": [{"interface": "processing", "enabled": True, "model": "offline"}],
-                    "protocol": "openai",
-                    "api_endpoint": "chat_completions",
+                    "instances": [
+                        {
+                            "name": "processing",
+                            "protocol": "openai",
+                            "endpoint": "chat_completions",
+                            "interface": "processing",
+                            "enabled": True,
+                            "model": "offline",
+                        }
+                    ],
                     "credentials": [{"api_url": "https://llm.test", "api_key_env": "FIRST"}],
                 },
             },

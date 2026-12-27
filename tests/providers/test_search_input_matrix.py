@@ -73,6 +73,41 @@ def test_three_inputs_cover_each_native_search_binding_once() -> None:
     }
 
 
+@pytest.mark.parametrize("key", BINDING_KEYS, ids=lambda key: "-".join(key))
+def test_explicit_native_defaults_reject_protected_inputs(key: CaseKey) -> None:
+    from agent_search_gateway.errors import ConfigFailure
+    from tests.support.instance_config import native
+
+    name, endpoint, interface = key
+    case = CASES[key]
+    with pytest.raises(ConfigFailure, match=rf"providers\.{name}\.instances\[0\]\.extra_body"):
+        native(
+            name,
+            endpoint,
+            name="invalid",
+            interface=interface,
+            extra_body=case.required_defaults | case.protected,
+        )
+
+
+@pytest.mark.parametrize(
+    ("provider", "endpoint", "interface"),
+    [
+        ("valyu", "search", "fetch"),
+        ("brightdata", "request", "academic"),
+        ("zenrows", "scrape", "academic"),
+    ],
+)
+def test_shared_native_endpoint_rejects_unsupported_interface(
+    provider: str, endpoint: str, interface: str
+) -> None:
+    from agent_search_gateway.errors import ConfigFailure
+    from tests.support.instance_config import native
+
+    with pytest.raises(ConfigFailure, match=rf"providers\.{provider}\.instances\[0\]\.interface"):
+        native(provider, endpoint, name="invalid", interface=interface)
+
+
 async def _check_search(
     key: CaseKey,
     inputs: SearchInputs,

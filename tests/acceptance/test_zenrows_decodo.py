@@ -26,10 +26,21 @@ from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
     _chat_models,
     _completion,
     _gateway,
+    web_fetch_instances,
 )
 from tests.docs.test_installation_contract import mcp_request_examples
 
 _PROVIDERS = ("zenrows", "decodo")
+
+
+def _options(name: str, *, web: bool = True, fetch: bool = True) -> dict[str, object]:
+    return {
+        "instances": web_fetch_instances(
+            "scrape" if name == "zenrows" else "search", "scrape", web=web, fetch=fetch
+        )
+    }
+
+
 _TARGET = "https://article.test/page"
 _BODY = "# Article\n\nReadable native Markdown."
 _QUERY = "异步 C++ & x=50%?"
@@ -690,7 +701,7 @@ async def test_stage_enablement(
         (provider, "fetch"): httpx.Response(200, text=_BODY),
     }
     options: dict[str, dict[str, object]] = {
-        provider: {"web": {"enabled": enable_search}, "fetch": {"enabled": enable_fetch}}
+        provider: _options(provider, web=enable_search, fetch=enable_fetch)
     }
     async with _gateway(
         paths, _transport(calls, responses), web=(provider,), web_options=options
@@ -771,8 +782,8 @@ async def test_disabled_search_selection_does_not_dispatch_active_peer(
     calls: list[httpx.Request] = []
     responses = {(peer, "search"): _search_response(peer, [_result(peer)])}
     options: dict[str, dict[str, object]] = {
-        provider: {"web": {"enabled": False}, "fetch": {"enabled": True}},
-        peer: {"web": {"enabled": True}, "fetch": {"enabled": False}},
+        provider: _options(provider, web=False),
+        peer: _options(peer, fetch=False),
     }
     error = ErrorResponse(ErrorCode.BAD_REQUEST, "Search selector has no enabled match")
     async with _gateway(
@@ -874,8 +885,7 @@ async def test_explicit_search_then_fetch(paths: RuntimePaths, provider: str) ->
         (provider, "fetch"): httpx.Response(200, text=_BODY),
     }
     options: dict[str, dict[str, object]] = {
-        name: {"web": {"enabled": True}, "fetch": {"enabled": name == provider}}
-        for name in _PROVIDERS
+        name: _options(name, fetch=name == provider) for name in _PROVIDERS
     }
     async with _gateway(
         paths, _transport(calls, responses), web=_PROVIDERS, web_options=options
@@ -913,7 +923,7 @@ async def test_direct_fetch_cache_and_focus(
 ) -> None:
     calls: list[httpx.Request] = []
     responses = {(provider, "fetch"): httpx.Response(200, text=_BODY)}
-    options: dict[str, dict[str, object]] = {provider: {"web": {"enabled": False}}}
+    options = {provider: _options(provider, web=False)}
     async with _gateway(
         paths, _transport(calls, responses), web=(provider,), web_options=options
     ) as runtime:

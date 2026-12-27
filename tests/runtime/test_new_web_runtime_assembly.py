@@ -111,14 +111,38 @@ def _provider_config(name: str, **options: object) -> dict[str, object]:
     instances: dict[str, list[dict[str, object]]]
     if name == "baiduqianfan":
         assert not fetch
-        instances = {"web_search": [{"enabled": search}], "agentic_search": [{"enabled": search}]}
+        instances = {
+            "instances": [
+                {
+                    "name": "web_search",
+                    "interface": "web",
+                    "endpoint": "web_search",
+                    "enabled": search,
+                },
+                {
+                    "name": "agentic_search",
+                    "interface": "web",
+                    "endpoint": "agentic_search",
+                    "enabled": search,
+                },
+            ]
+        }
     elif name == "langsearch":
         assert not fetch
-        instances = {"web_search": [{"enabled": search}]}
+        instances = {
+            "instances": [
+                {
+                    "name": "web_search",
+                    "interface": "web",
+                    "endpoint": "web_search",
+                    "enabled": search,
+                }
+            ]
+        }
     else:
         instances = _instances(name, search, fetch)
     if "web_defaults" in options:
-        instances[_OPERATIONS[name][0]][0]["extra_body"] = options.pop("web_defaults")
+        instances["instances"][0]["extra_body"] = options.pop("web_defaults")
     return {**instances, "credentials": [credential], **options}
 
 
@@ -127,13 +151,18 @@ def _instances(
 ) -> dict[str, list[dict[str, object]]]:
     if name == "brightdata":
         return {
-            "request": [
-                {"interface": "web", "name": "find", "enabled": search},
-                {"interface": "fetch", "name": "read", "enabled": fetch},
+            "instances": [
+                {"endpoint": "request", "interface": "web", "name": "find", "enabled": search},
+                {"endpoint": "request", "interface": "fetch", "name": "read", "enabled": fetch},
             ]
         }
     find, read = _OPERATIONS[name]
-    return {find: [{"enabled": search}], read: [{"enabled": fetch}]}
+    return {
+        "instances": [
+            {"name": find, "endpoint": find, "interface": "web", "enabled": search},
+            {"name": read, "endpoint": read, "interface": "fetch", "enabled": fetch},
+        ]
+    }
 
 
 def _config(web: dict[str, object]) -> dict[str, object]:
@@ -461,11 +490,17 @@ async def test_engines_only_config_does_not_retain_request_limit(
         """
 [providers.open_websearch]
 credentials = [{max_concurrency = 7}]
-[[providers.open_websearch.fetch_web]]
+[[providers.open_websearch.instances]]
+name = "fetch_web"
+interface = "fetch"
+endpoint = "fetch_web"
 enabled = true
-[[providers.open_websearch.search]]
+[[providers.open_websearch.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
 enabled = true
-[providers.open_websearch.search.extra_body]
+[providers.open_websearch.instances.extra_body]
 engines = ["custom_z", "bing", "custom_z", " custom_a "]
 """
     )
@@ -516,7 +551,9 @@ async def test_invalid_engines_fail_before_client_creation(
         fetch=enabled,
         web_defaults={"engines": engines},
     )
-    with pytest.raises(ConfigFailure, match=r"providers\.open_websearch\.search\[0\]\.extra_body"):
+    with pytest.raises(
+        ConfigFailure, match=r"providers\.open_websearch\.instances\[0\]\.extra_body"
+    ):
         await _build_runtime(tmp_path, {"open_websearch": table}, client_factory)
     assert client_factory.clients == []
 
@@ -544,10 +581,7 @@ async def test_new_web_provider_rejects_unknown_key_even_when_disabled(
 ) -> None:
     with pytest.raises(
         ConfigFailure,
-        match=(
-            r"^providers\.open_websearch has an unsupported field\. "
-            r"Use endpoint arrays for search, fetch_web\.$"
-        ),
+        match=r"^providers\.open_websearch contains an unknown config key$",
     ):
         await _build_runtime(
             tmp_path,
@@ -710,7 +744,14 @@ async def test_inactive_langsearch_skips_runtime_construction(
     web: dict[str, object] = {}
     if configured:
         web["langsearch"] = {
-            "web_search": [{"enabled": False}],
+            "instances": [
+                {
+                    "name": "web_search",
+                    "interface": "web",
+                    "endpoint": "web_search",
+                    "enabled": False,
+                }
+            ],
             "credentials": [{"api_key_env": "MISSING"}],
         }
     runtime = await _build_runtime(tmp_path, web, client_factory)
@@ -1056,7 +1097,14 @@ async def test_langsearch_runtime_rotates_unlimited_credentials_as_one_search_pr
     client_factory.handler = respond
     web: dict[str, object] = {
         "langsearch": {
-            "web_search": [{"enabled": True}],
+            "instances": [
+                {
+                    "name": "web_search",
+                    "interface": "web",
+                    "endpoint": "web_search",
+                    "enabled": True,
+                }
+            ],
             "credentials": [
                 {"api_url": "https://first.test", "api_key_env": "FIRST"},
                 {"api_url": "https://second.test", "api_key_env": "SECOND"},

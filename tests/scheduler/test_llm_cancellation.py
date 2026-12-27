@@ -1,18 +1,19 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+import logging
+from collections.abc import AsyncIterator, Sequence
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate, CapacityLease
-from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation, PreparedLLMClient
+from agent_search_gateway.contracts.execution import ChatMessage, LLMAdapters, LLMInvocation
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.credentials.pool import (
     CredentialMember,
-    CredentialPool,
     CredentialReservation,
 )
 from agent_search_gateway.credentials.rate_limit import (
@@ -28,10 +29,124 @@ from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.llm.pooled import PooledLLMClient
+from agent_search_gateway.url_normalization import normalize_url
 from tests.scheduler.test_llm import client, execute_text, pool, stage_result
 from tests.scheduler.test_llm_wait import Candidate, running, scheduler, until
-from tests.support.controlled import ManualClock
+from tests.support.controlled import ControlledProvider, ManualClock
+from tests.support.http import llm_text_response
+from tests.support.llm_stages import single_pair_client
 from tests.support.logging import structured_test_logger
+from tests.support.mixed_llm import mixed_runtime, mixed_toml
+from tests.support.unified_quotas import QuotaClock
+
+
+@pytest.mark.parametrize(
+    ("boundary", "delay"), [("quota", 4), ("fallback", 7), ("stream", 3), ("release", 3)]
+)
+async def test_cancelled_pair_releases_lease_and_keeps_sibling_alive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    boundary: str,
+    delay: int,
+) -> None:
+    clock = QuotaClock(monkeypatch)
+    blocked = ControlledProvider()
+    toml = mixed_toml(fetch="messages").replace(
+        "max_concurrency = 1", "max_concurrency = 1\nmin_interval_seconds = 3"
+    )
+
+    class OpenStream(httpx.AsyncByteStream):
+        close_calls = 0
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield await blocked.run(b"chunk")
+
+        async def aclose(self) -> None:
+            self.close_calls += 1
+
+    stream = OpenStream()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/responses":
+            if boundary == "fallback":
+                return httpx.Response(429, headers={"Retry-After": "7"})
+            return httpx.Response(200, stream=stream)
+        return llm_text_response(request, "## Content\nalive")
+
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
+    baseline = asyncio.all_tasks()
+    async with mixed_runtime(tmp_path, toml, respond) as (runtime, calls), asyncio.timeout(3):
+        directory = runtime.bindings.directory
+        processor = directory[InstanceKey("mixed", "processor")].target
+        reader = directory[InstanceKey("mixed", "reader")].fetch_provider()
+        assert isinstance(processor, PooledLLMClient)
+        first, second = processor._pool._members
+        assert first.rate and second.rate and first.capacity and second.capacity
+
+        ready = 2 if boundary == "quota" else 0
+        if boundary == "quota":
+            first.rate.defer_until(4)
+            second.rate.defer_until(2)
+
+        cleanup = ControlledProvider()
+        release = first.capacity._release
+
+        async def hold_release() -> None:
+            await cleanup.run(None)
+            await release()
+
+        with monkeypatch.context() as patch:
+            if boundary == "release":
+                patch.setattr(first.capacity, "_release", hold_release)
+            if boundary == "fallback":
+                patch.setattr(second.capacity, "try_lease", lambda: blocked.run(None))
+            async with asyncio.TaskGroup() as group:
+                task = group.create_task(runtime.fetch_orchestrator._stages.judge("page"))
+                if boundary == "quota":
+                    await clock.wait_until_sleeping(ready)
+                else:
+                    await blocked.entered.wait()
+                task.cancel()
+                if boundary == "release":
+                    try:
+                        await cleanup.entered.wait()
+                        task.cancel()
+                        await asyncio.sleep(0)
+                        assert first.capacity.in_use == 1 and not task.done()
+                    finally:
+                        cleanup.release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+        assert stream.close_calls == (1 if boundary in {"stream", "release"} else 0)
+        assert blocked.active == cleanup.active == 0
+        assert cleanup.calls == int(boundary == "release")
+        assert asyncio.all_tasks() == baseline and not clock.sleepers
+        assert first.capacity.in_use == second.capacity.in_use == 0
+        assert first.rate.next_available_in_seconds() == delay
+        assert second.rate.next_available_in_seconds() == ready
+        attempts = [
+            record
+            for record in caplog.records
+            if getattr(record, "gateway_event", None) == "http_attempt_started"
+        ]
+        assert len(calls) == len(attempts) == (0 if boundary == "quota" else 1)
+        if calls:
+            assert (calls[0].member, calls[0].path) == ("A", "/v1/responses")
+
+        # Exercise both physical clients through the sibling, including the interrupted one.
+        for when in (ready, delay):
+            await clock.advance_to(when)
+            page = await reader.fetch(normalize_url("https://example.test/page"))
+            assert page.raw_content == "alive"
+        assert len(calls) == len(attempts) + 2
+        assert [(call.member, call.path) for call in calls[-2:]] == [
+            ("B", "/v1/messages"),
+            ("A", "/v1/messages"),
+        ]
+        assert first.capacity.in_use == second.capacity.in_use == 0
+    assert asyncio.all_tasks() == baseline
 
 
 def primary_and_backup(
@@ -76,7 +191,7 @@ async def test_cancelled_reservation_handoff_releases_before_preflight(
     reserve = a.client.try_reserve
     prepare = Mock(wraps=a.client.prepare_request)
 
-    async def return_with_pending_cancel() -> CredentialReservation[PreparedLLMClient] | None:
+    async def return_with_pending_cancel() -> CredentialReservation[LLMAdapters] | None:
         first = await reserve()
         assert first is not None and a.capacity.in_use == 1
         cancel_stage()
@@ -292,7 +407,7 @@ async def test_cancelling_selection_lock_waiter_keeps_owner_and_lock_usable(
     entered, proceed, contended = asyncio.Event(), asyncio.Event(), asyncio.Event()
     reserve, acquire = a.client.try_reserve, router._selection_lock.acquire
 
-    async def paused_reserve() -> CredentialReservation[PreparedLLMClient] | None:
+    async def paused_reserve() -> CredentialReservation[LLMAdapters] | None:
         entered.set()
         await proceed.wait()
         return await reserve()
@@ -520,8 +635,7 @@ async def test_cancellation_stops_physical_attempts_and_preserves_sent_permits(
                     sleep=protocol_backoff,
                 )
                 adapters.append(adapter)
-            credentials = CredentialPool[PreparedLLMClient](
-                "llm",
+            clients[alias] = single_pair_client(
                 alias,
                 [
                     CredentialMember(adapter, gates[host], rates[host])
@@ -529,7 +643,6 @@ async def test_cancellation_stops_physical_attempts_and_preserves_sent_permits(
                 ],
                 strategy="fill_first",
             )
-            clients[alias] = PooledLLMClient(credentials, adapters[0].prepare_request)
         router = ProcessingScheduler(
             stage_pools={"judge": pool(clients, "A")},
             public_pool=pool(clients, "B"),
@@ -547,7 +660,7 @@ async def test_cancellation_stops_physical_attempts_and_preserves_sent_permits(
         if boundary == "first_permit":
             reserve = clients["A"].try_reserve
 
-            async def win_rate_race() -> CredentialReservation[PreparedLLMClient] | None:
+            async def win_rate_race() -> CredentialReservation[LLMAdapters] | None:
                 first = await reserve()
                 assert first is not None
                 await rates["a1"].permit(timeout_seconds=0)
@@ -619,7 +732,7 @@ async def test_cancelled_unsuccessful_probe_stops_before_next_reservation(
     reserve = a.client.try_reserve
     probe_b = AsyncMock(wraps=b.client.try_reserve)
 
-    async def cancel_on_blocked_probe() -> CredentialReservation[PreparedLLMClient] | None:
+    async def cancel_on_blocked_probe() -> CredentialReservation[LLMAdapters] | None:
         first = await reserve()
         assert first is None
         cancel_stage()

@@ -20,10 +20,17 @@ def resolve_with_postprocessor(
     env_name = "TEST_POSTPROCESSOR"
     postprocessor = {
         "type": "llm",
-        "protocol": "openai",
-        "api_endpoint": "chat_completions",
         "credentials": [{"api_url": "https://post.test", "api_key_env": env_name}],
-        "instances": [{"interface": "processing", "model": "judge", "enabled": True}],
+        "instances": [
+            {
+                "name": "processing",
+                "protocol": "openai",
+                "endpoint": "chat_completions",
+                "interface": "processing",
+                "model": "judge",
+                "enabled": True,
+            }
+        ],
     }
     config = {
         **data,

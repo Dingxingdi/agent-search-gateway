@@ -30,6 +30,7 @@ from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
     _gateway,
     _keyword,
     _metadata,
+    web_fetch_instances,
 )
 from tests.doctor._support import environment_name, write_instance_config
 from tests.support.agent_search import web_markdown
@@ -82,8 +83,7 @@ async def test_langsearch_search_requires_explicit_fetch(
         httpx.MockTransport(respond),
         web=("langsearch", "jina"),
         web_options={
-            "langsearch": {"fetch": {"enabled": False}},
-            "jina": {"web": {"enabled": False}, "credentials": [{"api_url": fetch_url}]},
+            "jina": {"credentials": [{"api_url": fetch_url}]},
         },
     ) as runtime:
         path = _successful_path(
@@ -133,7 +133,6 @@ async def test_ordered_fetch_exhausts_member_retry_before_fallback(paths: Runtim
 
     options = {
         "jina": {
-            "web": {"enabled": False},
             "credentials": [{"api_url": f"https://{label}.test"} for label in ("first", "second")],
         }
     }
@@ -257,9 +256,9 @@ async def test_independent_member_windows_count_physical_retries(
         httpx.MockTransport(respond),
         web=("firecrawl", "deepseek"),
         web_options={
-            "firecrawl": {"fetch": {"enabled": False}},
+            "firecrawl": {"instances": web_fetch_instances("search", "scrape", fetch=False)},
             "deepseek": {
-                "web": {"enabled": False},
+                "instances": web_fetch_instances("search", "fetch", web=False),
                 "credentials": credentials,
                 "credential_strategy": strategy,
             },
@@ -326,9 +325,9 @@ async def test_metadata_and_candidate_arrive_during_direct_fetch(
             httpx.MockTransport(respond),
             web=("firecrawl", "exa", "tavily"),
             web_options={
-                "firecrawl": {"fetch": {"enabled": False}},
-                "exa": {"fetch": {"enabled": False}},
-                "tavily": {"web": {"enabled": False}},
+                "firecrawl": {"instances": web_fetch_instances("search", "scrape", fetch=False)},
+                "exa": {"instances": web_fetch_instances("search", "contents", fetch=False)},
+                "tavily": {"instances": web_fetch_instances("search", "extract", web=False)},
             },
         ) as runtime,
         asyncio.TaskGroup() as tasks,
@@ -494,8 +493,8 @@ async def test_cached_rejection_clears_both_fields_before_actual_fetch(
         httpx.MockTransport(respond),
         web=("exa", "jina"),
         web_options={
-            "exa": {"fetch": {"enabled": False}},
-            "jina": {"web": {"enabled": False}, "credentials": [{"api_url": "https://jina.test"}]},
+            "exa": {"instances": web_fetch_instances("search", "contents", fetch=False)},
+            "jina": {"credentials": [{"api_url": "https://jina.test"}]},
         },
     ) as runtime:
         await _keyword(paths, "exa")
@@ -549,23 +548,38 @@ async def test_four_provider_pools_and_selected_llm_alias_share_actual_sends(
         return [{"api_url": f"https://{prefix}-{n}.test"} for n in (1, 2)]
 
     academic: dict[str, object] = {
-        "crossref": {"academic": {"enabled": True}, "credentials": endpoints("crossref")}
+        "crossref": {
+            "instances": [{"name": "academic", "interface": "academic", "endpoint": "works"}],
+            "credentials": endpoints("crossref"),
+        }
     }
     llm = {
         "type": "llm",
-        "protocol": "openai",
         "instances": [
-            {"interface": "web", "model": "other", "enabled": True},
-            {"name": "lookup", "interface": "web", "model": "lookup", "enabled": True},
+            {
+                "name": "web",
+                "protocol": "openai",
+                "endpoint": "chat_completions",
+                "interface": "web",
+                "model": "other",
+                "enabled": True,
+            },
+            {
+                "protocol": "openai",
+                "endpoint": "chat_completions",
+                "name": "lookup",
+                "interface": "web",
+                "model": "lookup",
+                "enabled": True,
+            },
         ],
-        "api_endpoint": "chat_completions",
         "credentials": [
             dict(member, api_key_env=f"MEMBER_{index}")
             for index, member in enumerate(endpoints("chat"), start=1)
         ],
     }
     oa = {
-        "doi": [{"enabled": True}],
+        "instances": [{"name": "doi", "interface": "resolve", "endpoint": "doi", "enabled": True}],
         "credentials": [dict(member, contact_email_env="CONTACT") for member in endpoints("oa")],
     }
     overrides = {
@@ -653,9 +667,8 @@ async def test_stop_releases_retry_lease_and_pending_fetch_selection(
         return httpx.Response(200, text="Recovered") if recovering else httpx.Response(503)
 
     options: dict[str, dict[str, object]] = {
-        "firecrawl": {"fetch": {"enabled": False}},
+        "firecrawl": {"instances": web_fetch_instances("search", "scrape", fetch=False)},
         "jina": {
-            "web": {"enabled": False},
             "credentials": [{"api_url": "https://jina.test", "max_concurrency": 1}],
         },
     }
@@ -745,7 +758,8 @@ async def test_doctor_reports_each_member_and_rejects_legacy_schema(
     monkeypatch.setenv(environment_name(), sentinel)
     write_instance_config(paths.config_file)
     valid = paths.config_file.read_text() + (
-        "\n[providers.jina]\nreader = [{enabled=true}]\n"
+        "\n[[providers.jina.instances]]\nname = 'reader'\n"
+        "interface = 'fetch'\nendpoint = 'reader'\nenabled = true\n"
         "[[providers.jina.credentials]]\napi_url = 'https://member-one.test'\n"
         "[[providers.jina.credentials]]\napi_url = 'https://member-two.test'\n"
     )

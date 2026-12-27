@@ -763,7 +763,7 @@ async def test_baiduqianfan_agentic_raw_content_uses_existing_clean_and_safety_p
     client = _FlowClient()
     client.safety_ok = safety_ok
     search = SearchExecutor(
-        search_view=native_view(pool, {"web_search": {}, "agentic_search": {}}),
+        search_view=native_view(pool, {"web_search": {}, "agentic_search": {}}, interface="web"),
         store=store,
         result_writer=ResultWriter(tmp_path / "results"),
     )
@@ -942,15 +942,20 @@ _GeneratedSource = tuple[BoundInstance, FakeLLMClient]
 def _body_llm(client: FakeLLMClient) -> BoundInstance:
     settings = {
         "type": "llm",
-        "protocol": "openai",
-        "api_endpoint": "chat_completions",
-        "instances": [{"name": "reader", "interface": "fetch", "model": "body", "enabled": True}],
+        "instances": [
+            {
+                "protocol": "openai",
+                "endpoint": "chat_completions",
+                "name": "reader",
+                "interface": "fetch",
+                "model": "body",
+                "enabled": True,
+            }
+        ],
     }
     [provider] = declare({"providers": {client.name: settings}})
     [item] = provider.instances
-    return BoundInstance(
-        item, pooled_test_llm(client, CapacityGate(1)), provider.protocol, provider.api_endpoint
-    )
+    return BoundInstance(item, pooled_test_llm(client, CapacityGate(1)))
 
 
 @pytest.fixture(params=["llm", "agent"])

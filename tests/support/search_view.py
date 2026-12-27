@@ -78,7 +78,7 @@ def _native_binding(provider: PooledWebProvider | PooledAcademicProvider) -> Bou
         interface=interface,
         order=0,
         enabled=True,
-        path=f"providers.{provider.name}.{endpoint}[0]",
+        path=f"providers.{provider.name}.instances[0]",
         binding=binding,
         policy=policy,
         _defaults=provider._configured.get("search", {}),
@@ -93,23 +93,24 @@ def llm_instance(
     instance: str = "web",
     interface: Literal["web", "academic"] = "web",
     protocol: str = "openai",
-    api_endpoint: str = "responses",
+    endpoint: str = "responses",
 ) -> BoundInstance:
     assert client.name == invocation.provider
     item = ResolvedInstance(
         key=InstanceKey(invocation.provider, instance),
-        endpoint=None,
+        protocol=protocol,
+        endpoint=endpoint,
         interface=interface,
         order=0,
         enabled=True,
         path=f"providers.{invocation.provider}.instances[0]",
         binding=LLMInvocation,
-        policy=llm_policy(protocol, api_endpoint),
+        policy=llm_policy(protocol, endpoint),
         _defaults=dict(invocation.extra_body),
         kind="llm",
         model=invocation.model,
     )
-    return BoundInstance(item, client, protocol, api_endpoint)
+    return BoundInstance(item, client)
 
 
 class SearchRunnerAdapter(AntigravityRunner):

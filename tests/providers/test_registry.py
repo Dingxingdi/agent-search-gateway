@@ -1,3 +1,8 @@
+import json
+from collections.abc import Mapping
+from dataclasses import replace
+from pathlib import Path
+
 import pytest
 
 from agent_search_gateway.config.declarations import parse_declarations
@@ -66,7 +71,10 @@ from agent_search_gateway.providers.native.yuanbao.search_pro import YuanbaoAdap
 from agent_search_gateway.providers.native.zenrows.scrape import ZenRowsFetch, ZenRowsSearch
 from agent_search_gateway.providers.native.zhihu.global_search import GlobalSearch
 from agent_search_gateway.providers.native.zhihu.zhihu_search import ZhihuSearch
+from agent_search_gateway.runtime.bindings import RuntimeBindings
+from tests.support.endpoint_cases import BINDING_KEYS, CaseKey
 from tests.support.fakes import FakeKeywordSearchProvider, FakeURLFetchProvider
+from tests.support.provider_option_cases import CASES
 
 _WEB_FACTORIES: dict[str, list[tuple[str, NativeInterface, type[object]]]] = {
     "tavily": [("search", "web", TavilySearch), ("extract", "fetch", TavilyExtract)],
@@ -213,8 +221,28 @@ def test_catalog_keeps_both_valyu_search_registrations() -> None:
     assert web.policy is not academic.policy
 
 
+def test_explicit_valyu_rows_select_both_search_bindings() -> None:
+    from agent_search_gateway.config.declarations import ProviderDeclaration, parse_declarations
+
+    catalog = builtin_definitions()
+    rows = [
+        {"name": "papers", "interface": "academic", "endpoint": "search"},
+        {"name": "links", "interface": "web", "endpoint": "search"},
+    ]
+    (provider,) = parse_declarations({"providers": {"valyu": {"instances": rows}}}, catalog)
+    assert isinstance(provider, ProviderDeclaration)
+    papers, links = provider.instances
+    bindings = catalog["valyu"].endpoints["search"].bindings
+    assert papers.binding is bindings["academic"]
+    assert papers.policy is bindings["academic"].policy
+    assert links.binding is bindings["web"]
+    assert links.policy is bindings["web"].policy
+
+
 def test_builtin_agent_exposes_all_public_interfaces_only() -> None:
-    entries = [{"interface": interface} for interface in ("web", "academic", "fetch")]
+    entries = [
+        {"name": interface, "interface": interface} for interface in ("web", "academic", "fetch")
+    ]
     [agent] = parse_declarations(
         {"providers": {"antigravity": {"instances": entries}}}, builtin_definitions()
     )
@@ -225,7 +253,11 @@ def test_builtin_agent_exposes_all_public_interfaces_only() -> None:
     ]
     with pytest.raises(ConfigFailure, match="interface"):
         parse_declarations(
-            {"providers": {"antigravity": {"instances": [{"interface": "processing"}]}}},
+            {
+                "providers": {
+                    "antigravity": {"instances": [{"name": "test", "interface": "processing"}]}
+                }
+            },
             builtin_definitions(),
         )
 
@@ -252,9 +284,15 @@ def test_catalog_validates_custom_llm_declarations(
 ) -> None:
     table = {
         "type": provider_type,
-        "protocol": "openai",
-        "api_endpoint": "chat_completions",
-        "instances": [{"interface": "web"}],
+        "instances": [
+            {
+                "name": "web",
+                "protocol": "openai",
+                "endpoint": "chat_completions",
+                "enabled": False,
+                "interface": "web",
+            }
+        ],
     }
     raw = {"providers": {name: table}}
     if error is None:
@@ -831,8 +869,7 @@ def test_native_bindings_match_handwritten_inventory_and_wire_cases() -> None:
     from collections import Counter
 
     from agent_search_gateway.providers.native.registry import builtin_definitions
-    from tests.support.endpoint_cases import BINDING_KEYS, ENDPOINT_CASES
-    from tests.support.provider_option_cases import CASES
+    from tests.support.endpoint_cases import ENDPOINT_CASES
 
     catalog = builtin_definitions()
     assert len(catalog) == 40
@@ -848,14 +885,168 @@ def test_native_bindings_match_handwritten_inventory_and_wire_cases() -> None:
         "fetch": 26,
         "resolve": 1,
     }
+    _assert_binding_matrix(catalog)
+    assert set(BINDING_KEYS) == set(CASES)
+    for case in ENDPOINT_CASES:
+        endpoint = catalog[case.provider].endpoints[case.endpoint]
+        assert endpoint.default_interface == case.default_interface
+        assert set(endpoint.bindings) == set(case.interfaces)
+
+
+def _assert_binding_matrix(catalog: Mapping[str, ProviderDefinition]) -> None:
     registered = {
         (name, operation, interface)
         for name, provider in catalog.items()
         for operation, endpoint in provider.endpoints.items()
         for interface in endpoint.bindings
     }
-    assert set(BINDING_KEYS) == registered == set(CASES)
-    for case in ENDPOINT_CASES:
-        endpoint = catalog[case.provider].endpoints[case.endpoint]
-        assert endpoint.default_interface == case.default_interface
-        assert set(endpoint.bindings) == set(case.interfaces)
+    expected = set(BINDING_KEYS)
+    if registered != expected:
+        missing = sorted(expected - registered)
+        unexpected = sorted(registered - expected)
+        raise AssertionError(f"Native bindings: {missing=}, {unexpected=}")
+
+
+def test_native_matrix_reports_missing_and_unexpected_bindings() -> None:
+    catalog = builtin_definitions()
+    _assert_binding_matrix(catalog)
+
+    # Drop only the secondary interface, keeping the provider and endpoint intact.
+    valyu = catalog["valyu"]
+    search = valyu.endpoints["search"]
+    web_only = replace(search, bindings={"web": search.bindings["web"]})
+    partial = replace(valyu, endpoints={**valyu.endpoints, "search": web_only})
+    with pytest.raises(AssertionError, match=r"missing=.*\('valyu', 'search', 'academic'\)"):
+        _assert_binding_matrix({**catalog, "valyu": partial})
+    extra = replace(valyu, endpoints={**valyu.endpoints, "unexpected": web_only})
+    with pytest.raises(AssertionError, match=r"unexpected=.*\('valyu', 'unexpected', 'web'\)"):
+        _assert_binding_matrix({**catalog, "valyu": extra})
+
+
+def _native_toml(name: str, keys: list[CaseKey]) -> str:
+    table = f"providers.{name}"
+    lines = ["[retry]", "max_attempts = 1", f"[{table}]"]
+    if name == "brightdata":
+        lines.extend(['search_zone = "search-zone"', 'fetch_zone = "fetch-zone"'])
+    lines.append(f"[[{table}.credentials]]")
+    if name in {"apify", "tinyfish"}:
+        lines.extend(
+            [
+                'search_api_url = "https://api.example.test/custom-search"',
+                'fetch_api_url = "https://api.example.test/custom-fetch"',
+            ]
+        )
+    else:
+        lines.append(f'api_url = "{CASES[keys[0]].api_url}"')
+    if name not in {"arxiv", "crossref", "dblp", "jina", "open_websearch", "unpaywall"}:
+        lines.append('api_key_env = "KEY"')
+    if name in {"unpaywall", "openalex", "crossref"}:
+        lines.append('contact_email_env = "CONTACT"')
+    for key in keys:
+        _, endpoint, interface = key
+        lines.extend(
+            [
+                f"[[{table}.instances]]",
+                f'name = "{interface}_{endpoint}"',
+                f'endpoint = "{endpoint}"',
+                f'interface = "{interface}"',
+            ]
+        )
+        for field, value in CASES[key].required_defaults.items():
+            lines.append(f"extra_body.{field} = {json.dumps(value)}")
+    return "\n".join(lines)
+
+
+async def _invoke_native(bindings: RuntimeBindings, key: CaseKey) -> None:
+    from agent_search_gateway.contracts.inputs import SearchInputs
+    from agent_search_gateway.contracts.instances import InstanceKey
+    from agent_search_gateway.contracts.results import OAResolution, PaperSearchHit
+    from agent_search_gateway.providers.native.pooled import (
+        PooledAcademicProvider,
+        PooledWebProvider,
+    )
+    from agent_search_gateway.url_normalization import normalize_url
+
+    name, endpoint, interface = key
+    case = CASES[key]
+    selected = InstanceKey(name, f"{interface}_{endpoint}")
+    bound = bindings.directory[selected]
+    assert (bound.resolved.endpoint, bound.resolved.interface) == (endpoint, interface)
+    assert bound.resolved.defaults == case.required_defaults
+    provider = bound.target
+    if interface == "resolve":
+        assert bindings.resolver is not None and provider is bindings.resolver
+        resolution = await bindings.resolver.resolve(case.target)
+        assert isinstance(resolution, OAResolution) and resolution == case.result
+    elif interface == "fetch":
+        assert bindings.fetch_view[selected] is bound
+        assert isinstance(provider, PooledWebProvider)
+        url = normalize_url(case.target)
+        assert provider.supports_url(url)
+        candidate = await provider.fetch(url)
+        assert isinstance(candidate, URLFetchCandidate) and candidate == case.result
+    else:
+        assert bindings.search_view[selected] is bound
+        assert isinstance(provider, PooledAcademicProvider | PooledWebProvider)
+        question = "Which graphs?" if endpoint == "discover_papers" else None
+        inputs = SearchInputs(case.target, question, keywords=(case.target,))
+        search = provider.bind_prepared_search(inputs, provider.prepare_search_options(None))
+        assert search is not None and search.query == case.target
+        hits = await provider.search(search.query, effective_options=search.options)
+        hit_type = KeywordSearchHit if interface == "web" else PaperSearchHit
+        assert hits and all(isinstance(hit, hit_type) for hit in hits)
+        assert hits == case.result
+
+
+@pytest.mark.parametrize("name", tuple(dict.fromkeys(key[0] for key in BINDING_KEYS)))
+async def test_explicit_native_matrix_matches_independent_binding_cases(
+    tmp_path: Path, name: str
+) -> None:
+    from contextlib import aclosing
+
+    import httpx
+
+    from agent_search_gateway.config.loader import load_toml
+    from agent_search_gateway.runtime.bindings import build_bindings
+    from tests.support.alphaxiv import AlphaXivRecorder
+    from tests.support.native_config import resolve_with_postprocessor
+    from tests.support.search_input_cases import FIXTURES, assert_request
+
+    catalog = builtin_definitions()
+    _assert_binding_matrix(catalog)
+    # Keep all sibling interfaces live on the same credential throughout the test.
+    keys = [key for key in BINDING_KEYS if key[0] == name]
+    path = tmp_path / "config.toml"
+    path.write_text(_native_toml(name, keys), encoding="utf-8")
+    env = {"KEY": "PRIVATE_AUTH", "CONTACT": "contact@example.test"}
+    config = resolve_with_postprocessor(load_toml(path), env, catalog=catalog)
+    requests: list[httpx.Request] = []
+    rpc = AlphaXivRecorder()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        key = keys[len(requests) - 1]
+        if name == "alphaxiv":
+            return await rpc(request)
+        academic = key[2] == "academic" and name != "valyu"
+        directory = FIXTURES / "academic" if academic else FIXTURES
+        return httpx.Response(200, content=CASES[key].response_bytes(directory / name))
+
+    transport = httpx.MockTransport(respond)
+    bindings = await build_bindings(
+        config, http_client_factory=lambda **_: httpx.AsyncClient(transport=transport)
+    )
+    async with aclosing(bindings):
+        assert not requests
+        for index, key in enumerate(keys):
+            await _invoke_native(bindings, key)
+            [request] = requests[index:]
+            case = CASES[key]
+            if name == "alphaxiv":
+                assert request.method == case.method and str(request.url) == case.api_url
+                for header, value in case.headers.items():
+                    assert request.headers.get_list(header) == [value]
+                call = rpc.calls[index]
+                assert call.name == key[1] and call.arguments == case.baseline
+            else:
+                assert_request(request, case, case.baseline)

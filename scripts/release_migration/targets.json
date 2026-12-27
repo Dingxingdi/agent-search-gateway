@@ -1,0 +1,312 @@
+[
+  {
+    "source_tag": "v0.1.0",
+    "source_oid": "9454718cb57f4001410046d615c90420c356c4b3",
+    "source_commit": "8d03e3894049fa7c392f999d6345db534d5c8a36",
+    "target_tag": "v0.1.0",
+    "target_oid": "9454718cb57f4001410046d615c90420c356c4b3",
+    "target_commit": "8d03e3894049fa7c392f999d6345db534d5c8a36",
+    "mode": "retain",
+    "old_pypi": false
+  },
+  {
+    "source_tag": "v0.2.0",
+    "source_oid": "d3a54721dc9165d724c15aa1b03cde222568348b",
+    "source_commit": "d3961b554efc7e757c7ef130d4ebb4529a1bfceb",
+    "target_tag": "v0.2.0",
+    "target_oid": "d3a54721dc9165d724c15aa1b03cde222568348b",
+    "target_commit": "d3961b554efc7e757c7ef130d4ebb4529a1bfceb",
+    "mode": "retain",
+    "old_pypi": false
+  },
+  {
+    "source_tag": "v0.2.1",
+    "source_oid": "a8372fbf120785516459e3e2b4930dd41630fdd1",
+    "source_commit": "d0ff1bc640b4fd408229396faddd99d8f21b34d8",
+    "target_tag": "v0.2.1",
+    "target_oid": "a8372fbf120785516459e3e2b4930dd41630fdd1",
+    "target_commit": "d0ff1bc640b4fd408229396faddd99d8f21b34d8",
+    "mode": "retain",
+    "old_pypi": false
+  },
+  {
+    "source_tag": "v0.2.2",
+    "source_oid": "0a3d797de81dcdf3e5560f1dc7b0d5e2e5ca7aff",
+    "source_commit": "eeeff829aca0085d9f47b75d9ffc9177ab06c63e",
+    "target_tag": "v0.2.2",
+    "target_oid": "0a3d797de81dcdf3e5560f1dc7b0d5e2e5ca7aff",
+    "target_commit": "eeeff829aca0085d9f47b75d9ffc9177ab06c63e",
+    "mode": "retain",
+    "old_pypi": false
+  },
+  {
+    "source_tag": "v0.3.0",
+    "source_oid": "9f73f908c7e5d90a5c78e1ec5a90deb729c29ffc",
+    "source_commit": "08bdd2f8f2657284f91698d0e6b02d509181cc2a",
+    "target_tag": "v0.3.0",
+    "target_oid": "9f73f908c7e5d90a5c78e1ec5a90deb729c29ffc",
+    "target_commit": "08bdd2f8f2657284f91698d0e6b02d509181cc2a",
+    "mode": "retain",
+    "old_pypi": false
+  },
+  {
+    "source_tag": "v0.4.0",
+    "source_oid": "7d446822a4af8cbb1e35544ac608d334cfe88a64",
+    "source_commit": "edcc6273b825a5eb5f0418ca47df0814065774ba",
+    "target_tag": "v0.4.0",
+    "target_oid": "7d446822a4af8cbb1e35544ac608d334cfe88a64",
+    "target_commit": "edcc6273b825a5eb5f0418ca47df0814065774ba",
+    "mode": "retain",
+    "old_pypi": false
+  },
+  {
+    "source_tag": "v1.0.0",
+    "source_oid": "1006a5ab48eda320ce77d605a1931b1d6deeb760",
+    "source_commit": "e712f10bdb376fa63837af1365207264ce5a22e6",
+    "target_tag": "v0.5.0",
+    "target_oid": "8ee609b0c8fdf8d7625b7d880f3af24be101a72b",
+    "target_commit": "c23cb2e94d8bc2e3a7e44ad054ffe77a4c3aa03d",
+    "mode": "rebuild",
+    "old_pypi": false
+  },
+  {
+    "source_tag": "v1.1.0",
+    "source_oid": "a667db5d93d870fb8bb781c639cedaaf4cc1909e",
+    "source_commit": "582bfcbdf61711f71611942770d7c85613ebe528",
+    "target_tag": "v0.6.0",
+    "target_oid": "e6e6456d9c8303c355c37c87f1f5e38d5b74ebbc",
+    "target_commit": "2e1fafd2a89290880f8b633636bb6c395cebff12",
+    "mode": "rebuild",
+    "old_pypi": false
+  },
+  {
+    "source_tag": "v1.2.0",
+    "source_oid": "81481ee4815415c46163611abe8d2ad0a7617185",
+    "source_commit": "bffb7930598e93c6e7ae7d02d3c73eaf9bab3ea3",
+    "target_tag": "v0.7.0",
+    "target_oid": "b4b47cd1337e1d82ddec745b648a301c00881cde",
+    "target_commit": "6bbf0d4ce62a25be2880528268732703babde995",
+    "mode": "rebuild",
+    "old_pypi": false
+  },
+  {
+    "source_tag": "v2.0.0",
+    "source_oid": "170a7b9476a4cb18cad9077555ddfad79d361287",
+    "source_commit": "8da7aeb5187cc9bc61868672bcd50188cf7b7da4",
+    "target_tag": "v0.8.0",
+    "target_oid": "926330e410bbef3d85646a150cae6052e5fcc5c2",
+    "target_commit": "bea8f744fe0cc9d4042cb7838cf3b20da9bbeb21",
+    "mode": "rebuild",
+    "old_pypi": false
+  },
+  {
+    "source_tag": "v3.0.0",
+    "source_oid": "aee8927eedf58da4de77235f11fb979a98f90eb6",
+    "source_commit": "dabfbbc360a47020d01664d9962a88161aa80aff",
+    "target_tag": "v0.9.0",
+    "target_oid": "85bdb904a851420a6718fe042c52b6e61e5e6450",
+    "target_commit": "fa33176ea2b9750bdadaef94b09f7742da78ded2",
+    "mode": "rebuild",
+    "old_pypi": false
+  },
+  {
+    "source_tag": "v3.1.0",
+    "source_oid": "95b5b97336444f5c40d0c13c344c8ff63c54efb2",
+    "source_commit": "5f70c12e1841615f7f403af781029e5a55f794d2",
+    "target_tag": "v0.10.0",
+    "target_oid": "87dedb6c8320079a2259e705f4b89864bb16c5b0",
+    "target_commit": "f9305865dcddaf9fabd58bbc2fc1780ecf0e87ff",
+    "mode": "rebuild",
+    "old_pypi": false
+  },
+  {
+    "source_tag": "v3.2.0",
+    "source_oid": "cce139517d1d2e5321e08c611ff3bc44a3618914",
+    "source_commit": "26c7fa7682bb5b1e829a6cb2c0bf87f71b9f38cb",
+    "target_tag": "v0.11.0",
+    "target_oid": "213612c39027987094e456b83d2232ca4c90d475",
+    "target_commit": "bac305eef6215e7e682dc886bdea2d89721d758c",
+    "mode": "rebuild",
+    "old_pypi": false
+  },
+  {
+    "source_tag": "v3.3.0",
+    "source_oid": "2df379b799284764159d02106412cf56663d55cb",
+    "source_commit": "5c3e29028c12324f81d953429b2ae641fd5a2e23",
+    "target_tag": "v0.12.0",
+    "target_oid": "f4713234335932f57c2f531f0e4bc06ecbeaa88e",
+    "target_commit": "b18f844d04a145fb7262a8a50b24a8008f97bea5",
+    "mode": "rebuild",
+    "old_pypi": false
+  },
+  {
+    "source_tag": "v4.0.0",
+    "source_oid": "5d264ec957d7487f4f7238245481d4735accde0d",
+    "source_commit": "909a797178cc12af4a4c6dd1fa1012db5e715984",
+    "target_tag": "v0.13.0",
+    "target_oid": "f06a929cbf15be9bc0b7439d275259d3fb42a1cb",
+    "target_commit": "8615737c24b6bec79073c8eb07ed1df7cefd074f",
+    "mode": "rebuild",
+    "old_pypi": false
+  },
+  {
+    "source_tag": "v4.1.0",
+    "source_oid": "09064f4e5c46e69745e7698cd1ba5a09195533c9",
+    "source_commit": "61a52abd7b406f81c8d4511d2c997626cd941cdd",
+    "target_tag": "v0.14.0",
+    "target_oid": "9a92be13b7a59e623aad80ec70036960a8a9ad45",
+    "target_commit": "89bd824b5a89efaf0a933b493d567418e5a2789d",
+    "mode": "rebuild",
+    "old_pypi": false
+  },
+  {
+    "source_tag": "v5.0.0",
+    "source_oid": "c7ee1831f9059a82357526647f79369cd7e97fdd",
+    "source_commit": "72b0cec19437161c0df15f702f7aac3416e52a56",
+    "target_tag": "v0.15.0",
+    "target_oid": "d8f15b1d8b70fb067a52d3cf4e0983e51ba4aa36",
+    "target_commit": "7e08e8779869458b755049c5682ded6bd8efade4",
+    "mode": "rebuild",
+    "old_pypi": false
+  },
+  {
+    "source_tag": "v5.1.0",
+    "source_oid": "602630c4d1c9b48b43ccb212c581cd6c35e8ea87",
+    "source_commit": "634c16c13af07bbe2bac81d983ce9d09635ba864",
+    "target_tag": "v0.16.0",
+    "target_oid": "99fc56b2d59f1c2dd5230e151701d3c613a3e68c",
+    "target_commit": "a2b1f5213fb6628eb2f5d2f06c735564859afcef",
+    "mode": "rebuild",
+    "old_pypi": false
+  },
+  {
+    "source_tag": "v6.0.0",
+    "source_oid": "34a19f7f48266465e61e3b710aa1ee1d7a036afb",
+    "source_commit": "897dece42f1a92a629af99b2ba2b0db9c8a0264b",
+    "target_tag": "v0.17.0",
+    "target_oid": "3c42f1cb48330dd779bc6189c966f5d039f79f54",
+    "target_commit": "b46a57939d587147f6ea7101351fa76475c2f9d0",
+    "mode": "rebuild",
+    "old_pypi": false
+  },
+  {
+    "source_tag": "v6.0.1",
+    "source_oid": "cffa759b153bee460b7c2d40b45f10103410de5a",
+    "source_commit": "b14ff0a3d3430d4475ec910ebd079a92c3b173db",
+    "target_tag": "v0.17.1",
+    "target_oid": "f209f7cf398c5b5b6aff502b89e655707730d36a",
+    "target_commit": "dbd8927df68cf94828ae3d663539691eaf5940ac",
+    "mode": "rebuild",
+    "old_pypi": false
+  },
+  {
+    "source_tag": "v7.0.0",
+    "source_oid": "72d215c5e8344e39fe21614b33be70f5c1a92726",
+    "source_commit": "000e144c5dbc42eb74841758aede99bec900de72",
+    "target_tag": "v0.18.0",
+    "target_oid": "308f3af3ea330c7536e0e64bcaa3c2f23c201716",
+    "target_commit": "b8dc3eb1e3cceee7f7696ad640b56fe27dc770be",
+    "mode": "rebuild",
+    "old_pypi": false
+  },
+  {
+    "source_tag": "v7.1.0",
+    "source_oid": "f2339e9236dbf6e0f1fa4c41b9563e63a5debd61",
+    "source_commit": "0474d8907898eac3ae765a790ee1cac22478927e",
+    "target_tag": "v0.19.0",
+    "target_oid": "8b9af6950c7ff8ec80088451f72f325f65c033d8",
+    "target_commit": "45ca4ab3c1b457ebab79199eaaa9f5b8ba00b9e3",
+    "mode": "rebuild",
+    "old_pypi": false
+  },
+  {
+    "source_tag": "v7.2.0",
+    "source_oid": "38667d4105791df1fd62f812ff667d33c94c5b15",
+    "source_commit": "621b1c30fceb971f014e65bef407edf633821be2",
+    "target_tag": "v0.20.0",
+    "target_oid": "6aabd4161178b8337c349fea02b98c8a926f51e1",
+    "target_commit": "2faeef95eb3c3ccc6ff6bf17e749741238a3e805",
+    "mode": "rebuild",
+    "old_pypi": true
+  },
+  {
+    "source_tag": "v8.0.0",
+    "source_oid": "fb0a20eacf1df3125ac6eebebbf1f628562bdf47",
+    "source_commit": "6fae8bd258fe3b0691f16e299c82c1c1f4b5c553",
+    "target_tag": "v0.21.0",
+    "target_oid": "9d27d55ff0bec7fec911fa670558c8e5466f2588",
+    "target_commit": "d6bb2b4648f63c87a8d4bca4c45ce39d21cfbac1",
+    "mode": "rebuild",
+    "old_pypi": true
+  },
+  {
+    "source_tag": "v9.0.0",
+    "source_oid": "e9ec8554c67e107993b6409b67dd5928a56c5bc6",
+    "source_commit": "877ccce425d7f61ee2383a4d27b8e2d221415680",
+    "target_tag": "v0.22.0",
+    "target_oid": "b7edb020dc37ca7430219cd750422ae39a47d88b",
+    "target_commit": "99b5c9bd44213574c02e772915c77a2633896a3a",
+    "mode": "rebuild",
+    "old_pypi": true
+  },
+  {
+    "source_tag": "v10.0.0",
+    "source_oid": "f89bcd37e492829314db2b3964bc277d79dd7f2a",
+    "source_commit": "a630a16e9be01e4a7bf9555f03fec8d9165b825a",
+    "target_tag": "v0.23.0",
+    "target_oid": "79bffbf4a931d9fa9e1e79216e159e20408ab3e1",
+    "target_commit": "81df4f4340d2d000fdf6fbf54ef8924cb625b47a",
+    "mode": "rebuild",
+    "old_pypi": true
+  },
+  {
+    "source_tag": "v10.1.0",
+    "source_oid": "8190b16e5635603f9ab5c2a521714f63be921b62",
+    "source_commit": "485c8664699a3ed80475c63848c950d56a3c4c7a",
+    "target_tag": "v0.24.0",
+    "target_oid": "598605b82cf9b99ff6c9e76af9f20ce67b66f1bb",
+    "target_commit": "6c3d848f6c56fe9abf058a88446d3c193273b1ac",
+    "mode": "rebuild",
+    "old_pypi": true
+  },
+  {
+    "source_tag": "v11.0.0",
+    "source_oid": "29493809db752a9412c48bc4992bc61a98c19b15",
+    "source_commit": "0382b698d5811ade61bd57ef7bd5fe571abb638c",
+    "target_tag": "v0.25.0",
+    "target_oid": "0f1147e7028831acfc3b4493e0035c50bbe75e7e",
+    "target_commit": "dfc16c21699626442dd9a738059f383ce90a3e5f",
+    "mode": "rebuild",
+    "old_pypi": true
+  },
+  {
+    "source_tag": "v11.1.0",
+    "source_oid": "2acf0bde3e19840a8e33daaf575af1ea68047eda",
+    "source_commit": "d71f1c2e8f1e04312fce4a738e4a85db07aaeac5",
+    "target_tag": "v0.26.0",
+    "target_oid": "52973c28a76c20af860575d27b34980a325cc44e",
+    "target_commit": "81b088776affe364e8c922633d6243eb25a723a5",
+    "mode": "rebuild",
+    "old_pypi": true
+  },
+  {
+    "source_tag": "v11.2.0",
+    "source_oid": "329856fbc75e7413b321a4f0f9a9ad0dc19f0327",
+    "source_commit": "c2816c43c52850c43a48d93569d34ab3aa38071c",
+    "target_tag": "v0.27.0",
+    "target_oid": "c27bf525f2f53483c1e6b2f24f13227e4de6359d",
+    "target_commit": "f6c9d518c0eaa14905a569a0fb6930fe85e3ab27",
+    "mode": "rebuild",
+    "old_pypi": true
+  },
+  {
+    "source_tag": "v12.0.0",
+    "source_oid": "bc2594a04cc04af47a9422cd085a95741349e87e",
+    "source_commit": "19d01878b82f01f9b7b0af30f4222c50a4719970",
+    "target_tag": "v0.28.0",
+    "target_oid": "594865f21b39420f2d89e4dfd5f60cea80e4647b",
+    "target_commit": "52be7f87d1c47037a23cd87bad8f079e9e23c153",
+    "mode": "rebuild",
+    "old_pypi": true
+  }
+]

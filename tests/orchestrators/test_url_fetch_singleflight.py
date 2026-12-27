@@ -5,6 +5,7 @@ import tomllib
 from collections.abc import Mapping, Sequence
 from contextlib import aclosing, nullcontext
 from inspect import signature
+from pathlib import Path
 
 import httpx
 import pytest
@@ -36,9 +37,11 @@ from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 from tests.support.controlled import ControlledProvider
 from tests.support.fakes import FakeLLMClient, pooled_web
 from tests.support.fetch_view import fetch_view
+from tests.support.http import llm_text_response
 from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 from tests.support.llm_stages import make_llm_stages, pooled_test_llm, processing_pool
 from tests.support.logging import structured_test_logger
+from tests.support.mixed_llm import mixed_instance, mixed_runtime, mixed_toml
 
 _WAIT_TIMEOUT_SECONDS = 5.0
 
@@ -167,7 +170,10 @@ async def test_different_valid_instance_options_share_the_first_fetch() -> None:
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     data["providers"]["tavily"] = {
         "credentials": [{"api_url": "https://native.test", "api_key_env": "KEY"}],
-        "extract": [{"name": "basic", "enabled": True}, {"name": "tail", "enabled": True}],
+        "instances": [
+            {"interface": "fetch", "endpoint": "extract", "name": "basic", "enabled": True},
+            {"interface": "fetch", "endpoint": "extract", "name": "tail", "enabled": True},
+        ],
     }
     config = resolve_config(data, builtin_definitions(), {"POST_KEY": "post", "KEY": "test"})
     logger, _ = structured_test_logger("tests.fetch.instance-options")
@@ -228,6 +234,52 @@ async def test_different_valid_instance_options_share_the_first_fetch() -> None:
     assert bodies == [{"urls": [url], "format": "text"}]
     assert client.judge_calls == client.safety_calls == 1
     assert client.focus_calls == ["pricing"]
+
+
+async def test_mixed_fetch_only_admits_valid_followers_to_the_leader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logger, _ = structured_test_logger("tests.fetch.mixed-options")
+    joined = _event_signal(logger, "singleflight_joined")
+    source = ControlledProvider()
+    toml = mixed_toml() + mixed_instance("later", "fetch", "messages")
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/chat/completions":
+            return await source.run(llm_text_response(request, "## Content\narticle"))
+        return llm_text_response(request, '{"ok":true}')
+
+    def request(url: str, tokens: int) -> URLFetchRequest:
+        options = {"mixed": FetchOverrides(extra_body={"max_tokens": tokens})}
+        return URLFetchRequest(url, options=options)
+
+    url = "https://example.org/page"
+    async with (
+        mixed_runtime(tmp_path, toml, respond) as (runtime, calls),
+        asyncio.timeout(_WAIT_TIMEOUT_SECONDS),
+        asyncio.TaskGroup() as tasks,
+    ):
+        flow = runtime.fetch_orchestrator
+        monkeypatch.setattr(flow, "_logger", logger)
+        leader = tasks.create_task(flow.url_fetch(request(" HTTPS://EXAMPLE.ORG/page ", 128)))
+        await source.entered.wait()
+        follower = tasks.create_task(flow.url_fetch(request(url, 64)))
+        await joined.wait()
+        joined.clear()
+        with pytest.raises(InputFailure) as bad:
+            await flow.url_fetch(request(url, 0))
+        assert bad.value.code is ErrorCode.BAD_REQUEST
+        assert not joined.is_set() and not leader.done() and not follower.done()
+        assert len(calls) == 1
+        source.release.set()
+        assert await leader == await follower == "article"
+
+    assert [json.loads(call.content)["model"] for call in calls] == [
+        "reader",
+        "processor",
+        "processor",
+    ]
+    assert json.loads(calls[0].content)["max_tokens"] == 128
 
 
 async def test_invalid_override_cannot_join_a_valid_fetch_leader() -> None:

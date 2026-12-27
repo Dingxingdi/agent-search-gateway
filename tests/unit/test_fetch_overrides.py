@@ -8,7 +8,13 @@ from agent_search_gateway.contracts.options import (
     strict_json_loads,
 )
 from agent_search_gateway.errors import ErrorCode, InputFailure
+from agent_search_gateway.fetch.options import FetchPreflight
 from agent_search_gateway.providers.llm.options import llm_policy
+from agent_search_gateway.runtime.bindings import BoundInstance
+from agent_search_gateway.url_normalization import normalize_url
+from tests.support.fakes import FakeLLMClient
+from tests.support.instance_config import declare
+from tests.support.llm_stages import pooled_test_llm
 
 
 def test_depth_limit_starts_at_each_extra_body_root() -> None:
@@ -165,6 +171,34 @@ def test_invalid_extra_body_at_either_level(value: object) -> None:
 def test_strict_json_rejects_bad_fetch_options(raw: str) -> None:
     with pytest.raises(OptionError):
         strict_json_loads(raw)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"missing": {}},
+        {"missing": {"instances": {}}},
+        {"pool": {"instances": {"missing": {}}}},
+        {"pool": {"instances": {"reader": {}, "Reader": {"extra_body": {}}}}},
+    ],
+)
+def test_preflight_checks_unknown_names_even_when_empty(options: object) -> None:
+    row = {
+        "name": "reader",
+        "interface": "fetch",
+        "protocol": "openai",
+        "endpoint": "chat_completions",
+        "model": "default",
+    }
+    (provider,) = declare({"providers": {"pool": {"type": "llm", "instances": [row]}}})
+    (reader,) = provider.instances
+    bound = BoundInstance(reader, pooled_test_llm(FakeLLMClient("pool")))
+    preflight = FetchPreflight({reader.key: bound})
+    url = normalize_url("https://example.org/page")
+    request = requests.parse_fetch_request({"url": url, "focus": None, "options": options})
+    with pytest.raises(InputFailure) as caught:
+        preflight.prepare_fetch_options(request.options, url=url)
+    assert caught.value.code is ErrorCode.BAD_REQUEST
 
 
 def test_fetch_layers_merge_before_checking_the_final_combination_and_transports() -> None:

@@ -13,8 +13,8 @@ from ..concurrency import join_cleanup
 from ..contracts.execution import (
     ChatMessage,
     FetchLLMStage,
+    LLMAdapters,
     LLMInvocation,
-    PreparedLLMClient,
     ReservableLLMClient,
     StageExecutor,
 )
@@ -378,7 +378,7 @@ class ProcessingScheduler(Generic[KeyT]):
 
     @staticmethod
     async def _release(
-        first: CredentialReservation[PreparedLLMClient],
+        first: CredentialReservation[LLMAdapters],
         stage: FetchLLMStage,
         invocation: LLMInvocation,
         primary: BaseException | None,

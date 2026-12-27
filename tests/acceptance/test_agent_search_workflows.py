@@ -61,9 +61,9 @@ async def test_antigravity_uses_the_selected_search_instance(
         "command": str(command),
         "instances": [
             {"name": "web", "enabled": True, "interface": "academic", "model": "same"},
-            {"name": "academic", "enabled": True, "model": "same"},
-            {"name": "other", "enabled": True, "model": "same"},
-            {"name": "unpinned", "enabled": True},
+            {"interface": "web", "name": "academic", "enabled": True, "model": "same"},
+            {"interface": "web", "name": "other", "enabled": True, "model": "same"},
+            {"interface": "web", "name": "unpinned", "enabled": True},
         ],
     }
     config = resolve_config(data, builtin_definitions(), {"POST_KEY": "synthetic"})
@@ -210,42 +210,52 @@ async def build_agent_acceptance(
         "[providers.antigravity]\n"
         f"command = {json.dumps(str(command))}\n"
         "max_concurrency = 2\ntimeout_seconds = 5\n"
-        '[[providers.antigravity.instances]]\nname = "web"\nenabled = true\n'
+        '[[providers.antigravity.instances]]\nname = "web"\ninterface = "web"\nenabled = true\n'
         + ("" if model is None else "model = " + json.dumps(model) + "\n")
     )
     for name in additional:
         agent_block += (
-            "[[providers.antigravity.instances]]\n"
+            "[[providers.antigravity.instances]]\ninterface = 'web'\n"
             f"name = {json.dumps(name)}\nmodel = {json.dumps(name)}\nenabled = true\n"
         )
     config = (
         """
 [providers.jina]
-reader = [{enabled = true}]
+[[providers.jina.instances]]
+name = "reader"
+interface = "fetch"
+endpoint = "reader"
+enabled = true
 [[providers.jina.credentials]]
 api_url = "https://fetch.example.test"
 
 [providers.openalex]
-works = [{enabled = true}]
+[[providers.openalex.instances]]
+name = "works"
+interface = "academic"
+endpoint = "works"
+enabled = true
 [[providers.openalex.credentials]]
 api_url = "https://academic.example.test"
 api_key_env = "ENV_A"
 
 [providers.fetch]
 type = "llm"
-protocol = "openai"
-api_endpoint = "chat_completions"
 [[providers.fetch.credentials]]
 api_url = "https://llm.example.test"
 api_key_env = "ENV_D"
 
 [[providers.fetch.instances]]
+protocol = "openai"
+endpoint = "chat_completions"
 name = "web"
 interface = "web"
 enabled = true
 model = "lookup"
 
 [[providers.fetch.instances]]
+protocol = "openai"
+endpoint = "chat_completions"
 name = "processor"
 interface = "processing"
 enabled = true
@@ -316,6 +326,171 @@ async def invoke(paths: RuntimePaths, argv: list[str]) -> tuple[int, str, str]:
     stdout, stderr = StringIO(), StringIO()
     code = await run_command(build_parser().parse_args(argv), paths, stdout=stdout, stderr=stderr)
     return code, stdout.getvalue(), stderr.getvalue()
+
+
+async def _named_agent_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[RuntimePaths, Runtime, Path]:
+    from tests.support.http import llm_text_response
+
+    monkeypatch.setenv("AGENT_TEST_ENV", "passed")
+    paths = RuntimePaths(tmp_path / "config.toml", tmp_path / "gateway.sock", tmp_path / "results")
+    evidence = tmp_path / "launches.jsonl"
+    command = write_fake_cli(
+        tmp_path,
+        f"""
+        with Path({str(evidence)!r}).open("a") as output:
+            print(json.dumps(sys.argv[1:]), file=output)
+        assert os.environ["AGENT_TEST_ENV"] == "passed"
+        if "## Content" in sys.argv[2]:
+            answer = "## Content\\nDefault reader"
+        else:
+            answer = {web_markdown()!r}.replace("Agent result", sys.argv[-1])
+        print(json.dumps({{"status": "SUCCESS", "response": answer}}))
+        """,
+    )
+    paths.config_file.write_text(
+        PROCESSOR_TOML
+        + PUBLIC_POOL_TOML
+        + f"""
+        [input_limits]
+        agent_prompt_bytes = 512
+        [providers.antigravity]
+        command = {json.dumps(str(command))}
+        pass_env = ["AGENT_TEST_ENV"]
+        max_concurrency = 1
+        timeout_seconds = 5
+        instances = [
+            {{name = "off", interface = "web", enabled = false, model = "disabled"}},
+            {{name = "other", interface = "web", model = "unused"}},
+            {{name = "Quick", interface = "web", model = "Model A"}},
+            {{name = "fallback", interface = "fetch", model = "backup"}},
+            {{name = "Reader", interface = "fetch"}},
+        ]
+        [[fetch.order]]
+        provider = "antigravity"
+        instance = "Reader"
+        """
+    )
+
+    def decision(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "post.test"
+        return llm_text_response(request, '{"ok":true}')
+
+    runtime = await Runtime.build(
+        resolve_config(
+            load_toml(paths.config_file), builtin_definitions(), {"POST_KEY": "offline"}
+        ),
+        paths,
+        http_client_factory=lambda **kwargs: httpx.AsyncClient(
+            transport=httpx.MockTransport(decision), **kwargs
+        ),
+    )
+    return paths, runtime, evidence
+
+
+async def test_named_agent_only_spawns_selected_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, runtime, evidence = await _named_agent_runtime(tmp_path, monkeypatch)
+    async with _running_daemon(ForegroundDaemon(paths, runtime_factory=lambda: runtime)):
+        code, status, err = await invoke(paths, ["status"])
+        assert code == 0 and not err
+        prefix = '  provider="antigravity" type=agent instance='
+        rows = [
+            line.removeprefix(prefix) for line in status.splitlines() if line.startswith(prefix)
+        ]
+        assert rows == [
+            '"other" interface=web model="unused"',
+            '"Quick" interface=web model="Model A"',
+            '"fallback" interface=fetch model="backup"',
+            '"Reader" interface=fetch',
+        ]
+        assert not evidence.exists()
+        url = "https://example.test/web"
+        selected = '{"antigravity":[{"instance":"Quick"}]}'
+        query = "界" * 300 + "🙂" * 100
+        code, out, err = await invoke(
+            paths, ["search", "--question", query, "--providers", selected]
+        )
+        assert code == 0 and not err
+        assert_results(Path(out.strip()), {"type": "web", "url": url, "abstract": "Model A"})
+        search = json.loads(evidence.read_text())
+        flags = ["--output-format", "json", "--print-timeout", "5s"]
+        assert search[0] == "-p" and len(search[1].encode()) <= 512
+        system, sent = search[1].split("\n\n[USER]\n")
+        assert "## Result" in system
+        head, tail = sent.split("[... truncated ...]")
+        assert head and tail and set(head) == {"界"} and set(tail) == {"🙂"}
+        assert search[2:] == [*flags, "--model", "Model A"]
+
+        assert await invoke(paths, ["fetch", url]) == (0, "Default reader\n", "")
+        first, fetch = map(json.loads, evidence.read_text().splitlines())
+        assert first == search
+        assert fetch[0] == "-p" and fetch[1].endswith("[USER]\n" + url)
+        assert fetch[2:] == flags
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        pytest.param(
+            ["search", "--question", "q", "--providers", '{"antigravity":[{"instance":"off"}]}'],
+            id="disabled",
+        ),
+        pytest.param(
+            [
+                "search",
+                "--question",
+                "q",
+                "--providers",
+                '{"antigravity":[{"instance":"Quick"},{"instance":"other","extra_body":{}}]}',
+            ],
+            id="invalid-last-search-entry",
+        ),
+        pytest.param(
+            [
+                "fetch",
+                "https://example.test/web",
+                "--options",
+                '{"antigravity":{"instances":{"Reader":{"extra_body":{}}}}}',
+            ],
+            id="invalid-fetch-options",
+        ),
+    ],
+)
+async def test_invalid_named_agent_selection_never_spawns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> None:
+    paths, runtime, evidence = await _named_agent_runtime(tmp_path, monkeypatch)
+    async with _running_daemon(ForegroundDaemon(paths, runtime_factory=lambda: runtime)):
+        code, out, err = await invoke(paths, argv)
+        assert code == 1 and not out and "asg status" in err
+        assert not evidence.exists()
+
+
+async def test_named_agent_never_truncates_a_required_fetch_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_search_gateway.credentials.rate_limit import SelectionBudget
+    from agent_search_gateway.errors import ExecutionFailure
+
+    _, runtime, evidence = await _named_agent_runtime(tmp_path, monkeypatch)
+    async with aclosing(runtime):
+        bound = runtime.bindings.fetch_view[InstanceKey("antigravity", "Reader")]
+        provider = bound.fetch_provider()
+        ticket = await provider.try_reserve_fetch()
+        assert ticket is not None
+        url = normalize_url("https://example.test/PRIVATE/" + "a" * 400)
+        assert len(url.encode()) < 512
+        with pytest.raises(ExecutionFailure) as caught:
+            await provider.fetch_reserved(url, ticket, SelectionBudget(1))
+        assert caught.value.reason == "input_budget_unfit"
+        assert "PRIVATE" not in repr(caught.value) + repr(vars(caught.value))
+        assert not evidence.exists()
+        assert isinstance(bound.target, AntigravityRunner)
+        gate = bound.target._capacity
+        assert gate is not None and gate.max_observed_in_use == 1 and gate.in_use == 0
 
 
 async def test_agent_cli_receives_response_after_old_socket_deadline(
@@ -531,7 +706,9 @@ async def test_cancel_large_agent_search_workflow_reaps_process_and_releases_quo
     from tests.providers.agent.test_antigravity_lifecycle import assert_clean, hanging_cli
     from tests.support.agent_cli import force_cleanup, wait_for_json
 
-    command, ready = hanging_cli(tmp_path, ignore_term=True)
+    command, ready = hanging_cli(
+        tmp_path, ignore_term=True, model_reply=("pin", web_markdown(abstract="Recovered"))
+    )
     paths = RuntimePaths.from_home(tmp_path)
     write_instance_config(paths.config_file)
     raw = load_toml(paths.config_file)
@@ -540,7 +717,10 @@ async def test_cancel_large_agent_search_workflow_reaps_process_and_releases_quo
     providers["antigravity"] = {
         "command": str(command),
         "max_concurrency": 1,
-        "instances": [{"enabled": True, "name": "web"}],
+        "instances": [
+            {"interface": "web", "enabled": True, "name": "web"},
+            {"interface": "web", "name": "retry", "model": "pin"},
+        ],
     }
 
     def unexpected_http(request: httpx.Request) -> httpx.Response:
@@ -574,6 +754,18 @@ async def test_cancel_large_agent_search_workflow_reaps_process_and_releases_quo
         assert gate is not None
         assert_clean(state, gate)
         assert not list(paths.results_dir.glob("*.jsonl"))
+
+        assert runtime.bindings.search_view[InstanceKey("antigravity", "retry")].target is runner
+        async with asyncio.timeout(2):
+            result = await runtime.search_orchestrator.search(
+                SearchRequest(question="again", providers={"antigravity": (SearchEntry("retry"),)}),
+                request_id="abcd1235",
+            )
+        assert_results(
+            Path(result),
+            {"type": "web", "url": "https://example.test/web", "abstract": "Recovered"},
+        )
+        assert gate.in_use == 0 and gate.max_observed_in_use == 1
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

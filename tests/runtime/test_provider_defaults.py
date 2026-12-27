@@ -36,11 +36,12 @@ from tests.support.search_input_cases import FIXTURES, assert_request
 _INERT_STAGES = """
 [providers.llm]
 type = "llm"
-protocol = "openai"
-api_endpoint = "chat_completions"
 credentials = [{ api_url = "https://llm.test", api_key_env = "LLM" }]
 
 [[providers.llm.instances]]
+name = "processing"
+protocol = "openai"
+endpoint = "chat_completions"
 interface = "processing"
 model = "test"
 enabled = true
@@ -152,7 +153,9 @@ async def _runtime(
     table = f"providers.{name}"
     lines = [
         _INERT_STAGES,
-        f"[[{table}.{endpoint}]]",
+        f"[[{table}.instances]]",
+        f'name = "{endpoint}"',
+        f'endpoint = "{endpoint}"',
         f'interface = "{interface}"',
         "enabled = true",
     ]

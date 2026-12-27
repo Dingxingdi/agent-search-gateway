@@ -52,7 +52,7 @@ _QUOTA_TOML = """
 max_attempts = 2
 
 [providers.deepseek]
-search = [{ name = "web", enabled = true }]
+instances = [{interface="web",endpoint="search", name = "web", enabled = true }]
 use_proxy = true
 [[providers.deepseek.credentials]]
 api_url = "https://a.test"
@@ -62,13 +62,23 @@ rate_limits = [{ requests = 2, period_seconds = 10 }]
 
 [providers.deepseek_llm]
 type = "llm"
-protocol = "openai"
-api_endpoint = "chat_completions"
 use_proxy = false
-instances = [
-    { interface = "web", enabled = true, model = "model" },
-    { interface = "processing", enabled = true, model = "model" },
-]
+[[providers.deepseek_llm.instances]]
+name = "web"
+interface = "web"
+protocol = "openai"
+endpoint = "chat_completions"
+enabled = true
+model = "model"
+
+[[providers.deepseek_llm.instances]]
+name = "processing"
+interface = "processing"
+protocol = "openai"
+endpoint = "chat_completions"
+enabled = true
+model = "model"
+
 [[providers.deepseek_llm.credentials]]
 api_url = "https://b.test"
 api_key_env = "KEY_B"
@@ -76,7 +86,7 @@ max_concurrency = 1
 rate_limits = [{ requests = 2, period_seconds = 10 }]
 
 [providers.valyu]
-search = [{ name = "web", interface = "web", enabled = true }]
+instances = [{endpoint="search", name = "web", interface = "web", enabled = true }]
 [[providers.valyu.credentials]]
 api_url = "https://c.test"
 api_key_env = "KEY_C"

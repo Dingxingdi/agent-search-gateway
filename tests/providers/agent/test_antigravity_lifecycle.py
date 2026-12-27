@@ -352,6 +352,26 @@ async def test_repeated_cancellation_during_agent_rate_wait_releases_capacity() 
     assert capacity.in_use == 0
 
 
+def track_processes(monkeypatch: pytest.MonkeyPatch) -> list[asyncio.subprocess.Process]:
+    processes: list[asyncio.subprocess.Process] = []
+    spawn = asyncio.create_subprocess_exec
+
+    async def observe(*argv: str, **kwargs: Any) -> asyncio.subprocess.Process:
+        process = await spawn(*argv, **kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", observe)
+    return processes
+
+
+def assert_pipes_drained(processes: list[asyncio.subprocess.Process]) -> None:
+    (process,) = processes
+    assert process.returncode is not None
+    assert process.stdout is not None and process.stdout.at_eof()
+    assert process.stderr is not None and process.stderr.at_eof()
+
+
 def hanging_cli(
     directory: Path,
     *,
@@ -360,6 +380,7 @@ def hanging_cli(
     hold_pipes: bool = True,
     detached_child: bool = False,
     terminal: str | None = None,
+    model_reply: tuple[str, str] | None = None,
 ) -> tuple[Path, Path]:
     ready = directory / "ready.json"
     child_ready = directory / "child-ready"
@@ -372,6 +393,10 @@ def hanging_cli(
     command = write_fake_cli(
         directory,
         f"""
+        reply = {model_reply!r}
+        if reply and sys.argv[7:] == ["--model", reply[0]]:
+            print(json.dumps({{"status": "SUCCESS", "response": reply[1]}}))
+            sys.exit(0)
         child = subprocess.Popen(
             [sys.executable, "-c", {child_code!r}], start_new_session={detached_child!r}{streams})
         while not Path({str(child_ready)!r}).exists():
@@ -385,6 +410,9 @@ def hanging_cli(
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if {terminal!r} is not None:
             print({terminal!r}, flush=True)
+        if {terminal!r} == "nonzero":
+            print(json.dumps(sys.argv))
+            print(os.environ.get("AGENT_TEST_ENV"), file=sys.stderr)
         if {leader_exit!r}:
             sys.exit(1 if {terminal!r} == "nonzero" else 0)
         time.sleep(60)
@@ -419,7 +447,10 @@ async def test_cancellation_cleans_grandchildren_in_the_owned_process_group(
         f"""
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         grandchild = subprocess.Popen([sys.executable, "-c", {grandchild_code!r}])
-        Path({str(family)!r}).write_text(json.dumps([os.getpid(), grandchild.pid]))
+        target = Path({str(family)!r})
+        pending = target.with_suffix(".tmp")
+        pending.write_text(json.dumps([os.getpid(), grandchild.pid]))
+        pending.replace(target)
         time.sleep(60)
     """,
         name="child",
@@ -601,6 +632,7 @@ async def test_timeout_terminates_process_group_before_releasing_quota(
     monkeypatch.setattr(adapter, "_HARD_TIMEOUT_MARGIN_SECONDS", 0.05, raising=False)
     monkeypatch.setattr(adapter, "_TERMINATE_GRACE_SECONDS", 0.05, raising=False)
     command, ready = hanging_cli(tmp_path, ignore_term=ignore_term)
+    processes = track_processes(monkeypatch)
     gate = CapacityGate(1)
     task = asyncio.create_task(
         adapter.run_antigravity(
@@ -619,6 +651,7 @@ async def test_timeout_terminates_process_group_before_releasing_quota(
             await asyncio.wait_for(task, 2)
         assert caught.value.reason == "timeout"
         assert_clean(state, gate)
+        assert_pipes_drained(processes)
         async with gate.lease():
             assert gate.in_use == 1
     finally:
@@ -839,15 +872,17 @@ async def test_terminal_exit_cleans_remaining_descendants(
         hold_pipes=False,
         terminal=terminal,
     )
+    monkeypatch.setenv("AGENT_TEST_ENV", "PRIVATE_ENV")
+    processes = track_processes(monkeypatch)
     gate = CapacityGate(1)
     task = asyncio.create_task(
         adapter.run_antigravity(
-            None,
-            [],
+            "PRIVATE_MODEL",
+            [{"role": "user", "content": "PRIVATE_QUERY"}],
             provider_name="agy",
             command=str(command),
             timeout_seconds=1,
-            pass_env=(),
+            pass_env=("AGENT_TEST_ENV",),
             quota=gate,
         )
     )
@@ -859,7 +894,12 @@ async def test_terminal_exit_cleans_remaining_descendants(
             with pytest.raises(ExecutionFailure) as caught:
                 await asyncio.wait_for(task, 2)
             assert caught.value.reason == reason
-            assert "private-payload" not in str(caught.value)
+            failure = caught.value
+            assert failure.__context__ is None and failure.__cause__ is None
+            details = str(failure) + repr(failure) + repr(vars(failure))
+            for marker in ("private-payload", "PRIVATE_", "--output-format", str(command)):
+                assert marker not in details
+        assert_pipes_drained(processes)
         # This orphan has no inherited pipes. killpg returns before SIGKILL is
         # necessarily delivered, and waitpid can only acknowledge the leader.
         children = state["children"]
@@ -1307,6 +1347,40 @@ async def test_signal_errors_keep_cleanup_bounded_and_preserve_outcome(
         await asyncio.gather(task, return_exceptions=True)
         for process in processes:
             await asyncio.wait_for(process.wait(), 1)
+
+
+@pytest.mark.parametrize("partial", ["", '{"pid":'])
+async def test_wait_for_json_retries_incomplete_ready_file(tmp_path: Path, partial: str) -> None:
+    ready = tmp_path / "ready.json"
+    ready.write_text(partial)
+    asyncio.get_running_loop().call_soon(ready.write_text, '{"pid": 42}')
+    assert await wait_for_json(ready) == {"pid": 42}
+
+
+@pytest.mark.parametrize("missing", [False, True])
+async def test_wait_for_json_reports_persistent_error_at_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: bool
+) -> None:
+    import json
+
+    ready = tmp_path / "ready.json"
+    if not missing:
+        ready.write_text("{")
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    clock = ManualClock()
+    monkeypatch.setattr(loop, "time", lambda: real_time() + clock.now)
+    loop.call_soon(setattr, clock, "now", 3.1)
+    with pytest.raises(TimeoutError if missing else json.JSONDecodeError):
+        await wait_for_json(ready)
+    assert clock.now == 3.1
+
+
+async def test_wait_for_json_rejects_non_object(tmp_path: Path) -> None:
+    ready = tmp_path / "ready.json"
+    ready.write_text("[]")
+    with pytest.raises(AssertionError):
+        await wait_for_json(ready)
 
 
 @pytest.mark.parametrize("timeout_seconds", [3600, 7200])

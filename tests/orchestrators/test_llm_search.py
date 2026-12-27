@@ -54,7 +54,7 @@ async def test_same_model_instances_use_their_own_prompt_and_parser(
 ) -> None:
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     local = data["providers"]["local"]
-    local.update(protocol=protocol, api_endpoint=endpoint)
+    local["instances"][0].update(protocol=protocol, endpoint=endpoint)
     local["credentials"] = [
         {"api_url": f"https://member{i}.test", "api_key_env": f"KEY{i}"} for i in range(2)
     ]
@@ -64,6 +64,8 @@ async def test_same_model_instances_use_their_own_prompt_and_parser(
     for name, interface, temperature in rows:
         local["instances"].append(
             {
+                "protocol": protocol,
+                "endpoint": endpoint,
                 "name": name,
                 "interface": interface,
                 "enabled": True,
@@ -195,7 +197,7 @@ def _orchestrator(
         search_view=search_view(
             *(
                 llm_instance(
-                    pooled_test_llm(clients[item.provider]), item, api_endpoint="chat_completions"
+                    pooled_test_llm(clients[item.provider]), item, endpoint="chat_completions"
                 )
                 for item in invocations
             )
@@ -290,7 +292,7 @@ async def test_llm_search_does_not_advance_fetch_public_cursor(tmp_path: Path) -
     orchestrator = SearchExecutor(
         search_view=search_view(
             *(
-                llm_instance(clients[item.provider], item, api_endpoint="chat_completions")
+                llm_instance(clients[item.provider], item, endpoint="chat_completions")
                 for item in (search_first, search_failed)
             )
         ),
@@ -449,7 +451,7 @@ async def test_llm_search_debug_events_cover_invocations_parse_failures_and_pers
         search_view=search_view(
             *(
                 llm_instance(
-                    pooled_test_llm(clients[item.provider]), item, api_endpoint="chat_completions"
+                    pooled_test_llm(clients[item.provider]), item, endpoint="chat_completions"
                 )
                 for item in (good, malformed, failed)
             )
@@ -546,7 +548,7 @@ async def test_protocol_retry_has_one_provider_terminal_outcome(
         )
         orchestrator = SearchExecutor(
             search_view=search_view(
-                llm_instance(pooled_test_llm(client), invocation, api_endpoint="chat_completions")
+                llm_instance(pooled_test_llm(client), invocation, endpoint="chat_completions")
             ),
             store=URLStore(),
             result_writer=ResultWriter(tmp_path / "results"),

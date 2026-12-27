@@ -33,8 +33,10 @@ async def test_enabled_deepseek_doctor_stays_local(
     providers.update(
         {
             "deepseek": {
-                "search": [{"enabled": True}],
-                "fetch": [{"enabled": True}],
+                "instances": [
+                    {"name": "search", "interface": "web", "endpoint": "search", "enabled": True},
+                    {"name": "fetch", "interface": "fetch", "endpoint": "fetch", "enabled": True},
+                ],
                 "credentials": [member],
             }
         }

@@ -4,6 +4,7 @@ import os
 import re
 import runpy
 from collections.abc import Iterator
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -37,12 +38,8 @@ def artifacts() -> Iterator[tuple[Path, Path]]:
         yield files
 
 
-@pytest.mark.parametrize("mode", ["base", "mcp"])
-def test_candidate_wheel(tool: Installation, artifacts: tuple[Path, Path], mode: str) -> None:
-    wheel, _ = artifacts
-    extra = "[mcp]" if mode == "mcp" else ""
-    tool.install(f"{NAME}{extra} @ {wheel.as_uri()}")
-    tool.check(VERSION, mcp=bool(extra))
+def _check_candidate(tool: Installation, source: Path, mode: str) -> None:
+    tool.install_candidate(source, mcp=mode == "mcp")
     print(
         tool.run(
             tool.python,
@@ -56,18 +53,21 @@ def test_candidate_wheel(tool: Installation, artifacts: tuple[Path, Path], mode:
     )
 
 
-def test_candidate_sdist(tool: Installation, artifacts: tuple[Path, Path]) -> None:
+@pytest.mark.parametrize("mode", ["base", "mcp"])
+def test_candidate_wheel(tool: Installation, artifacts: tuple[Path, Path], mode: str) -> None:
+    wheel, _ = artifacts
+    _check_candidate(tool, wheel, mode)
+
+
+@pytest.mark.parametrize("mode", ["base", "mcp"])
+def test_candidate_sdist(tool: Installation, artifacts: tuple[Path, Path], mode: str) -> None:
     _, sdist = artifacts
-    tool.install(f"{NAME}[mcp] @ {sdist.as_uri()}")
-    tool.check(VERSION, mcp=True)
+    _check_candidate(tool, sdist, mode)
 
 
-def test_candidate_checkout(tool: Installation) -> None:
-    checkout = tool.copy_checkout()
-    tool.install(".", cwd=checkout)
-    tool.check(VERSION, mcp=False)
-    tool.install(".[mcp]", "--reinstall", cwd=checkout)
-    tool.check(VERSION, mcp=True)
+@pytest.mark.parametrize("mode", ["base", "mcp"])
+def test_candidate_checkout(tool: Installation, mode: str) -> None:
+    _check_candidate(tool, tool.copy_checkout(), mode)
 
 
 def _template_script() -> str:
@@ -84,13 +84,13 @@ def test_official_tag_upgrade_and_uninstall(tool: Installation) -> None:
     config.parent.mkdir(parents=True)
     config.write_bytes(b"# private config\n")
 
-    tool.install_tag("7.0.0", mcp=False)
+    tool.install_tag("0.18.0", mcp=False)
     tool.upgrade()
-    tool.check_tag("7.0.0", mcp=False)
+    tool.check_tag("0.18.0", mcp=False)
     assert config.read_bytes() == b"# private config\n"
     assert result.read_bytes() == b"{}\n"
 
-    tool.install_tag("7.1.0", mcp=True)
+    tool.install_tag("0.19.0", mcp=True)
     assert tool.run(tool.python, "-I", "-c", _template_script()).startswith("Keeping ")
     assert config.read_bytes() == b"# private config\n"
     tool.uninstall()
@@ -99,33 +99,103 @@ def test_official_tag_upgrade_and_uninstall(tool: Installation) -> None:
     assert not paths.socket_file.exists()
 
 
-def test_official_legacy_template_is_rejected(tool: Installation) -> None:
-    # Use the real tagged downloads. A network error must not satisfy this check.
-    tool.install_tag("7.1.0", mcp=True)
-    config = RuntimePaths.from_home(tool.home).config_file
-    check = f"""
-try:
-    exec({_template_script()!r}, {{}})
-except ValueError as exc:
-    if str(exc) != "Obsolete provider settings":
-        raise
-else:
-    raise AssertionError("accepted a legacy template")
+def _official_template_script(version: str, expected: bytes) -> str:
+    # Observe the README's actual requests and reads in the installed interpreter.
+    origin = f"https://raw.githubusercontent.com/Dingxingdi/{NAME}/refs/tags/v{version}"
+    return f"""
+from contextlib import contextmanager
+from hashlib import sha256
+from unittest.mock import patch
+from urllib.request import urlopen
+
+received = []
+files = ["pyproject.toml", "config.example.toml"]
+
+@contextmanager
+def checked_download(url, *, timeout):
+    assert len(received) < len(files)
+    name = files[len(received)]
+    assert url == {origin!r} + "/" + name
+    with urlopen(url, timeout=timeout) as response:
+        read = response.read
+        data = None
+
+        def checked_read():
+            nonlocal data
+            assert data is None
+            data = read()
+            return data
+
+        with patch.object(response, "read", checked_read):
+            yield response
+    assert data is not None
+    if name == "config.example.toml":
+        assert sha256(data).hexdigest() == {sha256(expected).hexdigest()!r}, name
+    received.append(name)
+
+with patch("urllib.request.urlopen", checked_download):
+    try:
+        exec({_template_script()!r}, {{}})
+    except ValueError as exc:
+        if type(exc) is not ValueError or exc.args != ("Obsolete provider settings",):
+            raise
+        assert received == files
+    else:
+        raise AssertionError("accepted a legacy template")
 """
-    tool.run(tool.python, "-I", "-c", check)
-    assert not config.parent.exists() or not list(config.parent.iterdir())
-    # A manually installed historical template must still survive uninstall.
-    expected = tool.tag_template("7.1.0")
-    config.parent.mkdir(parents=True, exist_ok=True)
-    config.write_bytes(expected)
-    tool.uninstall()
-    assert config.read_bytes() == expected
+
+
+def _run_official_template_probe(tool: Installation, version: str, script: str) -> None:
+    # Keep the exact exception assertions in the probe. Only a fixed exit code
+    # crosses the installed interpreter boundary when a check fails.
+    project_error = f"v{version} does not declare {NAME} {version}"
+    wrapper = f"""
+from http.client import HTTPException
+from urllib.error import HTTPError
+try:
+    exec({script!r}, {{}})
+except HTTPError as exc:
+    raise SystemExit(41 if exc.code in (404, 410) else 42)
+except (HTTPException, OSError):
+    raise SystemExit(42)
+except AssertionError as exc:
+    raise SystemExit(44 if exc.args == ("accepted a legacy template",) else 43)
+except ValueError as exc:
+    if str(exc).startswith("Incomplete download: "):
+        raise SystemExit(42)
+    raise SystemExit(43 if exc.args == ({project_error!r},) else 44)
+"""
+    labels = {41: "missing object", 42: "network", 43: "identity", 44: "format"}
+    tool.run(
+        tool.python,
+        "-I",
+        "-c",
+        wrapper,
+        probe_failures={
+            code: f"official template v{version}: {label}" for code, label in labels.items()
+        },
+    )
+
+
+def test_official_legacy_template_is_rejected() -> None:
+    for version, mcp in (("0.18.0", False), ("0.19.0", True)):
+        with isolated_installation() as tool:
+            tool.install_tag(version, mcp=mcp)
+            config = RuntimePaths.from_home(tool.home).config_file
+            expected = tool.tag_template(version)
+            script = _official_template_script(version, expected)
+            _run_official_template_probe(tool, version, script)
+            assert not config.parent.exists() or not list(config.parent.iterdir())
+            # A manually installed historical template must still survive uninstall.
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_bytes(expected)
+            tool.uninstall()
+            assert config.read_bytes() == expected
 
 
 def test_candidate_template_install(tool: Installation, artifacts: tuple[Path, Path]) -> None:
     wheel, _ = artifacts
-    tool.install(f"{NAME} @ {wheel.as_uri()}")
-    tool.check(VERSION, mcp=False)
+    tool.install_candidate(wheel, mcp=False)
     # This checkout can share a version number with a pre-migration release.
     # Exercise the real installed CLI and README script, serving only the two
     # candidate files locally in place of the not-yet-published GitHub responses.

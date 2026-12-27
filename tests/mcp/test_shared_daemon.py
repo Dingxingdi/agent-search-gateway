@@ -17,7 +17,9 @@ from unittest.mock import patch
 
 import httpx
 import pytest
+from mcp import types
 from mcp.client import Client
+from mcp.shared.exceptions import MCPError
 
 from agent_search_gateway.cli.commands import run_command
 from agent_search_gateway.cli.parser import build_parser
@@ -107,16 +109,33 @@ async def _web_daemon(paths: RuntimePaths) -> AsyncIterator[list[str]]:
         {
             "providers": {
                 "tavily": {
-                    "search": [{"enabled": True}],
-                    "extract": [{"enabled": True}],
+                    "instances": [
+                        {
+                            "name": "search",
+                            "interface": "web",
+                            "endpoint": "search",
+                            "enabled": True,
+                        },
+                        {
+                            "name": "extract",
+                            "interface": "fetch",
+                            "endpoint": "extract",
+                            "enabled": True,
+                        },
+                    ],
                     "credentials": [{"api_key_env": "TEST_KEY", "api_url": "https://tavily.test"}],
                 },
                 "chat": {
                     "type": "llm",
-                    "protocol": "openai",
-                    "api_endpoint": "chat_completions",
                     "instances": [
-                        {"name": stage, "interface": "processing", "model": stage, "enabled": True}
+                        {
+                            "protocol": "openai",
+                            "endpoint": "chat_completions",
+                            "name": stage,
+                            "interface": "processing",
+                            "model": stage,
+                            "enabled": True,
+                        }
                         for stage in _STAGES
                     ],
                     "credentials": [{"api_key_env": "LLM_TEST", "api_url": "https://llm.test"}],
@@ -212,8 +231,10 @@ async def _options_daemon(paths: RuntimePaths) -> AsyncIterator[list[httpx.Reque
         return _completion(request)
 
     defaults = {
-        "search": [
+        "instances": [
             {
+                "interface": "web",
+                "endpoint": "search",
                 "name": "web",
                 "enabled": True,
                 "extra_body": {
@@ -226,27 +247,35 @@ async def _options_daemon(paths: RuntimePaths) -> AsyncIterator[list[httpx.Reque
                         }
                     },
                 },
-            }
-        ],
-        "extract": [
+            },
             {
+                "interface": "fetch",
+                "endpoint": "extract",
                 "name": "fetch",
                 "enabled": True,
                 "extra_body": {"advanced_settings": {"fetch_policy": {"max_age_seconds": 7200}}},
-            }
+            },
         ],
     }
     academic = {
-        "works": [{"name": "academic", "enabled": True}],
+        "instances": [
+            {"interface": "academic", "endpoint": "works", "name": "academic", "enabled": True}
+        ],
         "credentials": [{"api_url": "https://crossref.test"}],
     }
     chat = {
         "type": "llm",
-        "protocol": "openai",
-        "api_endpoint": "chat_completions",
         "credentials": [{"api_url": "https://llm.test", "api_key_env": "TEST_KEY"}],
         "instances": [
-            {"enabled": True, "model": "lookup", "extra_body": {"temperature": 1, "top_p": 0.9}}
+            {
+                "name": "web",
+                "interface": "web",
+                "protocol": "openai",
+                "endpoint": "chat_completions",
+                "enabled": True,
+                "model": "lookup",
+                "extra_body": {"temperature": 1, "top_p": 0.9},
+            }
         ],
     }
     async with _gateway(
@@ -260,19 +289,60 @@ async def _options_daemon(paths: RuntimePaths) -> AsyncIterator[list[httpx.Reque
         yield calls
 
 
-async def _socket_text(paths: RuntimePaths, tool: str, arguments: dict[str, object]) -> str:
+async def _socket_response(
+    paths: RuntimePaths, tool: str, arguments: dict[str, object]
+) -> Response:
     reader, writer = await asyncio.open_unix_connection(paths.socket_file)
     try:
         writer.write(json.dumps({"type": tool, **arguments}).encode() + b"\n")
         await writer.drain()
         line = await reader.readline()
         assert line.endswith(b"\n")
-        response = parse_response_frame(line[:-1])
-        assert isinstance(response, SuccessResponse)
-        return response.text
+        return parse_response_frame(line[:-1])
     finally:
         writer.close()
         await writer.wait_closed()
+
+
+async def _socket_text(paths: RuntimePaths, tool: str, arguments: dict[str, object]) -> str:
+    response = await _socket_response(paths, tool, arguments)
+    assert isinstance(response, SuccessResponse)
+    return response.text
+
+
+async def test_display_fields_rejected_by_mcp_and_gateway(
+    web_daemon: tuple[RuntimePaths, list[str]], frontend: Frontend
+) -> None:
+    paths, calls = web_daemon
+    fetch: dict[str, object] = {"url": "https://example.test/", "focus": None}
+    search: dict[str, object] = {"keywords": ["q"]}
+    async with asyncio.timeout(25), frontend("auto") as client:
+        for field in ("model", "interface", "protocol", "endpoint"):
+            display = {field: "private-marker"}
+            for tool, arguments in (
+                ("search", {**search, **display}),
+                ("search", {**search, "providers": {"tavily": [display]}}),
+                ("fetch", {**fetch, **display}),
+                ("fetch", {**fetch, "options": {"tavily": display}}),
+                ("fetch", {**fetch, "options": {"tavily": {"instances": {"extract": display}}}}),
+            ):
+                with pytest.raises(MCPError) as rejected:
+                    await client.call_tool(tool, arguments)
+                assert rejected.value.code == types.INVALID_PARAMS
+                assert "private-marker" not in str(rejected.value)
+                response = await _socket_response(paths, tool, arguments)
+                assert isinstance(response, ErrorResponse)
+                assert response.error is ErrorCode.BAD_REQUEST
+                assert "private-marker" not in response.message
+
+        # A syntactically valid but incompatible target reaches the daemon as a business call.
+        for tool, arguments in (
+            ("search", {**search, "providers": {"tavily": [{"instance": "extract"}]}}),
+            ("fetch", {**fetch, "options": {"tavily": {"instances": {"search": {}}}}}),
+        ):
+            error = _text(await client.call_tool(tool, arguments), error=True)
+            assert error.startswith("bad_request:")
+    assert not calls and not list(paths.results_dir.glob("*.jsonl"))
 
 
 async def _check_search_results(
@@ -381,6 +451,9 @@ async def test_fetch_options_do_not_force_decodo_or_bypass_cache(
         frontend("auto") as client,
     ):
         url = "https://example.org/"
+        providers = json.loads(_text(await client.call_tool("status")))["providers"]
+        assert {"decodo", "firecrawl"} <= providers.keys()
+        assert not calls
         args = mcp_request_examples()["decodo"]
         assert args["url"] == url
         assert _text(await client.call_tool("fetch", args)) == _ARTICLE
@@ -726,7 +799,9 @@ async def test_fetch_reuses_suppressed_candidate_across_frontends(mcp_home: Path
         return httpx.Response(200, json={"message": {"items": [paper]}})
 
     crossref = {
-        "works": [{"name": "academic", "enabled": True}],
+        "instances": [
+            {"interface": "academic", "endpoint": "works", "name": "academic", "enabled": True}
+        ],
         "credentials": [{"api_url": "https://crossref.test"}],
     }
     async with (
@@ -824,7 +899,7 @@ async def test_explicit_entries_reach_selected_model_invocations(
                     clients[name],
                     LLMInvocation(name, model),
                     instance=instance,
-                    api_endpoint="chat_completions",
+                    endpoint="chat_completions",
                 )
                 for name, instance, model in models
             )
@@ -1177,9 +1252,16 @@ async def _quota_gateway(paths: RuntimePaths, upstream: _QuotaBarrier) -> AsyncI
 
     chat = {
         "type": "llm",
-        "protocol": "openai",
-        "api_endpoint": "chat_completions",
-        "instances": [{"interface": "academic", "enabled": True, "model": "papers"}],
+        "instances": [
+            {
+                "name": "academic",
+                "protocol": "openai",
+                "endpoint": "chat_completions",
+                "interface": "academic",
+                "enabled": True,
+                "model": "papers",
+            }
+        ],
         "credential_strategy": "round_robin",
         "credentials": [member("papers"), member("alternate")],
     }
@@ -1323,8 +1405,16 @@ _STATUS_CONFIG = """
 max_attempts = 1
 
 [providers.tavily]
-search = [{ enabled = true }]
-extract = [{ enabled = true }]
+[[providers.tavily.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
+enabled = true
+[[providers.tavily.instances]]
+name = "extract"
+interface = "fetch"
+endpoint = "extract"
+enabled = true
 [[providers.tavily.credentials]]
 api_key_env = "KEY_A"
 api_url = "https://endpoint-marker.test"
@@ -1333,9 +1423,9 @@ rate_limits = [{ requests = 10, period_seconds = 60 }]
 
 [providers.PaperAlias]
 type = "llm"
-protocol = "openai"
-api_endpoint = "chat_completions"
 [[providers.PaperAlias.instances]]
+protocol = "openai"
+endpoint = "chat_completions"
 enabled = true
 interface = "academic"
 name = "papers"
@@ -1347,9 +1437,13 @@ api_url = "https://model.test"
 
 [providers.internal_stage]
 type = "llm"
+[[providers.internal_stage.instances]]
+name = "processing"
 protocol = "openai"
-api_endpoint = "chat_completions"
-instances = [{ enabled = true, interface = "processing", model = "stage-marker" }]
+endpoint = "chat_completions"
+interface = "processing"
+model = "stage-marker"
+enabled = true
 [[providers.internal_stage.credentials]]
 api_key_env = "KEY_B"
 api_url = "https://private.test"
@@ -1375,6 +1469,21 @@ _STATUS_PRIVATE = (
     "internal_stage",
     "stage-marker",
 )
+
+
+async def _status_runtime(
+    paths: RuntimePaths, respond: Callable[[httpx.Request], httpx.Response]
+) -> Runtime:
+    config = resolve_config(
+        load_toml(paths.config_file),
+        builtin_definitions(),
+        {"KEY_A": "credential-marker", "KEY_B": "internal-key-marker"},
+    )
+    return await Runtime.build(
+        config,
+        paths,
+        http_client_factory=partial(httpx.AsyncClient, transport=httpx.MockTransport(respond)),
+    )
 
 
 class _StatusDaemon(ForegroundDaemon):
@@ -1424,7 +1533,14 @@ async def _status_clients(
             "tavily": _TAVILY_STATUS,
             alias: {
                 "type": "llm",
-                "instances": {"papers": {"interface": "academic", "model": "public-model"}},
+                "instances": {
+                    "papers": {
+                        "interface": "academic",
+                        "protocol": "openai",
+                        "endpoint": "chat_completions",
+                        "model": "public-model",
+                    }
+                },
             },
         }
     )
@@ -1444,7 +1560,7 @@ async def _status_clients(
             '  provider="tavily" type=native instance="extract" interface=fetch '
             'endpoint="extract"\n'
             f'  provider="{alias}" type=llm instance="papers" interface=academic '
-            'model="public-model"\n'
+            'protocol="openai" endpoint="chat_completions" model="public-model"\n'
             "Read-only snapshot. Restart after configuration changes. "
             "This list does not indicate health or remaining quota.\n"
         )
@@ -1460,6 +1576,82 @@ async def _status_clients(
         assert (result.returncode, result.stdout, result.stderr) == (expected_code, output, "")
         if daemon:
             assert daemon.received[start:] == [control] * count
+
+
+async def test_status_names_roundtrip_across_cli_stdio_and_http(mcp_home: Path) -> None:
+    paths = RuntimePaths.from_home(mcp_home)
+    paths.config_file.parent.mkdir(parents=True)
+    initial = _STATUS_CONFIG.replace('interface = "academic"', 'interface = "web"')
+    paths.config_file.write_text(initial)
+    updated = initial.replace("PaperAlias", "NewAlias").replace('"papers"', '"New Name"')
+    calls: list[tuple[str, str]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append((request.url.host, body["model"]))
+        content = web_markdown("https://example.test/llm", "Selected result")
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    async def check(daemon: _StatusDaemon, alias: str, name: str) -> None:
+        start = len(daemon.received)
+        before = len(calls)
+        code, output, stderr = await _filtering_cli(paths, ["status"])
+        assert (code, stderr) == (0, "")
+        _assert_public_only(output)
+        rows = [line for line in output.splitlines() if line.startswith("  provider=")]
+        assert rows == [
+            '  provider="tavily" type=native instance="search" interface=web endpoint="search"',
+            '  provider="tavily" type=native instance="extract" interface=fetch endpoint="extract"',
+            f'  provider="{alias}" type=llm instance="{name}" interface=web '
+            'protocol="openai" endpoint="chat_completions" model="public-model"',
+        ]
+        match = re.match(r"  provider=(.+) type=llm instance=(.+) interface=", rows[-1])
+        assert match
+        provider, instance = map(json.loads, match.groups())
+        selectors = [{provider: [{"instance": instance}]}]
+        for client in (stdio, http):
+            status = _text(await client.call_tool("status"))
+            _assert_public_only(status)
+            inventory = json.loads(status)
+            assert inventory["running"] is True
+            providers = inventory["providers"]
+            assert list(providers) == ["tavily", alias]
+            assert providers["tavily"] == _TAVILY_STATUS
+            assert list(providers["tavily"]["instances"]) == ["search", "extract"]
+            provider = next(key for key, row in providers.items() if row["type"] == "llm")
+            instances = providers[provider]["instances"]
+            assert instances == {
+                name: {
+                    "interface": "web",
+                    "protocol": "openai",
+                    "endpoint": "chat_completions",
+                    "model": "public-model",
+                }
+            }
+            selectors.append({provider: [{"instance": next(iter(instances))}]})
+        assert daemon.received[start:] == [b'{"type":"status"}\n'] * 3
+        assert len(calls) == before
+
+        argv = ["search", "--question", "q", "--providers", json.dumps(selectors[0])]
+        result = _successful_path(await _filtering_cli(paths, argv)).read_text()
+        assert json.loads(result)["abstract"] == "Selected result"
+        for client, selector in zip((stdio, http), selectors[1:], strict=True):
+            assert (
+                await _search_file_text(client, paths, question="q", providers=selector) == result
+            )
+        assert calls[before:] == [("model.test", "public-model")] * 3
+        assert len(daemon.received) == start + 6
+
+    with captured_stdio(mcp_home) as capture:
+        async with asyncio.timeout(25), capture.client as stdio, http_frontend(mcp_home) as http:
+            for alias, name in (("PaperAlias", "papers"), ("NewAlias", "New Name")):
+                runtime = await _status_runtime(paths, respond)
+                daemon = _StatusDaemon(paths, runtime)
+                async with _running_daemon(daemon):
+                    await check(daemon, alias, name)
+                    if alias == "PaperAlias":
+                        paths.config_file.write_text(updated)
+                        await check(daemon, alias, name)
 
 
 async def test_status_follows_daemon_restart_in_one_session(
@@ -1482,19 +1674,6 @@ async def test_status_follows_daemon_restart_in_one_session(
             return httpx.Response(429, headers={"Retry-After": "20"}, json={})
         hit = {"url": "https://article.test/page", "content": "Abstract"}
         return httpx.Response(200, json={"results": [hit]})
-
-    async def build() -> Runtime:
-        registry = builtin_definitions()
-        config = resolve_config(
-            load_toml(paths.config_file),
-            registry,
-            {"KEY_A": "credential-marker", "KEY_B": "internal-key-marker"},
-        )
-        return await Runtime.build(
-            config,
-            paths,
-            http_client_factory=partial(httpx.AsyncClient, transport=httpx.MockTransport(respond)),
-        )
 
     async def check(daemon: _StatusDaemon, runtime: Runtime, alias: str) -> None:
         def state() -> tuple[object, ...]:
@@ -1522,7 +1701,7 @@ async def test_status_follows_daemon_restart_in_one_session(
             _assert_public_only(str(vars(record)))
         assert state() == before
 
-    a = await build()
+    a = await _status_runtime(paths, respond)
     first = _StatusDaemon(paths, a)
     config_b = _STATUS_CONFIG.replace("PaperAlias", "NewAlias")
     async with asyncio.timeout(35), _running_daemon(first), frontend("auto") as client:
@@ -1572,7 +1751,7 @@ async def test_status_follows_daemon_restart_in_one_session(
             await _status_clients(mcp_home, client, None, None)
             assert not paths.socket_file.exists()
             paths.config_file.write_text(config_b)
-            b = await build()
+            b = await _status_runtime(paths, respond)
             second = _StatusDaemon(paths, b)
             async with _running_daemon(second):
                 assert not second.received

@@ -19,6 +19,10 @@ def live_status(providers: PublicInventory | None) -> str:
     lines = ["[ok] daemon running"]
     if providers is None:
         lines.append("[info] provider list unavailable")
+        lines.append(
+            "Check that CLI, MCP server and daemon versions match. "
+            "Check which Agent instances are enabled before restarting the daemon."
+        )
     elif not providers:
         lines.append("Enabled public instances: (none)")
     else:
@@ -29,6 +33,8 @@ def live_status(providers: PublicInventory | None) -> str:
                     f"  provider={json.dumps(provider.name)} type={provider.kind} "
                     f"instance={json.dumps(row.name)} interface={row.interface}"
                 )
+                if row.protocol is not None:
+                    label += f" protocol={json.dumps(row.protocol)}"
                 if row.endpoint is not None:
                     label += f" endpoint={json.dumps(row.endpoint)}"
                 if row.model is not None:

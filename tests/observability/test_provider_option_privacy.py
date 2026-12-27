@@ -77,6 +77,108 @@ def _assert_clean(value: object) -> None:
         assert "private%2Fname+%2B+value" not in value
 
 
+async def test_status_doctor_and_failed_calls_hide_connection_and_agent_details(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from io import StringIO
+
+    from agent_search_gateway.mcp.adapter import AdapterFailure, GatewayAdapter
+    from agent_search_gateway.observability import configure_debug_logging
+    from tests.acceptance.test_gateway_workflows import _filtering_cli, _running_daemon
+    from tests.support.agent_cli import write_fake_cli
+    from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+
+    paths = RuntimePaths(tmp_path / "config.toml", tmp_path / "d.sock", tmp_path / "results")
+    env = {
+        "POST_KEY": "private-post-key",
+        "SEARCH_KEY": "private-authorization",
+        "AGENT_TEST_VAR": "private-environment",
+    }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    launched = tmp_path / "launched"
+    command = write_fake_cli(
+        tmp_path,
+        f"""
+        assert "72.987s" in sys.argv
+        assert os.environ["AGENT_TEST_VAR"] == "private-environment"
+        Path({str(launched)!r}).touch()
+        sys.stderr.write("private-stderr " + os.environ["AGENT_TEST_VAR"])
+        sys.exit(1)
+        """,
+        name="private-command",
+    )
+    toml = (
+        PROCESSOR_TOML
+        + PUBLIC_POOL_TOML
+        + f"""
+    [retry]
+    max_attempts = 1
+    [providers.lookup]
+    type = "llm"
+    credentials = [{{api_key_env = "SEARCH_KEY", api_url = "https://private-address.test"}}]
+    [[providers.lookup.instances]]
+    name = "online"
+    interface = "web"
+    protocol = "openai"
+    endpoint = "chat_completions"
+    model = "public-model"
+    extra_body = {{user = "private-default"}}
+
+    [providers.antigravity]
+    command = {json.dumps(str(command))}
+    timeout_seconds = 72.987
+    pass_env = ["AGENT_TEST_VAR"]
+    [[providers.antigravity.instances]]
+    name = "local"
+    interface = "web"
+    """
+    )
+    sent: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(400, json={"error": {"message": "private-response"}})
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+    log_file = tmp_path / "debug.log"
+    stderr = StringIO()
+    session = configure_debug_logging(log_file, stderr=stderr)
+    try:
+        async with quota_runtime(tmp_path, toml, env, factory) as runtime:
+            daemon = ForegroundDaemon(
+                paths, runtime_factory=lambda: runtime, debug=True, logging_session=session
+            )
+            adapter = GatewayAdapter(paths)
+            async with _running_daemon(daemon):
+                doctor = await _filtering_cli(paths, ["doctor"])
+                assert doctor[0] == 0 and "configuration valid" in doctor[1]
+                status = await _filtering_cli(paths, ["status"])
+                assert status[0] == 0 and 'protocol="openai"' in status[1]
+                snapshot = await adapter.status()
+                assert list(json.loads(snapshot)["providers"]) == ["lookup", "antigravity"]
+                assert not sent and not launched.exists()
+                with pytest.raises(AdapterFailure) as failure:
+                    await adapter.search({"question": "query"})
+                assert failure.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+                assert await adapter.status() == snapshot
+    finally:
+        session.close()
+
+    assert launched.exists()
+    (request,) = sent
+    assert request.url.host == "private-address.test"
+    assert request.headers["authorization"] == "Bearer private-authorization"
+    assert json.loads(request.content)["user"] == "private-default"
+    logs = log_file.read_text() + stderr.getvalue()
+    assert "provider_failed" in logs
+    observed = repr((doctor, status, snapshot, failure.value, logs))
+    _assert_clean(observed)
+    assert "72.987s" not in observed and "AGENT_TEST_VAR" not in observed
+
+
 async def test_selection_privacy_distinguishes_public_and_private_siblings() -> None:
     import tomllib
     from contextlib import aclosing
@@ -92,21 +194,35 @@ async def test_selection_privacy_distinguishes_public_and_private_siblings() -> 
     data["providers"].update(
         tavily={
             "credentials": credentials,
-            "search": [
-                {"name": "fast", "enabled": True},
-                {"name": "deep", "enabled": True, "extra_body": {"x": "private-default"}},
+            "instances": [
+                {"interface": "web", "endpoint": "search", "name": "fast", "enabled": True},
+                {
+                    "interface": "web",
+                    "endpoint": "search",
+                    "name": "deep",
+                    "enabled": True,
+                    "extra_body": {"x": "private-default"},
+                },
             ],
         },
         valyu={
             "credentials": credentials,
-            "search": [
-                {"name": "web", "enabled": True},
-                {"name": "papers", "interface": "academic", "enabled": True},
+            "instances": [
+                {"interface": "web", "endpoint": "search", "name": "web", "enabled": True},
+                {"endpoint": "search", "name": "papers", "interface": "academic", "enabled": True},
             ],
         },
         unpaywall={
             "credentials": [{"contact_email_env": "CONTACT"}],
-            "doi": [{"enabled": True, "extra_body": {"x": "private-oa"}}],
+            "instances": [
+                {
+                    "name": "doi",
+                    "interface": "resolve",
+                    "endpoint": "doi",
+                    "enabled": True,
+                    "extra_body": {"x": "private-oa"},
+                }
+            ],
         },
     )
     data["providers"]["local"]["instances"][0]["extra_body"] = {"x": "private-processing"}
@@ -207,7 +323,15 @@ async def test_bound_search_repeated_calls_keep_identity_and_request_id(tmp_path
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     data["providers"]["tavily"] = {
         "credentials": [{"api_key_env": "KEY", "api_url": "https://source.test"}],
-        "search": [{"name": "deep", "enabled": True, "extra_body": {"x": "private-default"}}],
+        "instances": [
+            {
+                "interface": "web",
+                "endpoint": "search",
+                "name": "deep",
+                "enabled": True,
+                "extra_body": {"x": "private-default"},
+            }
+        ],
     }
     data["retry"] = {"max_attempts": 1}
     config = resolve_config(
@@ -317,7 +441,15 @@ async def test_oa_private_default_follows_resolver_into_shared_lookup(
     data["retry"] = {"max_attempts": 1}
     data["providers"]["unpaywall"] = {
         "credentials": [{"contact_email_env": "CONTACT"}],
-        "doi": [{"enabled": True, "name": "lookup", "extra_body": {"x": "private-oa"}}],
+        "instances": [
+            {
+                "interface": "resolve",
+                "endpoint": "doi",
+                "enabled": True,
+                "name": "lookup",
+                "extra_body": {"x": "private-oa"},
+            }
+        ],
     }
     config = resolve_config(
         data,
@@ -367,9 +499,13 @@ max_attempts = 1
 
 [providers.first]
 type = "llm"
+[[providers.first.instances]]
+name = "web"
+interface = "web"
 protocol = "openai"
-api_endpoint = "chat_completions"
-instances = [{ enabled = true, model = "initial" }]
+endpoint = "chat_completions"
+enabled = true
+model = "initial"
 [[providers.first.credentials]]
 api_url = "https://first.test"
 api_key_env = "KEY_A"
@@ -377,18 +513,25 @@ rate_limits = [{ requests = 1, period_seconds = 10 }]
 
 [providers.second]
 type = "llm"
-protocol = "openai"
-api_endpoint = "chat_completions"
 [[providers.second.instances]]
+name = "academic"
+protocol = "openai"
+endpoint = "chat_completions"
 interface = "academic"
 enabled = true
 model = "paper"
 extra_body = { tag = "private-default" }
 [[providers.second.instances]]
+name = "fetch"
+protocol = "openai"
+endpoint = "chat_completions"
 interface = "fetch"
 enabled = true
 model = "page"
 [[providers.second.instances]]
+name = "processing"
+protocol = "openai"
+endpoint = "chat_completions"
 interface = "processing"
 enabled = true
 model = "review"
@@ -545,18 +688,20 @@ async def test_private_stage_only_fault_is_safe_over_socket_without_fallback(
     config = """
     [providers.review]
     type = "llm"
-    protocol = "openai"
-    api_endpoint = "chat_completions"
     credentials = [
         { api_url = "https://a.test", api_key_env = "KEY_A" },
         { api_url = "https://b.test", api_key_env = "KEY_B" },
     ]
     [[providers.review.instances]]
+    protocol = "openai"
+    endpoint = "chat_completions"
     name = "backup"
     interface = "processing"
     enabled = true
     model = "backup"
     [[providers.review.instances]]
+    protocol = "openai"
+    endpoint = "chat_completions"
     name = "primary"
     interface = "processing"
     enabled = true
@@ -694,7 +839,7 @@ async def test_private_llm_stage_and_provider_failure_diagnostics(tmp_path: Path
 
     item = LLMInvocation("main", "m")
     bound = llm_instance(
-        pooled_test_llm(ReflectedFailure("main")), item, api_endpoint="chat_completions"
+        pooled_test_llm(ReflectedFailure("main")), item, endpoint="chat_completions"
     )
     orchestrator = SearchExecutor(
         search_view=search_view(bound),
@@ -794,8 +939,15 @@ async def test_alphaxiv_partial_failure_preserves_only_safe_branch_diagnostics(
         + """
     [providers.alphaxiv]
     credentials = [{ api_url = "https://service.test", api_key_env = "KEY" }]
-    lookup_paper = [{ enabled = true }]
-    [[providers.alphaxiv.discover_papers]]
+[[providers.alphaxiv.instances]]
+name = "lookup_paper"
+interface = "academic"
+endpoint = "lookup_paper"
+enabled = true
+    [[providers.alphaxiv.instances]]
+    name = "discover_papers"
+    interface = "academic"
+    endpoint = "discover_papers"
     enabled = true
     extra_body = { difficulty = 5, filter = "private-option" }
     """
@@ -1224,7 +1376,7 @@ async def test_search_model_rejection_is_private_and_does_not_change_fetch(kind:
             logger=logger,
         )
         view = search_view(
-            llm_instance(pooled_test_llm(adapter), default, api_endpoint="chat_completions")
+            llm_instance(pooled_test_llm(adapter), default, endpoint="chat_completions")
         )
         if kind in {"model", "equal", "both"}:
             model = default.model if kind == "equal" else _MARK

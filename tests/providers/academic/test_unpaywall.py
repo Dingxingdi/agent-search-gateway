@@ -30,8 +30,20 @@ FIXTURES = Path(__file__).parents[2] / "fixtures" / "providers" / "academic" / "
     ids=["doi", "email", "contact", "auth", "callback", "list", "object", "null"],
 )
 def test_disabled_unpaywall_validates_resolve_defaults(key: str, value: object) -> None:
-    table = {"doi": [{"enabled": False, "extra_body": {key: value}}]}
-    with pytest.raises(ConfigFailure, match=r"providers\.unpaywall\.doi\[0\]\.extra_body") as exc:
+    table = {
+        "instances": [
+            {
+                "name": "doi",
+                "interface": "resolve",
+                "endpoint": "doi",
+                "enabled": False,
+                "extra_body": {key: value},
+            }
+        ]
+    }
+    with pytest.raises(
+        ConfigFailure, match=r"providers\.unpaywall\.instances\[0\]\.extra_body"
+    ) as exc:
         resolve_with_postprocessor(
             {"providers": {"unpaywall": table}},
             {},
@@ -47,9 +59,17 @@ def test_enabled_resolve_options_cannot_override_member_identity_or_query(key: s
             {"contact_email_env": "FIRST"},
             {"contact_email_env": "SECOND", "api_url": "https://oa.test/v2?ten%61nt=bound"},
         ],
-        "doi": [{"enabled": True, "extra_body": {key: "override"}}],
+        "instances": [
+            {
+                "name": "doi",
+                "interface": "resolve",
+                "endpoint": "doi",
+                "enabled": True,
+                "extra_body": {key: "override"},
+            }
+        ],
     }
-    with pytest.raises(ConfigFailure, match=r"providers\.unpaywall\.doi\[0\]\.extra_body"):
+    with pytest.raises(ConfigFailure, match=r"providers\.unpaywall\.instances\[0\]\.extra_body"):
         resolve_with_postprocessor(
             {"providers": {"unpaywall": resolver}},
             {"FIRST": "first@example.test", "SECOND": "second@example.test"},
@@ -70,7 +90,15 @@ def test_resolve_defaults_fit_each_credential_query(static_query: bool) -> None:
             {"contact_email_env": "SHORT"},
             {"contact_email_env": "LONG", "api_url": endpoint},
         ],
-        "doi": [{"enabled": True, "extra_body": fields}],
+        "instances": [
+            {
+                "name": "doi",
+                "interface": "resolve",
+                "endpoint": "doi",
+                "enabled": True,
+                "extra_body": fields,
+            }
+        ],
     }
     data = {"providers": {"unpaywall": resolver}}
     environ = {"SHORT": "a@example.test", "LONG": "long+tag@example.test"}
@@ -78,7 +106,9 @@ def test_resolve_defaults_fit_each_credential_query(static_query: bool) -> None:
     assert instance.interface == "resolve" and instance.enabled
 
     fields["filter"] += "y"
-    with pytest.raises(ConfigFailure, match=r"providers\.unpaywall\.doi\[0\]\.extra_body") as exc:
+    with pytest.raises(
+        ConfigFailure, match=r"providers\.unpaywall\.instances\[0\]\.extra_body"
+    ) as exc:
         resolve_with_postprocessor(data, environ)
     assert "long+tag" not in str(exc.value)
     assert "filter" not in str(exc.value)

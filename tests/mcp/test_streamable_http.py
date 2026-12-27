@@ -38,6 +38,9 @@ async def test_http_endpoint_discovers_tools_and_calls_without_daemon_probe(
             tools = (await client.list_tools()).tools
             assert {tool.name for tool in tools} == {"search", "fetch", "status"}
             assert all(tool.output_schema is None for tool in tools)
+            status = next(tool for tool in tools if tool.name == "status")
+            assert status.description and "protocol" in status.description
+            assert "multiple paid calls" in status.description
             assert not rpc.calls and not list(mcp_home.iterdir())
             for name, invalid in (
                 ("fetch", {"url": "https://example.test/item", "options": ["private-marker"]}),

@@ -1,9 +1,15 @@
 """Logical LLM client sharing a credential pool."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 
-from ...contracts.execution import ChatMessage, FetchReservation, LLMInvocation, PreparedLLMClient
+from ...contracts.execution import (
+    ChatMessage,
+    FetchReservation,
+    LLMAdapters,
+    LLMInvocation,
+    LLMPair,
+)
 from ...credentials.pool import CredentialPool, CredentialReservation
 from ...credentials.rate_limit import SelectionBudget
 from ...input_limits import PreparedInput
@@ -12,14 +18,16 @@ from ...input_limits import PreparedInput
 class PooledLLMClient:
     def __init__(
         self,
-        pool: CredentialPool[PreparedLLMClient],
-        prepare_request: Callable[[LLMInvocation, Sequence[ChatMessage]], PreparedInput],
+        pool: CredentialPool[LLMAdapters],
+        pair: LLMPair,
+        first: LLMAdapters,
     ) -> None:
         self.name = pool.name
         self._pool = pool
-        self._prepare_request = prepare_request
+        self._pair = pair
+        self._prepare_request = first[pair].prepare_request
 
-    async def try_reserve(self) -> CredentialReservation[PreparedLLMClient] | None:
+    async def try_reserve(self) -> CredentialReservation[LLMAdapters] | None:
         return await self._pool.try_reserve(set())
 
     async def wait_available(self, budget: SelectionBudget) -> None:
@@ -30,9 +38,7 @@ class PooledLLMClient:
     ) -> PreparedInput:
         return self._prepare_request(invocation, messages)
 
-    def require_reservation(
-        self, first: FetchReservation
-    ) -> CredentialReservation[PreparedLLMClient]:
+    def require_reservation(self, first: FetchReservation) -> CredentialReservation[LLMAdapters]:
         return self._pool.require_reservation(first)
 
     async def complete_text_reserved(
@@ -41,11 +47,13 @@ class PooledLLMClient:
         messages: Sequence[ChatMessage],
         prepared: PreparedInput,
         *,
-        first: CredentialReservation[PreparedLLMClient],
+        first: CredentialReservation[LLMAdapters],
         budget: SelectionBudget,
     ) -> str:
         return await self._pool.invoke(
-            lambda client: client.complete_text_prepared(invocation, messages, prepared),
+            lambda adapters: adapters[self._pair].complete_text_prepared(
+                invocation, messages, prepared
+            ),
             first=first,
             budget=budget,
         )
@@ -56,11 +64,13 @@ class PooledLLMClient:
         messages: Sequence[ChatMessage],
         prepared: PreparedInput,
         *,
-        first: CredentialReservation[PreparedLLMClient],
+        first: CredentialReservation[LLMAdapters],
         budget: SelectionBudget,
     ) -> Mapping[str, object]:
         return await self._pool.invoke(
-            lambda client: client.complete_json_prepared(invocation, messages, prepared),
+            lambda adapters: adapters[self._pair].complete_json_prepared(
+                invocation, messages, prepared
+            ),
             first=first,
             budget=budget,
         )
@@ -70,7 +80,8 @@ class PooledLLMClient:
     ) -> str:
         prepared = self._prepare_request(invocation, messages)
 
-        async def complete(client: PreparedLLMClient) -> str:
+        async def complete(adapters: LLMAdapters) -> str:
+            client = adapters[self._pair]
             if invocation.search_prepared:
                 return await client.complete_text_prepared(
                     deepcopy(invocation), deepcopy(messages), prepared
@@ -84,5 +95,7 @@ class PooledLLMClient:
     ) -> Mapping[str, object]:
         prepared = self._prepare_request(invocation, messages)
         return await self._pool.invoke(
-            lambda client: client.complete_json_prepared(invocation, messages, prepared)
+            lambda adapters: adapters[self._pair].complete_json_prepared(
+                invocation, messages, prepared
+            )
         )

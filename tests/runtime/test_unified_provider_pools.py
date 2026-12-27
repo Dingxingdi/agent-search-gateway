@@ -28,9 +28,11 @@ from agent_search_gateway.runtime.bindings import bind_processing
 from agent_search_gateway.url_normalization import normalize_url
 from tests.runtime.conftest import configured_capacity, only_member
 from tests.support.alphaxiv import AlphaXivRecorder
-from tests.support.controlled import ManualClock
+from tests.support.controlled import ControlledProvider, ManualClock
 from tests.support.http import llm_text_response
 from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+from tests.support.instance_gateway import HTTPHandler
+from tests.support.mixed_llm import mixed_toml
 from tests.support.unified_quotas import QuotaClock
 
 
@@ -40,9 +42,16 @@ def _providers(**declarations: object) -> ResolvedConfig:
             "providers": {
                 "model": {
                     "type": "llm",
-                    "protocol": "openai",
-                    "api_endpoint": "chat_completions",
-                    "instances": [{"interface": "processing", "model": "fixture", "enabled": True}],
+                    "instances": [
+                        {
+                            "name": "processing",
+                            "protocol": "openai",
+                            "endpoint": "chat_completions",
+                            "interface": "processing",
+                            "model": "fixture",
+                            "enabled": True,
+                        }
+                    ],
                     "credentials": [{"api_url": "https://model.test", "api_key_env": "MODEL"}],
                 },
                 **declarations,
@@ -64,7 +73,7 @@ def _credentials() -> list[dict[str, object]]:
 @asynccontextmanager
 async def _views(
     providers: ResolvedConfig,
-    respond: Callable[[httpx.Request], httpx.Response],
+    respond: HTTPHandler,
     *,
     timeout: float = 1,
 ) -> AsyncIterator[runtime.RuntimeBindings]:
@@ -82,6 +91,80 @@ def _processor(views: runtime.RuntimeBindings) -> PooledLLMClient:
     return target
 
 
+@pytest.mark.parametrize(
+    ("strategy", "next_host"), [("round_robin", "m1.test"), ("fill_first", "m0.test")]
+)
+async def test_mixed_instances_share_round_robin_and_cooldown(
+    monkeypatch: pytest.MonkeyPatch, strategy: str, next_host: str
+) -> None:
+    clock = QuotaClock(monkeypatch)
+    first, second = _credentials()
+    first["min_interval_seconds"] = 3
+    mixed = tomllib.loads(mixed_toml())["providers"]["mixed"]
+    mixed.update(credential_strategy=strategy, credentials=[first, second])
+    peer = {**mixed, "credentials": [{**first, "api_url": "https://peer.test"}]}
+    providers = _providers(mixed=mixed, peer=peer)
+    held = ControlledProvider()
+    sent: list[tuple[str, str, float]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        sent.append((request.url.host, request.url.path, clock.now))
+        if len(sent) == 1:
+            return httpx.Response(429, headers={"Retry-After": "10"})
+        reply = llm_text_response(request, "ok")
+        return await held.run(reply) if request.url.host == "peer.test" else reply
+
+    async with _views(providers, respond, timeout=30) as views, asyncio.timeout(3):
+
+        async def send(endpoint: str, provider: str = "mixed") -> None:
+            bound = views.search_view[InstanceKey(provider, f"web-{endpoint}")]
+            invocation = bound.resolved.invocation
+            assert isinstance(invocation, LLMInvocation)
+            assert isinstance(bound.target, PooledLLMClient)
+            messages = [{"role": "user", "content": "q"}]
+            assert await bound.target.complete_text(invocation, messages) == "ok"
+
+        await send("chat_completions")
+        await clock.advance_to(3)
+        async with asyncio.TaskGroup() as group:
+            group.create_task(send("messages", "peer"))
+            await clock.wait_until_sleeping(10)
+            # The ordinary interval expired, but the 429 still blocks the first key.
+            await send("responses")
+            await _processor(views).complete_text(
+                LLMInvocation("model", "fixture"), [{"role": "user", "content": "q"}]
+            )
+            assert sent == [
+                ("m0.test", "/v1/chat/completions", 0),
+                ("m1.test", "/v1/chat/completions", 0),
+                ("m1.test", "/v1/responses", 3),
+                ("model.test", "/v1/chat/completions", 3),
+            ]
+            await clock.advance_to(10)
+            await held.entered.wait()
+            await clock.advance_to(13)
+            # Only the peer's logical lease now prevents using the first key.
+            await send("interactions")
+            held.release.set()
+
+        await send("messages")
+        async with asyncio.TaskGroup() as group:
+            group.create_task(send("responses", "peer"))
+            await clock.wait_until_sleeping(16)
+            await clock.advance_to(16)
+        await clock.advance_to(19)
+        # Both keys are now eligible. The last mixed call used the first key.
+        await send("responses")
+        assert sent[4:] == [
+            ("peer.test", "/v1/messages", 10),
+            ("m1.test", "/v1beta/interactions", 13),
+            ("m0.test", "/v1/messages", 13),
+            ("peer.test", "/v1/responses", 16),
+            (next_host, "/v1/responses", 19),
+        ]
+        assert not clock.sleepers
+
+
 @pytest.mark.parametrize("prior_failure", [False, True])
 async def test_shared_quota_race_spends_only_the_remaining_selection_budget(
     prior_failure: bool, caplog: pytest.LogCaptureFixture
@@ -97,14 +180,23 @@ async def test_shared_quota_race_spends_only_the_remaining_selection_budget(
     providers = _providers(
         model={
             "type": "llm",
-            "protocol": "openai",
-            "api_endpoint": "chat_completions",
-            "instances": [{"interface": "processing", "model": "fixture", "enabled": True}],
+            "instances": [
+                {
+                    "name": "processing",
+                    "protocol": "openai",
+                    "endpoint": "chat_completions",
+                    "interface": "processing",
+                    "model": "fixture",
+                    "enabled": True,
+                }
+            ],
             "credentials": [{**shared, "api_url": "https://model.test"}],
         },
         valyu={
             "credentials": credentials,
-            "search": [{"enabled": True, "interface": "academic"}],
+            "instances": [
+                {"name": "search", "endpoint": "search", "enabled": True, "interface": "academic"}
+            ],
         },
     )
     clock = ManualClock()
@@ -185,7 +277,9 @@ async def test_duplicate_key_cannot_bypass_cooldown_but_another_key_can_send() -
     providers = _providers(
         valyu={
             "credentials": [first, {**first, "api_url": "https://alias.test"}, other],
-            "search": [{"enabled": True}],
+            "instances": [
+                {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+            ],
         }
     )
     hosts: list[str] = []
@@ -225,16 +319,29 @@ def _valyu_config(strategy: str) -> ResolvedConfig:
         valyu={
             "credentials": _credentials(),
             "credential_strategy": strategy,
-            "search": [
-                {"enabled": True, "extra_body": {"max_num_results": 4}},
+            "instances": [
                 {
+                    "name": "search",
+                    "interface": "web",
+                    "endpoint": "search",
+                    "enabled": True,
+                    "extra_body": {"max_num_results": 4},
+                },
+                {
+                    "endpoint": "search",
                     "name": "papers",
                     "interface": "academic",
                     "enabled": True,
                     "extra_body": {"max_num_results": 5},
                 },
+                {
+                    "name": "contents",
+                    "interface": "fetch",
+                    "endpoint": "contents",
+                    "enabled": True,
+                    "extra_body": {"max_price": 2},
+                },
             ],
-            "contents": [{"enabled": True, "extra_body": {"max_price": 2}}],
         }
     )
 
@@ -321,9 +428,27 @@ async def test_alphaxiv_shares_paper_and_content_cursor_without_web_search() -> 
     config = _native_config(
         alphaxiv={
             "credentials": _credentials(),
-            "lookup_paper": [{"enabled": True}],
-            "discover_papers": [{"enabled": True, "extra_body": {"difficulty": 5}}],
-            "get_paper_content": [{"enabled": True}],
+            "instances": [
+                {
+                    "name": "lookup_paper",
+                    "interface": "academic",
+                    "endpoint": "lookup_paper",
+                    "enabled": True,
+                },
+                {
+                    "name": "discover_papers",
+                    "interface": "academic",
+                    "endpoint": "discover_papers",
+                    "enabled": True,
+                    "extra_body": {"difficulty": 5},
+                },
+                {
+                    "name": "get_paper_content",
+                    "interface": "fetch",
+                    "endpoint": "get_paper_content",
+                    "enabled": True,
+                },
+            ],
         }
     )
     recorder = AlphaXivRecorder()
@@ -361,7 +486,9 @@ async def test_resolver_cache_and_postprocessing_only_pool_are_local_to_each_ass
     providers = _providers(
         unpaywall={
             "credentials": [{"contact_email_env": "CONTACT"}],
-            "doi": [{"enabled": True}],
+            "instances": [
+                {"name": "doi", "interface": "resolve", "endpoint": "doi", "enabled": True}
+            ],
         }
     )
     sends: list[str] = []
@@ -393,22 +520,36 @@ async def test_equal_keys_share_quota_but_keep_clients_cursors_and_retry_routes(
     providers = _providers(
         model={
             "type": "llm",
-            "protocol": "openai",
-            "api_endpoint": "chat_completions",
             "use_proxy": False,
             "credentials": [
                 {**member, "api_url": f"https://llm{i}.test"}
                 for i, member in enumerate(_credentials())
             ],
             "instances": [
-                {"enabled": True, "model": "fixture"},
-                {"enabled": True, "interface": "processing", "model": "fixture"},
+                {
+                    "name": "web",
+                    "interface": "web",
+                    "protocol": "openai",
+                    "endpoint": "chat_completions",
+                    "enabled": True,
+                    "model": "fixture",
+                },
+                {
+                    "name": "processing",
+                    "protocol": "openai",
+                    "endpoint": "chat_completions",
+                    "enabled": True,
+                    "interface": "processing",
+                    "model": "fixture",
+                },
             ],
         },
         valyu={
             "credentials": _credentials(),
-            "contents": [{"enabled": True}],
-            "search": [{"enabled": True}],
+            "instances": [
+                {"name": "contents", "interface": "fetch", "endpoint": "contents", "enabled": True},
+                {"name": "search", "interface": "web", "endpoint": "search", "enabled": True},
+            ],
         },
     )
     direct = ssl.create_default_context()
@@ -471,7 +612,14 @@ async def test_equal_keys_share_quota_but_keep_clients_cursors_and_retry_routes(
 
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_partial_assembly_closes_each_allocated_client_once(cancel: bool) -> None:
-    providers = _providers(valyu={"credentials": _credentials(), "search": [{"enabled": True}]})
+    providers = _providers(
+        valyu={
+            "credentials": _credentials(),
+            "instances": [
+                {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+            ],
+        }
+    )
     closed: list[int] = []
     clients: list[httpx.AsyncClient] = []
     allocated = asyncio.Event()
@@ -510,14 +658,36 @@ async def test_tavily_search_and_extract_instances_rotate_one_pool() -> None:
         order=[{"provider": "tavily", "instance": "advanced"}],
         tavily={
             "credentials": _credentials(),
-            "search": [
-                {"name": "fast", "enabled": True, "extra_body": {"search_depth": "basic"}},
-                {"name": "deep", "enabled": True, "extra_body": {"search_depth": "advanced"}},
-                {"name": "off"},
-            ],
-            "extract": [
-                {"name": "basic", "enabled": True, "extra_body": {"extract_depth": "basic"}},
-                {"name": "advanced", "enabled": True, "extra_body": {"extract_depth": "advanced"}},
+            "instances": [
+                {
+                    "interface": "web",
+                    "endpoint": "search",
+                    "name": "fast",
+                    "enabled": True,
+                    "extra_body": {"search_depth": "basic"},
+                },
+                {
+                    "interface": "web",
+                    "endpoint": "search",
+                    "name": "deep",
+                    "enabled": True,
+                    "extra_body": {"search_depth": "advanced"},
+                },
+                {"interface": "web", "endpoint": "search", "enabled": False, "name": "off"},
+                {
+                    "interface": "fetch",
+                    "endpoint": "extract",
+                    "name": "basic",
+                    "enabled": True,
+                    "extra_body": {"extract_depth": "basic"},
+                },
+                {
+                    "interface": "fetch",
+                    "endpoint": "extract",
+                    "name": "advanced",
+                    "enabled": True,
+                    "extra_body": {"extract_depth": "advanced"},
+                },
             ],
         },
     )
@@ -572,9 +742,15 @@ async def test_resolver_only_cache_and_cursor_are_local_to_each_build() -> None:
             "credentials": [
                 {"contact_email_env": "CONTACT", "api_url": f"https://oa{i}.test"} for i in range(2)
             ],
-            "doi": [{"name": "oa", "enabled": True}],
+            "instances": [
+                {"interface": "resolve", "endpoint": "doi", "name": "oa", "enabled": True}
+            ],
         },
-        tavily={"search": [{"enabled": False}]},
+        tavily={
+            "instances": [
+                {"name": "search", "interface": "web", "endpoint": "search", "enabled": False}
+            ]
+        },
     )
     clients: list[httpx.AsyncClient] = []
     sends: list[str] = []
@@ -657,13 +833,26 @@ async def test_native_key_shares_gates_but_not_clients_or_instance_defaults(
         tavily={
             "credentials": [credential],
             "use_proxy": False,
-            "search": [
-                {"enabled": True, "name": name, "extra_body": {"include_domains": [domain]}}
-                for name, domain in (("first", "a.test"), ("second", "b.test"))
+            "instances": [
+                *(
+                    {
+                        "endpoint": "search",
+                        "interface": "web",
+                        "enabled": True,
+                        "name": name,
+                        "extra_body": {"include_domains": [domain]},
+                    }
+                    for name, domain in (("first", "a.test"), ("second", "b.test"))
+                ),
+                {"endpoint": "extract", "name": "extract", "interface": "fetch", "enabled": True},
             ],
-            "extract": [{"enabled": True}],
         },
-        valyu={"credentials": [credential], "search": [{"enabled": True}]},
+        valyu={
+            "credentials": [credential],
+            "instances": [
+                {"name": "search", "interface": "web", "endpoint": "search", "enabled": True}
+            ],
+        },
     )
     routes: list[bool] = []
 
@@ -713,10 +902,23 @@ async def test_shared_key_cooldown_follows_the_actual_instance_across_providers(
     config = _native_config(
         tavily={
             "credentials": [shared],
-            "search": [{"enabled": True, "name": name} for name in ("fast", "deep")],
+            "instances": [
+                {"endpoint": "search", "interface": "web", "enabled": True, "name": name}
+                for name in ("fast", "deep")
+            ],
         },
-        valyu={"credentials": [shared], "search": [{"enabled": True, "name": "peer"}]},
-        exa={"credentials": [independent], "search": [{"enabled": True, "name": "free"}]},
+        valyu={
+            "credentials": [shared],
+            "instances": [
+                {"interface": "web", "endpoint": "search", "enabled": True, "name": "peer"}
+            ],
+        },
+        exa={
+            "credentials": [independent],
+            "instances": [
+                {"interface": "web", "endpoint": "search", "enabled": True, "name": "free"}
+            ],
+        },
     )
     config = replace(config, retry=RetryPolicy(1, 0, 0, 30))
     reading, resume = asyncio.Event(), asyncio.Event()
@@ -792,7 +994,10 @@ async def test_retries_precede_member_and_instance_fallback(
     data["providers"]["local"]["credentials"][0]["max_concurrency"] = 1
     data["providers"]["tavily"] = {
         "credentials": _credentials(),
-        "extract": [{"enabled": True, "name": name} for name in ("basic", "advanced")],
+        "instances": [
+            {"endpoint": "extract", "interface": "fetch", "enabled": True, "name": name}
+            for name in ("basic", "advanced")
+        ],
     }
     config = resolve_config(
         data, builtin_definitions(), {"FIRST": "a", "SECOND": "b", "POST_KEY": "a"}

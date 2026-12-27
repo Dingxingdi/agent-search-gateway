@@ -2,13 +2,30 @@
 
 import asyncio
 import json
+import logging
+import time
 from collections.abc import Callable, Sequence
+from pathlib import Path
 
+import httpx
 import pytest
 
 from agent_search_gateway import input_limits
 from agent_search_gateway.contracts.execution import ChatMessage
+from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.requests import FetchOverrides, SearchEntry, SearchRequest
+from agent_search_gateway.credentials.rate_limit import SelectionBudget
+from agent_search_gateway.errors import ExecutionFailure
+from agent_search_gateway.fetch.options import FetchPreflight
 from agent_search_gateway.llm import prompts
+from agent_search_gateway.llm.stages import llm_search_markdown
+from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor
+from agent_search_gateway.runtime.assembly import Runtime
+from agent_search_gateway.search.plan import LLMCall, prepare_plan
+from agent_search_gateway.url_normalization import normalize_url
+from tests.support.academic_diagnostics import event_fields
+from tests.support.http import llm_text_response
+from tests.support.mixed_llm import ENDPOINTS, mixed_runtime, mixed_toml, wire_bytes
 
 MARKER = "[... truncated ...]"
 
@@ -31,8 +48,6 @@ def _encode(messages: Sequence[ChatMessage]) -> bytes:
 
 @pytest.mark.parametrize("multibody", [False, True])
 def test_near_limit_json_keeps_the_available_context(multibody: bool) -> None:
-    import httpx
-
     def encode(messages: Sequence[ChatMessage]) -> bytes:
         envelope = {"model": "m", "messages": [dict(message) for message in messages]}
         return httpx.Request("POST", "https://example.test/chat", json=envelope).content
@@ -228,8 +243,6 @@ def test_projector_masks_original_ranges_across_real_encoding_cuts(
     transport: str,
     structured: bool,
 ) -> None:
-    import httpx
-
     from agent_search_gateway import observability
     from agent_search_gateway.providers.agent.antigravity_cli import _prepare_prompt
     from tests.support.logging import structured_test_logger
@@ -509,21 +522,15 @@ def test_builders_protect_explicit_segments_and_preserve_wire_text(
 
 
 async def test_search_model_cost_is_protected_before_reserving_a_credential() -> None:
-    import httpx
-
     from agent_search_gateway.concurrency import CapacityGate
-    from agent_search_gateway.contracts.execution import PreparedLLMClient
-    from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest
-    from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+    from agent_search_gateway.credentials.pool import CredentialMember
     from agent_search_gateway.credentials.retry import RetryPolicy
-    from agent_search_gateway.errors import ExecutionFailure
     from agent_search_gateway.observability import SecretValue
     from agent_search_gateway.providers.http import HttpExecutor
     from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
-    from agent_search_gateway.providers.llm.pooled import PooledLLMClient
     from agent_search_gateway.runtime.bindings import BoundInstance
-    from agent_search_gateway.search.plan import LLMCall, prepare_plan
     from tests.support.instance_config import declare
+    from tests.support.llm_stages import single_pair_client
 
     model = 'new/中"'
     messages = prompts.llm_search_messages("x" * 64)
@@ -543,12 +550,31 @@ async def test_search_model_cost_is_protected_before_reserving_a_credential() ->
             "providers": {
                 "main": {
                     "type": "llm",
-                    "protocol": "openai",
-                    "api_endpoint": "chat_completions",
                     "instances": [
-                        {"name": "default", "enabled": True, "model": "m"},
-                        {"name": "exact", "enabled": True, "model": model},
-                        {"name": "oversized", "enabled": True, "model": model + "x"},
+                        {
+                            "interface": "web",
+                            "protocol": "openai",
+                            "endpoint": "chat_completions",
+                            "name": "default",
+                            "enabled": True,
+                            "model": "m",
+                        },
+                        {
+                            "interface": "web",
+                            "protocol": "openai",
+                            "endpoint": "chat_completions",
+                            "name": "exact",
+                            "enabled": True,
+                            "model": model,
+                        },
+                        {
+                            "interface": "web",
+                            "protocol": "openai",
+                            "endpoint": "chat_completions",
+                            "name": "oversized",
+                            "enabled": True,
+                            "model": model + "x",
+                        },
                     ],
                 }
             }
@@ -565,12 +591,8 @@ async def test_search_model_cost_is_protected_before_reserving_a_credential() ->
             retry_policy=policy,
             request_body_bytes=len(expected),
         )
-        pool = CredentialPool[PreparedLLMClient]("llm", "main", [CredentialMember(client, gate)])
-        provider = PooledLLMClient(pool, client.prepare_request)
-        view = {
-            item.key: BoundInstance(item, provider, main.protocol, main.api_endpoint)
-            for item in main.instances
-        }
+        provider = single_pair_client("main", [CredentialMember(client, gate)])
+        view = {item.key: BoundInstance(item, provider) for item in main.instances}
         request = SearchRequest(
             question="x" * 64, providers={"main": (SearchEntry("oversized"), SearchEntry("exact"))}
         )
@@ -584,3 +606,125 @@ async def test_search_model_cost_is_protected_before_reserving_a_credential() ->
         assert await provider.complete_text(exact.invocation, messages) == "ok"
     assert attempts == [expected]
     assert gate.in_use == 0
+
+
+# A 120-byte body leaves 80 leading and 20 trailing bytes when the 19-byte marker
+# replaces its 20-byte middle. JSON must also escape the quote, backslash and newline.
+_HEAD = 'PRIVATE_中文😀"\\\n' + "h" * 59
+_TAIL = "t" * 13 + "尾🙂"
+_QUESTION = _HEAD + "x" * 20 + _TAIL
+_TOPIC = '保留 "focus" 🙂'
+_URL = normalize_url("https://example.test/中文😀?q=PRIVATE_%22%5C")
+_READER = InstanceKey("mixed", "reader")
+
+
+async def _invoke_mixed(
+    runtime: Runtime, route: str, model: str, override: dict[str, object] | None
+) -> None:
+    if route == "search":
+        request = SearchRequest(
+            question=_QUESTION, providers={"mixed": (SearchEntry(model, override),)}
+        )
+        [call] = prepare_plan(request, runtime.bindings.search_view).require_calls()
+        assert isinstance(call, LLMCall)
+        await llm_search_markdown(
+            call.client,
+            call.invocation,
+            call.question,
+            call.interface,
+            logger=logging.getLogger(__name__),
+            monotonic=time.monotonic,
+        )
+    elif route == "fetch":
+        view = runtime.bindings.fetch_view
+        options = {"mixed": FetchOverrides(extra_body=override)} if override else {}
+        prepared = FetchPreflight(view).prepare_fetch_options(options, url=_URL)
+        reader = view[_READER].fetch_provider()
+        ticket = await reader.try_reserve_fetch()
+        assert ticket is not None
+        await reader.fetch_reserved(
+            _URL, ticket, SelectionBudget(1), effective_options=prepared[_READER]
+        )
+    else:
+        assert route == "processing" and override is None
+        await runtime.fetch_orchestrator._stages.focus_summary(_QUESTION, _TOPIC)
+
+
+@pytest.mark.parametrize("endpoint", ENDPOINTS)
+@pytest.mark.parametrize(
+    ("route", "with_override"),
+    [("search", False), ("search", True), ("fetch", False), ("fetch", True), ("processing", False)],
+)
+@pytest.mark.parametrize("boundary", ["exact", "one-short", "protected"])
+async def test_mixed_endpoint_budget_matches_wire_bytes(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint: str,
+    route: str,
+    with_override: bool,
+    boundary: str,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway.providers.http")
+    monkeypatch.setattr(caplog.handler, "formatter", KeyValueFormatter(SecretRedactor([])))
+    model = {"search": f"web-{endpoint}", "fetch": "reader", "processing": "processor"}[route]
+    override: dict[str, object] | None = {"vendor": 'PRIVATE_选项"\\'} if with_override else None
+
+    def reference(body: str) -> bytes:
+        if route == "search":
+            messages = prompts.llm_search_messages(body)
+        elif route == "fetch":
+            messages = prompts.fetch_content_messages(body)
+        else:
+            messages = prompts.focus_summary_messages(body, _TOPIC)
+        return wire_bytes(endpoint, model, messages, **(override or {}))
+
+    original = reference(_URL if route == "fetch" else _QUESTION)
+    limit = len(original)
+    if boundary == "one-short":
+        limit -= 1
+    elif boundary == "protected":
+        limit = len(reference("")) - 1
+    toml = mixed_toml(fetch=endpoint, processing=endpoint)
+    toml += f"\n[input_limits]\nllm_request_body_bytes = {limit}\n"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "a.test":
+            raise httpx.ConnectError("offline")
+        return llm_text_response(request, "## Content\nok")
+
+    async with mixed_runtime(tmp_path, toml, respond) as (runtime, calls):
+        # A generated Fetch URL is wholly protected, even one byte over budget.
+        if boundary == "protected" or (route == "fetch" and boundary == "one-short"):
+            with pytest.raises(ExecutionFailure) as caught:
+                await _invoke_mixed(runtime, route, model, override)
+            assert caught.value.reason == "input_budget_unfit"
+            assert not calls
+            reader = runtime.bindings.fetch_view[_READER].fetch_provider()
+            first = await reader.try_reserve_fetch()
+            second = await reader.try_reserve_fetch()
+            assert first is not None and second is not None
+            await first.release()
+            await second.release()
+            return
+
+        await _invoke_mixed(runtime, route, model, override)
+    expected = original if boundary == "exact" else reference(_HEAD + MARKER + _TAIL)
+    assert len(expected) == limit
+    assert [call.member for call in calls] == ["A", "B"]
+    for call in calls:
+        assert call.path == ENDPOINTS[endpoint][1]
+        assert call.content == expected
+    previews = event_fields(caplog.records, "upstream_body_preview")
+    assert len(previews) == 2
+    for preview in previews:
+        assert preview["request_body_original_bytes"] == len(original)
+        assert preview["request_body_sent_bytes"] == limit
+        assert preview["request_input_truncated"] is (boundary == "one-short")
+        if with_override or endpoint == "messages":
+            assert preview["request_body_preview"] is None
+            assert preview["response_body_preview"] is None
+        else:
+            assert "中文😀" in str(preview["request_body_preview"])
+            if route == "fetch":
+                assert "PRIVATE_" not in str(preview["request_body_preview"])
