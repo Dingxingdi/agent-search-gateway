@@ -15,6 +15,172 @@ from agent_search_gateway.providers.native.registry import builtin_definitions
 from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML, connect, declare
 
 
+def test_legacy_native_array_wins_over_incomplete_new_row(caplog: pytest.LogCaptureFixture) -> None:
+    data = tomllib.loads("""
+        [[providers.linkup.search]]
+        PRIVATE_OPTION = "PRIVATE_VALUE"
+
+        [[providers.linkup.instances]]
+        endpoint = "fetch"
+        interface = "fetch"
+    """)
+    with pytest.raises(ConfigFailure) as caught:
+        parse_instance_tables(data, builtin_definitions())
+    error = caught.value
+    assert error.code == ErrorCode.CONFIG_ERROR
+    assert "providers.linkup.search" in error.message
+    assert "[[providers.linkup.instances]]" in error.message
+    assert 'endpoint = "search"' in error.message
+    assert "name" in error.message and "interface" in error.message
+    assert "PRIVATE" not in repr(error) + error.message + caplog.text
+    assert error.__cause__ is error.__context__ is None
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "target", "hint"),
+    [
+        (
+            "[[providers.doubao.fetch]]",
+            "[[providers.doubao.fetch]]",
+            "doubao",
+            'endpoint = "fetch"',
+        ),
+        ("[providers.doubao.fetch]", "providers.doubao.fetch", "doubao", 'interface = "fetch"'),
+        ("[providers.arxiv.academic]", "providers.arxiv.academic", "arxiv", 'endpoint = "query"'),
+        ("[providers.linkup.search]", "providers.linkup.search", "linkup", "array"),
+        (
+            "[providers.firecrawl]\nsearch_limit=2",
+            "providers.firecrawl.search_limit",
+            "firecrawl",
+            "instances[].extra_body.limit",
+        ),
+        ("[oa_resolvers]", "oa_resolvers", "unpaywall", 'endpoint = "doi"'),
+        ("[web_providers]", "web_providers", "<name>", "fetch.order"),
+        ("[academic_providers]", "academic_providers", "<name>", "academic"),
+    ],
+)
+def test_native_migration_targets_explicit_instances(
+    source: str, path: str, target: str, hint: str
+) -> None:
+    data = tomllib.loads("[[providers.antigravity.instances]]\n" + source)
+    with pytest.raises(ConfigFailure) as caught:
+        parse_instance_tables(data, builtin_definitions())
+    message = caught.value.message
+    assert path in message and hint in message
+    assert f"[[providers.{target}.instances]]" in message
+    if source == "[providers.doubao.fetch]":
+        assert "[[providers.doubao.fetch]]" not in message
+
+
+@pytest.mark.parametrize("field", ["PRIVATE_OPTION", "extract"])
+def test_unregistered_arrays_are_not_treated_as_legacy_endpoints(
+    field: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    data = tomllib.loads(f'[[providers.linkup.{field}]]\nvalue = "PRIVATE_VALUE"')
+    with pytest.raises(ConfigFailure) as caught:
+        parse_instance_tables(data, builtin_definitions())
+    error = caught.value
+    assert error.code == ErrorCode.CONFIG_ERROR
+    assert "providers.linkup" in error.message
+    assert "removed" not in error.message and "endpoint =" not in error.message
+    assert field not in error.message
+    assert "PRIVATE" not in repr(error) + error.message + caplog.text
+    assert error.__cause__ is error.__context__ is None
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "target"),
+    [
+        ("[providers.linkup]", "linkup.api_url", "providers.linkup.credentials[].api_url"),
+        (
+            "[[providers.linkup.instances]]",
+            "linkup.instances[0].max_concurrency",
+            "providers.linkup.credentials[].max_concurrency",
+        ),
+        (
+            '[providers.primary]\ntype = "llm"',
+            "primary.api_key_env",
+            "providers.primary.credentials[].api_key_env",
+        ),
+        (
+            '[providers.primary]\ntype = "llm"\n[[providers.primary.instances]]',
+            "primary.instances[0].api_url",
+            "providers.primary.credentials[].api_url",
+        ),
+        (
+            '[providers.primary]\ntype = "llm"\n[[providers.primary.instances]]',
+            "primary.instances[0].use_proxy",
+            "belongs in providers.primary",
+        ),
+        (
+            "[[providers.linkup.credentials]]",
+            "linkup.credentials[0].credential_strategy",
+            "belongs in providers.linkup",
+        ),
+    ],
+)
+def test_misplaced_option_reports_its_owner_without_the_value(
+    source: str, path: str, target: str
+) -> None:
+    field = path.rsplit(".", 1)[-1]
+    data = tomllib.loads(f'{source}\n{field} = "PRIVATE"')
+    with pytest.raises(ConfigFailure) as caught:
+        parse_instance_tables(data, builtin_definitions())
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
+    assert f"providers.{path}" in caught.value.message
+    assert target in caught.value.message
+    assert "PRIVATE" not in caught.value.message
+
+
+@pytest.mark.parametrize("name", ["linkup", "antigravity"])
+def test_provider_kinds_are_known_before_legacy_checks(name: str) -> None:
+    data = tomllib.loads(f"""
+        [[providers.tavily.search]]
+        [providers.{name}]
+        type = "llm"
+    """)
+    with pytest.raises(ConfigFailure) as caught:
+        parse_instance_tables(data, builtin_definitions())
+    assert f"providers.{name} is reserved" in caught.value.message
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            "[[providers.linkup.instances]]\nextra_body.search.PRIVATE = true",
+            "providers.linkup.instances[0].extra_body.search",
+        ),
+        (
+            '[providers.local]\ntype = "llm"\n'
+            '[[providers.local.instances]]\napi_endpoint = "PRIVATE"',
+            "providers.local.instances[0].api_endpoint",
+        ),
+        (
+            "[[providers.linkup.instances]]\nuse_proxy = true",
+            "providers.linkup.instances[0].use_proxy",
+        ),
+    ],
+)
+def test_removed_row_fields_precede_other_incomplete_rows(source: str, expected: str) -> None:
+    data = tomllib.loads("[[providers.antigravity.instances]]\n" + source)
+    with pytest.raises(ConfigFailure) as caught:
+        parse_instance_tables(data, builtin_definitions())
+    assert expected in caught.value.message
+    assert "PRIVATE" not in caught.value.message
+
+
+def test_known_migrations_precede_unknown_provider_options() -> None:
+    data = tomllib.loads("""
+        [[providers.linkup.PRIVATE]]
+        [[providers.tavily.search]]
+    """)
+    with pytest.raises(ConfigFailure) as caught:
+        parse_instance_tables(data, builtin_definitions())
+    assert "[[providers.tavily.instances]]" in caught.value.message
+    assert "PRIVATE" not in caught.value.message
+
+
 def test_explicit_disabled_row_reserves_its_name() -> None:
     data = tomllib.loads("""
         [[providers.linkup.instances]]

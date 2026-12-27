@@ -8,13 +8,18 @@ from ..errors import ConfigFailure, ErrorCode
 
 WEB_ENDPOINT_KEYS = frozenset({"api_url", "search_api_url", "fetch_api_url"})
 _LIMIT_FIELDS = {"max_concurrency", "min_interval_seconds", "rate_limits"}
-_CREDENTIAL_FIELDS = WEB_ENDPOINT_KEYS | _LIMIT_FIELDS | {"api_key_env", "contact_email_env"}
-_SECRET_FIELDS = {"api_key", "contact_email", "secret"}
+_CONNECTION_FIELDS = {"credentials", "credential_strategy", "use_proxy"}
+_CREDENTIAL_FIELDS = (
+    WEB_ENDPOINT_KEYS
+    | _LIMIT_FIELDS
+    | {"api_key_env", "contact_email_env", "api_key", "contact_email", "secret"}
+    | {"default_max_concurrency"}
+)
 # Never interpolate arbitrary user-supplied keys in a configuration error.
 _DIAGNOSTIC_FIELDS = (
     _CREDENTIAL_FIELDS
-    | _SECRET_FIELDS
-    | {"web", "academic", "fetch", "resolve"}
+    | _CONNECTION_FIELDS
+    | {"web", "academic", "fetch", "resolve", "processing"}
     | {
         "alias",
         "search",
@@ -25,12 +30,9 @@ _DIAGNOSTIC_FIELDS = (
         "enabled",
         "model",
         "extra_body",
-        "credentials",
-        "credential_strategy",
         "type",
         "protocol",
         "api_endpoint",
-        "use_proxy",
         "command",
         "pass_env",
         "harness",

@@ -1,4 +1,5 @@
 import copy
+import tomllib
 from collections.abc import Callable
 from dataclasses import FrozenInstanceError
 from pathlib import Path
@@ -13,6 +14,68 @@ from agent_search_gateway.contracts.execution import AgentInvocation, LLMInvocat
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from tests.support.native_config import resolve_with_postprocessor
+
+
+@pytest.mark.parametrize(
+    ("parent", "extra", "path"),
+    [
+        ('protocol = "openai"', "", "protocol"),
+        ('api_endpoint = "responses"', "", "api_endpoint"),
+        ("", 'api_endpoint = "responses"', "instances[1].api_endpoint"),
+    ],
+)
+def test_legacy_pair_requires_protocol_and_endpoint_on_every_row(
+    parent: str, extra: str, path: str
+) -> None:
+    data = tomllib.loads(f"""
+        [providers.primary]
+        type = "llm"
+        {parent}
+        [[providers.primary.instances]]
+        name = "first"
+        interface = "web"
+        protocol = "openai"
+        endpoint = "responses"
+        model = "PRIVATE"
+        [[providers.primary.instances]]
+        name = "second"
+        interface = "processing"
+        protocol = "openai"
+        endpoint = "chat_completions"
+        enabled = false
+        {extra}
+    """)
+    with pytest.raises(ConfigFailure) as caught:
+        parse_instance_tables(data, {})
+    message = caught.value.message
+    assert caught.value.code == ErrorCode.CONFIG_ERROR
+    assert f"providers.primary.{path}" in message
+    assert "[[providers.primary.instances]]" in message
+    assert "protocol and endpoint" in message
+    assert "PRIVATE" not in message
+
+
+def test_removed_global_default_points_to_explicit_processing_instances() -> None:
+    data = tomllib.loads('[global_default_llm]\nmodel = "PRIVATE"')
+    with pytest.raises(ConfigFailure) as caught:
+        parse_instance_tables(data, {})
+    assert "global_default_llm" in caught.value.message
+    assert "[[providers.<name>.instances]]" in caught.value.message
+    assert "fetch_llm" in caught.value.message
+    assert "PRIVATE" not in caught.value.message
+
+
+def test_llm_migration_escapes_control_characters_in_the_provider_name() -> None:
+    data = tomllib.loads(r"""
+        [providers."local\nmodel"]
+        type = "llm"
+        protocol = "PRIVATE"
+    """)
+    with pytest.raises(ConfigFailure) as caught:
+        parse_instance_tables(data, {})
+    assert r"providers.local\nmodel.protocol" in caught.value.message
+    assert "\n" not in caught.value.message
+    assert "PRIVATE" not in caught.value.message
 
 
 def test_one_llm_provider_accepts_distinct_instance_pairs() -> None:

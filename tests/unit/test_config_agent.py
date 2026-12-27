@@ -19,6 +19,29 @@ from tests.unit.test_config_llm import (
 )
 
 
+@pytest.mark.parametrize(
+    ("source", "field", "target"),
+    [
+        ("[providers.antigravity.web]", "web", "[[providers.antigravity.instances]]"),
+        ("[providers.antigravity.model]", "model", "[[providers.antigravity.instances]]"),
+        (
+            '[[providers.antigravity.instances]]\ncommand = "PRIVATE"',
+            "instances[0].command",
+            "belongs in providers.antigravity",
+        ),
+    ],
+)
+def test_agent_removed_table_and_misplaced_process_setting(
+    source: str, field: str, target: str
+) -> None:
+    with pytest.raises(ConfigFailure) as caught:
+        parse_instance_tables(tomllib.loads(source), {})
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert f"providers.antigravity.{field}" in caught.value.message
+    assert target in caught.value.message
+    assert "PRIVATE" not in caught.value.message
+
+
 def test_named_agent_without_enabled_becomes_active() -> None:
     data = tomllib.loads("""
         [[providers.antigravity.instances]]

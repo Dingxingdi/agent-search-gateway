@@ -26,8 +26,18 @@ from ..contracts.options import (
 from ..credentials.rate_limit import ResolvedRatePolicy
 from ..providers.agent.options import is_safe_agent_command, is_safe_agent_model
 from ..providers.llm.options import LLM_PROTOCOL_PAIRS, llm_policy, search_llm_option_error
-from .migration import _check_credential_field, check_native_row, check_native_table, check_roots
+from .migration import (
+    _check_credential_field,
+    check_generated_table,
+    check_llm_migration,
+    check_native_migration,
+    check_native_row,
+    check_native_table,
+    check_roots,
+    check_setting_locations,
+)
 from .validation import (
+    _CONNECTION_FIELDS,
     _LIMIT_FIELDS,
     _check_keys,
     _config_error,
@@ -187,9 +197,9 @@ def _provider_kind(
 def _provider_settings(kind: ProviderKind) -> set[str]:
     if kind == "agent":
         return {"command", "timeout_seconds", "pass_env"} | _LIMIT_FIELDS
-    allowed = {"use_proxy", "credential_strategy", "credentials"}
+    allowed = _CONNECTION_FIELDS.copy()
     if kind == "llm":
-        allowed.update({"type", "protocol", "api_endpoint"})
+        allowed.add("type")
     return allowed
 
 
@@ -208,9 +218,12 @@ def _instance_key(
 
 
 def _provider_tables(
-    data: Mapping[str, object], catalog: Mapping[str, ProviderDefinition]
+    data: Mapping[str, object],
+    catalog: Mapping[str, ProviderDefinition],
+    *,
+    explicit_instances: bool = False,
 ) -> Iterator[tuple[str, Mapping[str, object], ProviderKind]]:
-    check_roots(data)
+    check_roots(data, explicit_instances=explicit_instances)
     providers = _require_mapping(data.get("providers", {}), "providers")
     for index, (name, raw) in enumerate(providers.items()):
         if (
@@ -250,7 +263,23 @@ def parse_instance_tables(
 ) -> tuple[ProviderDeclaration, ...]:
     """Index explicit instance names before binding provider-specific fields."""
     providers: list[ProviderDeclaration] = []
-    for name, table, kind in _provider_tables(data, catalog):
+    tables = tuple(_provider_tables(data, catalog, explicit_instances=True))
+    for name, table, kind in tables:
+        label = f"providers.{name}"
+        if kind == "native":
+            check_native_migration(table, label, catalog[name])
+        else:
+            check_generated_table(table, label)
+            if kind == "llm":
+                check_llm_migration(table, label)
+
+    for name, table, kind in tables:
+        settings = _provider_settings(kind)
+        if kind == "native":
+            settings.update(catalog[name].allowed_config_keys)
+        check_setting_locations(table, f"providers.{name}", settings, agent=kind == "agent")
+
+    for name, table, kind in tables:
         label = f"providers.{name}"
         sources: dict[InstanceKey, str] = {}
         rows = []
@@ -265,7 +294,6 @@ def parse_instance_tables(
         elif kind == "llm":
             instances = tuple(_llm_instance(entry) for entry in rows)
         else:
-            _check_keys(table, _provider_settings(kind) | {"instances"}, label)
             agent = _agent_provider(name, table, label)
             instances = tuple(_agent_instance(entry) for entry in rows)
         providers.append(ProviderDeclaration(name, instances, kind=kind, agent=agent))
@@ -293,9 +321,7 @@ def _agent_instance(row: _InstanceRow) -> ResolvedInstance:
 
 def _native_instance(row: _InstanceRow, definition: ProviderDefinition) -> ResolvedInstance:
     path = row.path
-    check_native_row(
-        row.fields, path, f"providers.{row.key.provider}", definition, explicit_endpoint=True
-    )
+    _check_keys(row.fields, {"name", "interface", "enabled", "endpoint", "extra_body"}, path)
     endpoint = _required_string(row.fields, "endpoint", path)
     operation = definition.endpoints.get(endpoint)
     if operation is None:
@@ -401,13 +427,13 @@ def _generated_declaration(
     name: str, table: Mapping[str, object], kind: Literal["llm", "agent"]
 ) -> ProviderDeclaration:
     label = f"providers.{name}"
-    for old in (*PUBLIC_INTERFACES, "resolve", "processing", "model", "extra_body"):
-        if old in table:
-            raise _config_error(f"{label}.{old} was removed. Use [[{label}.instances]].")
+    check_generated_table(table, label)
     if kind == "llm":
         for field_name in table:
             _check_credential_field(field_name, label, label)
     settings = _provider_settings(kind)
+    if kind == "llm":
+        settings.update({"protocol", "api_endpoint"})
     _check_keys(table, settings | {"instances"}, label)
     pair = _llm_protocol_pair(table, label, endpoint_key="api_endpoint") if kind == "llm" else None
     agent = _agent_provider(name, table, label) if kind == "agent" else None
