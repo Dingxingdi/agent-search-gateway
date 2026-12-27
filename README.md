@@ -1,5 +1,7 @@
 # agent-search-gateway
 
+> This archive maps the original v1.1.0 to v0.6.0. Dates and compatibility commitments refer to the original release series.
+
 [![CI](https://github.com/Dingxingdi/agent-search-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/Dingxingdi/agent-search-gateway/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 

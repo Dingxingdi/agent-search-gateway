@@ -1,5 +1,7 @@
 # Public interface and compatibility policy
 
+> This archive maps the original v1.1.0 to v0.6.0. Dates and compatibility commitments refer to the original release series.
+
 `agent-search-gateway` retains its alpha development status. Starting with `1.0.0`, the project commits to compatibility for its documented user-facing interfaces.
 
 ## Supported user-facing interfaces
