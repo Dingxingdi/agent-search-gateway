@@ -207,7 +207,7 @@ def test_generated_probe_uses_the_selected_row_without_a_sibling_or_agent_key() 
     provider, _ = llm.providers
     (row,) = provider.instances
     assert row.key == key and row.model == "gpt-4o-mini"
-    assert (provider.protocol, provider.api_endpoint) == ("openai", "chat_completions")
+    assert (row.protocol, row.endpoint) == ("openai", "chat_completions")
 
 
 def test_brightdata_rejects_example_zones() -> None:

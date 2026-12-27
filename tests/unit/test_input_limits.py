@@ -565,10 +565,7 @@ async def test_search_model_cost_is_protected_before_reserving_a_credential() ->
             request_body_bytes=len(expected),
         )
         provider = single_pair_client("main", [CredentialMember(client, gate)])
-        view = {
-            item.key: BoundInstance(item, provider, main.protocol, main.api_endpoint)
-            for item in main.instances
-        }
+        view = {item.key: BoundInstance(item, provider) for item in main.instances}
         request = SearchRequest(
             question="x" * 64, providers={"main": (SearchEntry("oversized"), SearchEntry("exact"))}
         )

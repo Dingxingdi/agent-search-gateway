@@ -183,7 +183,7 @@ def test_target_check_allows_partial_overrides_without_changing_selection() -> N
         }
     )
     view = {
-        item.key: BoundInstance(item, Mock(), "openai", "responses")
+        item.key: BoundInstance(item, Mock())
         for item in (first.instances[0], second.instances[0], first.instances[1])
     }
     url = normalize_url("https://example.test")

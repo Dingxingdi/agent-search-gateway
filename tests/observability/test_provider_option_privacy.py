@@ -694,7 +694,7 @@ async def test_private_llm_stage_and_provider_failure_diagnostics(tmp_path: Path
 
     item = LLMInvocation("main", "m")
     bound = llm_instance(
-        pooled_test_llm(ReflectedFailure("main")), item, api_endpoint="chat_completions"
+        pooled_test_llm(ReflectedFailure("main")), item, endpoint="chat_completions"
     )
     orchestrator = SearchExecutor(
         search_view=search_view(bound),
@@ -1224,7 +1224,7 @@ async def test_search_model_rejection_is_private_and_does_not_change_fetch(kind:
             logger=logger,
         )
         view = search_view(
-            llm_instance(pooled_test_llm(adapter), default, api_endpoint="chat_completions")
+            llm_instance(pooled_test_llm(adapter), default, endpoint="chat_completions")
         )
         if kind in {"model", "equal", "both"}:
             model = default.model if kind == "equal" else _MARK

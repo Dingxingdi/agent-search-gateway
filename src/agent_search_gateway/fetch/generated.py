@@ -29,13 +29,13 @@ class LLMFetchProvider:
         invocation: LLMInvocation,
         *,
         protocol: str,
-        api_endpoint: str,
+        endpoint: str,
     ) -> None:
         self.name = client.name
         self._client = client
         self._invocation = deepcopy(invocation)
         self._protocol = protocol
-        self._api_endpoint = api_endpoint
+        self._endpoint = endpoint
 
     def supports_options(self, operation: str) -> bool:
         return operation == "fetch"
@@ -46,7 +46,7 @@ class LLMFetchProvider:
         if not self.supports_options(operation):
             raise OptionError("Unsupported provider operation")
         call = prepare_llm_invocation(
-            self._invocation, self._protocol, self._api_endpoint, override, validate_defaults=True
+            self._invocation, self._protocol, self._endpoint, override, validate_defaults=True
         )
         return PreparedOptions(dict(call.extra_body), private=call.private or bool(call.extra_body))
 

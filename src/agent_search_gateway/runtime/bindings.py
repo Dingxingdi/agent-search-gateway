@@ -9,7 +9,6 @@ from types import MappingProxyType
 import httpx
 
 from ..academic.cached_resolver import CachedOAResolver
-from ..config.connections import ResolvedProvider
 from ..config.declarations import ResolvedInstance
 from ..config.references import ResolvedFetchLLM, ResolvedProcessingPool
 from ..config.resolve import ResolvedConfig
@@ -43,8 +42,6 @@ class BoundInstance:
         | AntigravityRunner
         | PooledLLMClient
     )
-    protocol: str | None = None
-    api_endpoint: str | None = None
 
     def fetch_provider(self) -> ReservableFetchProvider:
         """Bind generation to this instance without creating a new pool or process runner."""
@@ -54,10 +51,8 @@ class BoundInstance:
             return self.target
         invocation = self.resolved.invocation
         if isinstance(self.target, PooledLLMClient) and isinstance(invocation, LLMInvocation):
-            assert self.protocol is not None and self.api_endpoint is not None
-            return LLMFetchProvider(
-                self.target, invocation, protocol=self.protocol, api_endpoint=self.api_endpoint
-            )
+            protocol, endpoint = llm_adapter_key(self.resolved)
+            return LLMFetchProvider(self.target, invocation, protocol=protocol, endpoint=endpoint)
         if isinstance(self.target, AntigravityRunner) and isinstance(invocation, AgentInvocation):
             return AgentFetchProvider(self.target, invocation)
         raise TypeError("Invalid Fetch binding")
@@ -116,16 +111,17 @@ def bind_processing(
     )
 
 
-def _bind_instance(
-    shared: ProviderResources, provider: ResolvedProvider, item: ResolvedInstance
-) -> BoundInstance:
+def _bind_instance(shared: ProviderResources, item: ResolvedInstance) -> BoundInstance:
     """Keep invocation defaults on the instance and transport state on the provider."""
     if isinstance(shared.target, Mapping):
         pair = llm_adapter_key(item)
-        client = shared.target.get(pair)
-        if client is None:
-            raise ConfigFailure(ErrorCode.CONFIG_ERROR, f"Missing LLM adapter for {provider.name}")
-        return BoundInstance(item, client, *pair)
+        try:
+            client = shared.target[pair]
+        except KeyError:
+            raise ConfigFailure(
+                ErrorCode.CONFIG_ERROR, f"Missing LLM adapter for {item.key.provider}"
+            ) from None
+        return BoundInstance(item, client)
     if isinstance(shared.target, AntigravityRunner):
         return BoundInstance(item, shared.target)
 
@@ -178,7 +174,7 @@ async def build_bindings(
             for item in provider.instances:
                 if not item.enabled:
                     continue
-                bound = _bind_instance(shared, provider, item)
+                bound = _bind_instance(shared, item)
                 directory[item.key] = bound
                 if isinstance(bound.target, CachedOAResolver):
                     resolver = bound.target

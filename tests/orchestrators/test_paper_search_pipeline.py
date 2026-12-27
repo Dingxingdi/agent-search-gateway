@@ -395,7 +395,7 @@ def _generated_search(
                 papers,
                 instance="papers",
                 interface="academic",
-                api_endpoint="chat_completions",
+                endpoint="chat_completions",
             ),
             *agents,
             *(web_instance(p) for p in web),

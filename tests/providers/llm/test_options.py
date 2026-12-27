@@ -138,19 +138,17 @@ def test_anthropic_partial_override_inherits_required_max_tokens(budget: int) ->
     (instance,) = provider.instances
     item = instance.invocation
     assert isinstance(item, LLMInvocation)
-    assert provider.protocol == "anthropic" and provider.api_endpoint == "messages"
+    assert instance.protocol == "anthropic" and instance.endpoint == "messages"
     assert not item.options_supplied
     prepared = prepare_llm_invocation(
-        item, provider.protocol, provider.api_endpoint, {"vendor": {"level": 0}}
+        item, instance.protocol, instance.endpoint, {"vendor": {"level": 0}}
     )
     assert prepared.extra_body == {
         "max_tokens": budget,
         "vendor": {"keep": [budget], "level": 0},
     }
     assert prepared.options_supplied is True
-    updated = prepare_llm_invocation(
-        item, provider.protocol, provider.api_endpoint, {"max_tokens": 32}
-    )
+    updated = prepare_llm_invocation(item, instance.protocol, instance.endpoint, {"max_tokens": 32})
     assert updated.extra_body["max_tokens"] == 32
     assert item.extra_body == {"max_tokens": budget, "vendor": {"keep": [budget], "level": 1}}
 
@@ -209,7 +207,7 @@ def test_protected_fields_rejected_even_when_equal(
     (provider,) = declare({"providers": {"primary": table}})
     (instance,) = provider.instances
     fake = FakeLLMClient("primary")
-    bound = BoundInstance(instance, pooled_test_llm(fake), protocol, endpoint)
+    bound = BoundInstance(instance, pooled_test_llm(fake))
     for field in fields:
         with pytest.raises(OptionError):
             prepare_llm_invocation(item, protocol, endpoint, {field: "same"})
@@ -477,10 +475,7 @@ async def test_selected_instance_model_and_private_defaults_survive_protocol_ret
             logger=logger,
         )
         pooled = pooled_test_llm(adapter)
-        view = {
-            instance.key: BoundInstance(instance, pooled, protocol, endpoint)
-            for instance in (default, selected)
-        }
+        view = {instance.key: BoundInstance(instance, pooled) for instance in (default, selected)}
         (call,) = prepare_plan(request, view).require_calls()
         assert isinstance(call, LLMCall) and call.key == selected.key
         search = partial(

@@ -2,9 +2,9 @@ import asyncio
 import json
 import logging
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import aclosing
-from dataclasses import replace
+from dataclasses import fields, replace
 from functools import partial
 from pathlib import Path
 from time import monotonic
@@ -14,18 +14,29 @@ import httpx
 import pytest
 
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
-from agent_search_gateway.config.resolve import resolve_config
-from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation, PreparedLLMClient
+from agent_search_gateway.config.connections import ResolvedProvider, bind_connections
+from agent_search_gateway.config.declarations import parse_instance_tables
+from agent_search_gateway.config.references import resolve_fetch_order, resolve_processing_pools
+from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
+from agent_search_gateway.contracts.execution import (
+    ChatMessage,
+    LLMInvocation,
+    LLMPair,
+    PreparedLLMClient,
+)
 from agent_search_gateway.contracts.inputs import SearchInputs
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.requests import (
+    FetchOverrides,
     SearchEntry,
     SearchRequest,
     URLFetchRequest,
     parse_fetch_request,
 )
 from agent_search_gateway.credentials.rate_limit import SelectionBudget
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailure, InputFailure
+from agent_search_gateway.fetch.options import FetchPreflight
 from agent_search_gateway.llm.prompts import (
     content_clean_messages,
     focus_summary_messages,
@@ -33,7 +44,7 @@ from agent_search_gateway.llm.prompts import (
     llm_search_messages,
     safety_messages,
 )
-from agent_search_gateway.llm.stages import llm_search_markdown
+from agent_search_gateway.llm.stages import LLMStages, llm_search_markdown
 from agent_search_gateway.providers.agent.runner import AntigravityRunner
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.llm.pooled import PooledLLMClient
@@ -55,7 +66,8 @@ from agent_search_gateway.providers.native.yuanbao.search_pro import YuanbaoAdap
 from agent_search_gateway.providers.native.zenrows.scrape import ZenRowsFetch, ZenRowsSearch
 from agent_search_gateway.providers.native.zhihu.zhihu_search import ZhihuSearch
 from agent_search_gateway.runtime.assembly import Runtime
-from agent_search_gateway.runtime.bindings import build_bindings
+from agent_search_gateway.runtime.bindings import bind_processing, build_bindings
+from agent_search_gateway.runtime.resources import HTTPPoolBuilder
 from agent_search_gateway.search.plan import AcademicCall, LLMCall, prepare_plan
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
@@ -239,7 +251,7 @@ async def test_processing_only_binds_protocol_without_probing(
         assert tuple(views.directory) == (key,)
         assert not views.search_view and not views.fetch_view and not requests
         bound = views.directory[key]
-        assert (bound.protocol, bound.api_endpoint) == (protocol, endpoint)
+        assert (bound.resolved.protocol, bound.resolved.endpoint) == (protocol, endpoint)
         assert isinstance(bound.target, PooledLLMClient)
         invocation = bound.resolved.invocation
         assert isinstance(invocation, LLMInvocation)
@@ -247,6 +259,105 @@ async def test_processing_only_binds_protocol_without_probing(
             await bound.target.complete_text(invocation, [{"role": "user", "content": "q"}])
         assert error.value.code == ErrorCode.ALL_PROVIDERS_FAILED and error.value.status_code == 401
         assert [request.url.path for request in requests] == [path]
+
+
+async def test_bound_instance_owns_the_only_protocol_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+    search = {
+        "name": "find",
+        "interface": "web",
+        "model": "finder",
+        "protocol": "openai",
+        "endpoint": "responses",
+        "extra_body": {"temperature": 0.1},
+    }
+    fetch = {
+        "name": "read",
+        "interface": "fetch",
+        "model": "reader",
+        "protocol": "anthropic",
+        "endpoint": "messages",
+        "extra_body": {"max_tokens": 128},
+    }
+    process = {**search, "name": "clean", "interface": "processing", "model": "cleaner"}
+    data = {
+        "providers": {
+            "local": {
+                "type": "llm",
+                "instances": [search, fetch, process],
+                "credentials": [{"api_url": "https://local.test", "api_key_env": "POST_KEY"}],
+            }
+        },
+        "fetch_llm": {"providers": [{"provider": "local", "instance": "clean"}]},
+    }
+    declarations = parse_instance_tables(data, {})
+    config = ResolvedConfig(
+        providers=bind_connections(data, declarations, {}, {"POST_KEY": "synthetic"}),
+        fetch_order=resolve_fetch_order(data, declarations, {}),
+        fetch_llm=resolve_processing_pools(data, declarations),
+        retry=RetryPolicy(1, 0, 0, 1),
+    )
+    clients: list[CountingAsyncClient] = []
+    sends: list[tuple[str, str]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sends.append((request.url.path, json.loads(request.content)["model"]))
+        return llm_text_response(request, "## Content\nbody")
+
+    def factory(**kwargs: object) -> CountingAsyncClient:
+        clients.append(CountingAsyncClient(respond))
+        return clients[-1]
+
+    build_llm = HTTPPoolBuilder.build_llm
+
+    async def missing_fetch(
+        builder: HTTPPoolBuilder, provider: ResolvedProvider, request_body_bytes: int
+    ) -> Mapping[LLMPair, PooledLLMClient]:
+        adapters = dict(await build_llm(builder, provider, request_body_bytes))
+        del adapters[("anthropic", "messages")]
+        return adapters
+
+    with monkeypatch.context() as patch:
+        patch.setattr(HTTPPoolBuilder, "build_llm", missing_fetch)
+        with pytest.raises(ConfigFailure, match="Missing LLM adapter"):
+            await build_bindings(config, http_client_factory=factory)
+    assert len(clients) == 1 and clients[0].is_closed and clients[0].close_calls == 1
+    assert not sends
+
+    async with aclosing(await build_bindings(config, http_client_factory=factory)) as views:
+        assert len(clients) == 2 and not sends
+        [find] = views.search_view.values()
+        [read] = views.fetch_view.values()
+        assert {field.name for field in fields(find)} == {"resolved", "target"}
+        for provider in (*declarations, *config.providers):
+            assert {"protocol", "api_endpoint"}.isdisjoint(field.name for field in fields(provider))
+        assert find.target is views.directory[InstanceKey("local", "clean")].target
+        assert find.target is not read.target
+
+        request = SearchRequest(
+            question="q", providers={"local": (SearchEntry("find", {"temperature": 0.5}),)}
+        )
+        [call] = prepare_plan(request, views.search_view).require_calls()
+        assert isinstance(call, LLMCall)
+        assert call.invocation.extra_body == {"temperature": 0.5}
+        assert find.resolved.defaults == {"temperature": 0.1}
+        await call.client.complete_text(call.invocation, llm_search_messages("q"))
+        url = normalize_url("https://example.test/")
+        preflight = FetchPreflight(views.fetch_view)
+        with pytest.raises(InputFailure):
+            preflight.prepare_fetch_options(
+                {"local": FetchOverrides(extra_body={"system": "x"})}, url=url
+            )
+        options = preflight.prepare_fetch_options({}, url=url)[read.resolved.key]
+        assert options.values == {"max_tokens": 128}
+        await read.fetch_provider().fetch(url, effective_options=options)
+        scheduler = bind_processing(views.directory, config.fetch_llm, request_timeout_seconds=1)
+        await LLMStages(fetch_scheduler=scheduler).content_clean("body")
+        assert sends == [
+            ("/v1/responses", "finder"),
+            ("/v1/messages", "reader"),
+            ("/v1/responses", "cleaner"),
+        ]
+    assert clients[1].is_closed and clients[1].close_calls == 1
 
 
 async def test_llm_instances_share_members_across_search_fetch_and_processing() -> None:

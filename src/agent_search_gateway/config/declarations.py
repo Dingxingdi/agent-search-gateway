@@ -99,8 +99,6 @@ class ProviderDeclaration:
     name: str
     instances: tuple[ResolvedInstance, ...]
     kind: ProviderKind = "native"
-    protocol: str | None = None
-    api_endpoint: str | None = None
     agent: AgentProviderConfig | None = field(default=None, repr=False)
 
     @property
@@ -495,14 +493,7 @@ def _generated_declaration(
                 _defaults=defaults,
             )
         )
-    return ProviderDeclaration(
-        name,
-        tuple(instances),
-        kind,
-        protocol=pair[0] if pair else None,
-        api_endpoint=pair[1] if pair else None,
-        agent=agent,
-    )
+    return ProviderDeclaration(name, tuple(instances), kind, agent=agent)
 
 
 def parse_declarations(

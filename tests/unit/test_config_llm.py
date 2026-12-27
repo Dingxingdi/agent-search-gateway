@@ -187,7 +187,6 @@ def test_same_model_has_separate_search_and_processing_defaults() -> None:
     table = {"type": "llm", "protocol": "openai", "api_endpoint": "responses", "instances": rows}
     (provider,) = declare({"providers": {"primary": table}})
     assert provider.kind == "llm" and provider.active
-    assert (provider.protocol, provider.api_endpoint) == ("openai", "responses")
     web, processing = provider.instances
     assert [(i.order, i.key.instance, i.interface, i.model) for i in provider.instances] == [
         (0, "web", "web", "same"),
@@ -500,7 +499,7 @@ def test_native_pair_resolves_for_referenced_alias(
     resolved = resolve_config(data, {}, {"LLM_A_ENV": "test-identity"})
     provider, inactive = resolved.providers
     assert not inactive.active and not inactive.credentials
-    assert (provider.protocol, provider.api_endpoint) == (protocol, endpoint)
+    assert {(i.protocol, i.endpoint) for i in provider.instances} == {(protocol, endpoint)}
     assert provider.use_proxy is False
     assert provider.credential_strategy == "fill_first"
     (credential,) = provider.credentials
@@ -1104,11 +1103,10 @@ def test_referenced_llm_alias_resolves_ordered_credentials() -> None:
     resolved = resolve_config(data, {}, _environment())
     assert len(resolved.providers) == 1
     provider = resolved.providers[0]
-    assert (provider.name, provider.protocol, provider.api_endpoint) == (
-        "primary",
-        "openai",
-        "chat_completions",
-    )
+    assert provider.name == "primary"
+    assert {(i.protocol, i.endpoint) for i in provider.instances} == {
+        ("openai", "chat_completions")
+    }
     first, second = provider.credentials
     assert [member.options["api_url"] for member in provider.credentials] == [
         "https://first.example.test",

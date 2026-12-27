@@ -824,7 +824,7 @@ async def test_explicit_entries_reach_selected_model_invocations(
                     clients[name],
                     LLMInvocation(name, model),
                     instance=instance,
-                    api_endpoint="chat_completions",
+                    endpoint="chat_completions",
                 )
                 for name, instance, model in models
             )

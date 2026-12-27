@@ -948,9 +948,7 @@ def _body_llm(client: FakeLLMClient) -> BoundInstance:
     }
     [provider] = declare({"providers": {client.name: settings}})
     [item] = provider.instances
-    return BoundInstance(
-        item, pooled_test_llm(client, CapacityGate(1)), provider.protocol, provider.api_endpoint
-    )
+    return BoundInstance(item, pooled_test_llm(client, CapacityGate(1)))
 
 
 @pytest.fixture(params=["llm", "agent"])

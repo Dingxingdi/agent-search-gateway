@@ -81,7 +81,7 @@ def _client(
 
 def _chat_fetch(client: PooledLLMClient) -> LLMFetchProvider:
     return LLMFetchProvider(
-        client, LLMInvocation("main", "body"), protocol="openai", api_endpoint="chat_completions"
+        client, LLMInvocation("main", "body"), protocol="openai", endpoint="chat_completions"
     )
 
 
@@ -106,7 +106,7 @@ def _fetch_binding(
     }
     [provider] = declare({"providers": {"main": settings}})
     [item] = provider.instances
-    return BoundInstance(item, client, protocol, endpoint)
+    return BoundInstance(item, client)
 
 
 def _stages(client: PooledLLMClient) -> LLMStages:
@@ -223,7 +223,7 @@ async def test_fetch_validates_protocol_defaults_even_without_an_override() -> N
     async with httpx.AsyncClient(transport=httpx.MockTransport(_unexpected)) as http:
         client = _client(http, CapacityGate(1), adapter_type=AnthropicMessagesClient)
         provider = LLMFetchProvider(
-            client, LLMInvocation("main", "body"), protocol="anthropic", api_endpoint="messages"
+            client, LLMInvocation("main", "body"), protocol="anthropic", endpoint="messages"
         )
         with pytest.raises(OptionError, match="max_tokens"):
             provider.prepare_options("fetch", {})
@@ -353,9 +353,7 @@ async def test_fetch_wire_budget_and_private_options(
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         for size in (limit - 1, limit):
             client = _client(http, gate, adapter_type=adapter_type, limit=size, logger=logger)
-            provider = LLMFetchProvider(
-                client, invocation, protocol=protocol, api_endpoint=endpoint
-            )
+            provider = LLMFetchProvider(client, invocation, protocol=protocol, endpoint=endpoint)
             with pytest.raises(OptionError):
                 provider.prepare_options("fetch", {protected: "private"})
             key = InstanceKey("main", "reader")

@@ -994,8 +994,9 @@ async def test_budget_and_compiler_failures_remain_per_invocation(idle_runtime: 
     assert caught.value.reason == "input_budget_unfit"
 
 
-def test_missing_protocol_is_internal_and_does_not_echo_alias() -> None:
+def test_missing_llm_policy_is_internal_and_does_not_echo_alias() -> None:
     client = pooled_test_llm(FakeLLMClient("PRIVATE"))
     bound = llm_instance(client, LLMInvocation("PRIVATE", "default"))
-    with pytest.raises(RuntimeError, match="^Missing LLM protocol pair$"):
-        plan.prepare_plan(SearchRequest(question="Q"), search_view(replace(bound, protocol=None)))
+    invalid = replace(bound, resolved=replace(bound.resolved, policy=None))
+    with pytest.raises(RuntimeError, match="^Missing LLM option policy$"):
+        plan.prepare_plan(SearchRequest(question="Q"), search_view(invalid))

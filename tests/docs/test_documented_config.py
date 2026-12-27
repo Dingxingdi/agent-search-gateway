@@ -97,11 +97,19 @@ async def test_example_preserves_enabled_operations_after_branch_split(tmp_path:
         expected = expected_template_instances(free_youcom=free)
         config = resolve_instances(raw, builtin_definitions(), env)
         assert [
-            (row.key, row.endpoint, row.interface, row.enabled, row.model, row.defaults)
+            (
+                row.key,
+                row.protocol,
+                row.endpoint,
+                row.interface,
+                row.enabled,
+                row.model,
+                row.defaults,
+            )
             for provider in config.providers
             for row in provider.instances
         ] == expected
-        enabled = {key: role for key, _, role, active, _, _ in expected if active}
+        enabled = {key: role for key, _, _, role, active, _, _ in expected if active}
         assert len(enabled) == (37 if free else 35)
         assert config.fetch_order == tuple(key for key, role in enabled.items() if role == "fetch")
         assert config.fetch_llm.public_pool.keys == (InstanceKey("openai_main", "processing"),)
@@ -519,7 +527,7 @@ def test_documented_native_llm_examples_resolve(
     config = resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
 
     provider = _configured(config, alias)
-    assert (provider.protocol, provider.api_endpoint) == (protocol, endpoint)
+    assert {(row.protocol, row.endpoint) for row in provider.instances} == {(protocol, endpoint)}
     (credential,) = provider.credentials
     assert credential.options["api_url"] == base_url
     assert credential.api_key_env == env_name

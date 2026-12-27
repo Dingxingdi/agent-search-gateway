@@ -165,7 +165,7 @@ class AcceptanceRuntime:
         view = search_view(
             web_instance(keyword_provider),
             *(paper_instance(p) for p in self.academic_providers),
-            llm_instance(pooled_test_llm(client), search, api_endpoint="chat_completions"),
+            llm_instance(pooled_test_llm(client), search, endpoint="chat_completions"),
         )
         self.option_privacy = OptionPrivacy(SelectionIndex.from_view(view), frozenset(), False)
         self.search_orchestrator = SearchExecutor(
@@ -363,13 +363,13 @@ class FilteringAcceptanceRuntime:
                 pooled_test_llm(self.llm_clients["openai_main"]),
                 LLMInvocation("openai_main", "gpt-5-mini"),
                 instance="mini",
-                api_endpoint="chat_completions",
+                endpoint="chat_completions",
             ),
             *(
                 llm_instance(
                     pooled_test_llm(self.llm_clients[item.provider]),
                     item,
-                    api_endpoint="chat_completions",
+                    endpoint="chat_completions",
                 )
                 for item in self.llm_invocations
             ),

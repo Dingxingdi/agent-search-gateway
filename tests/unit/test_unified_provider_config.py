@@ -972,7 +972,7 @@ def test_llm_invocations_are_independent_per_interface_and_pool(
     result = _resolve({"providers": {"local": table}, "fetch_llm": {"providers": [stage]}})
     (provider,) = result.providers
     assert provider.active
-    assert (provider.protocol, provider.api_endpoint) == (protocol, endpoint)
+    assert {(i.protocol, i.endpoint) for i in provider.instances} == {(protocol, endpoint)}
     assert tuple(item.interface for item in provider.instances) == (
         "web",
         "academic",

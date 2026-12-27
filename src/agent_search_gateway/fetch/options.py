@@ -7,7 +7,6 @@ from ..contracts.instances import InstanceKey
 from ..contracts.options import OptionError, PreparedOptions, prepare_options
 from ..contracts.requests import FetchOverrides
 from ..errors import ErrorCode, InputFailure
-from ..providers.llm.options import llm_policy
 from ..providers.native.pooled import PooledWebProvider
 from ..url_normalization import NormalizedURL
 
@@ -38,14 +37,10 @@ def _prepare_instance(
             return None
         return target.prepare_options("fetch", body, target=url, instance_override=local)
 
-    if bound.protocol is None or bound.api_endpoint is None:
-        raise RuntimeError("Missing LLM protocol pair")
-    return prepare_options(
-        llm_policy(bound.protocol, bound.api_endpoint),
-        bound.resolved.defaults,
-        body,
-        instance_override=local,
-    )
+    policy = bound.resolved.policy
+    if policy is None:
+        raise RuntimeError("Missing LLM option policy")
+    return prepare_options(policy, bound.resolved.defaults, body, instance_override=local)
 
 
 class FetchPreflight:

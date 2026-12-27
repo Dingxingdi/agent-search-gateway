@@ -17,7 +17,6 @@ from ..contracts.instances import InstanceKey
 from ..contracts.options import NativeOptions, OptionError, PreparedOptions, prepare_options
 from ..contracts.requests import SearchRequest
 from ..errors import ErrorCode, ExecutionFailure, InputFailure
-from ..providers.llm.options import llm_policy
 from ..providers.native.pooled import PooledAcademicProvider, PooledWebProvider
 from .selection import Selected, resolve_selection
 
@@ -88,11 +87,10 @@ def _prepare_options(
         if override is not None:
             raise OptionError("Agent does not support provider options")
         return None
-    if bound.protocol is None or bound.api_endpoint is None:
-        raise RuntimeError("Missing LLM protocol pair")
-    return prepare_options(
-        llm_policy(bound.protocol, bound.api_endpoint), bound.resolved.defaults, override or {}
-    )
+    policy = bound.resolved.policy
+    if policy is None:
+        raise RuntimeError("Missing LLM option policy")
+    return prepare_options(policy, bound.resolved.defaults, override or {})
 
 
 def _bind_call(

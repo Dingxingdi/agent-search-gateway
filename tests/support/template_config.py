@@ -81,7 +81,9 @@ _ACADEMIC = [
 ]
 
 
-TemplateInstance = tuple[InstanceKey, str | None, str, bool, str | None, dict[str, object]]
+TemplateInstance = tuple[
+    InstanceKey, str | None, str | None, str, bool, str | None, dict[str, object]
+]
 
 
 def expected_template_instances(*, free_youcom: bool) -> list[TemplateInstance]:
@@ -110,6 +112,7 @@ def expected_template_instances(*, free_youcom: bool) -> list[TemplateInstance]:
                 expected.append(
                     (
                         InstanceKey(name, instance),
+                        None,
                         case.endpoint,
                         interface,
                         flags[interface],
@@ -120,16 +123,25 @@ def expected_template_instances(*, free_youcom: bool) -> list[TemplateInstance]:
     assert len(expected) == 64
     expected.extend(
         [
-            (InstanceKey("openai_main", "web"), "chat_completions", "web", True, "gpt-4o-mini", {}),
+            (
+                InstanceKey("openai_main", "web"),
+                "openai",
+                "chat_completions",
+                "web",
+                True,
+                "gpt-4o-mini",
+                {},
+            ),
             (
                 InstanceKey("openai_main", "processing"),
+                "openai",
                 "chat_completions",
                 "processing",
                 True,
                 "gpt-4o-mini",
                 {},
             ),
-            (InstanceKey("antigravity", "web"), None, "web", True, None, {}),
+            (InstanceKey("antigravity", "web"), None, None, "web", True, None, {}),
         ]
     )
     return expected
@@ -169,7 +181,7 @@ def assert_fresh_template(path: Path) -> None:
         "antigravity",
     ]
     expected = expected_template_instances(free_youcom=False)
-    for instance_key, endpoint, interface, enabled, _, defaults in expected:
+    for instance_key, _, endpoint, interface, enabled, _, defaults in expected:
         if instance_key.provider in {"openai_main", "antigravity"}:
             continue
         assert endpoint is not None
@@ -251,12 +263,12 @@ def assert_fresh_template(path: Path) -> None:
     registry = builtin_definitions()
     fresh = resolve_config(raw, registry, env)
     assert [
-        (row.key, row.endpoint, row.interface, row.enabled, row.model, row.defaults)
+        (row.key, row.protocol, row.endpoint, row.interface, row.enabled, row.model, row.defaults)
         for provider in fresh.providers
         for row in provider.instances
     ] == expected
     assert fresh.fetch_order == tuple(
-        key for key, _, role, enabled, _, _ in expected if role == "fetch" and enabled
+        key for key, _, _, role, enabled, _, _ in expected if role == "fetch" and enabled
     )
 
     unpaywall["doi"][0]["enabled"] = True

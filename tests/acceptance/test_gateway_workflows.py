@@ -1558,7 +1558,7 @@ async def test_google_goto_is_unchanged_outside_keyword_ingestion(
             llm_instance(
                 pooled_test_llm(FakeLLMClient("llm", text_result=markdown)),
                 invocation,
-                api_endpoint="chat_completions",
+                endpoint="chat_completions",
             ),
             agent_instance(RecordingRunner(markdown), AgentInvocation("agent")),
             paper_instance(

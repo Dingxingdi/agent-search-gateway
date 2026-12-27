@@ -87,7 +87,7 @@ def _build(
                     pooled[item.provider],
                     item,
                     instance=item.model,
-                    api_endpoint="chat_completions",
+                    endpoint="chat_completions",
                 )
                 for item in selected_invocations
             ),

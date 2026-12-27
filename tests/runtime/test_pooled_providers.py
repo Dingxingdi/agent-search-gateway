@@ -1835,7 +1835,7 @@ def _search_view(
         for name, entries in models.items()
     }
     return {
-        item.key: BoundInstance(item, clients[provider.name], "openai", endpoint)
+        item.key: BoundInstance(item, clients[provider.name])
         for provider in declare({"providers": providers})
         for item in provider.instances
     }

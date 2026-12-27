@@ -844,7 +844,7 @@ class _InstanceFlow:
         ]
         client = pooled_test_llm(reader)
         view = {
-            item.key: BoundInstance(item, client, "openai", "responses")
+            item.key: BoundInstance(item, client)
             for item in declare({"providers": {"reader": provider}})[0].instances
         }
         router = same_model_scheduler(pooled_test_llm(judge), "judge", "fill_first")

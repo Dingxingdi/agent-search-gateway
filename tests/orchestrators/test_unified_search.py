@@ -439,13 +439,13 @@ async def test_generated_academic_uses_its_own_model_and_never_falls_back_to_web
         pooled = pooled_test_llm(client)
         coordinator = execution.SearchExecutor(
             search_view=search_view(
-                llm_instance(pooled, web, api_endpoint="chat_completions"),
+                llm_instance(pooled, web, endpoint="chat_completions"),
                 llm_instance(
                     pooled,
                     academic,
                     instance="papers",
                     interface="academic",
-                    api_endpoint="chat_completions",
+                    endpoint="chat_completions",
                 ),
             ),
             store=URLStore(),
@@ -1294,6 +1294,7 @@ async def test_input_incompatible_calls_have_private_safe_diagnostics(
             "ordinal": index,
             "position": 2 * group + index + int(not all_skipped),
             "reason": "input_incompatible",
+            **({"endpoint": "responses"} if provider == "llm" else {}),
         }
         for group, provider in enumerate(("llm", "agent"))
         for index in (0, 1)
