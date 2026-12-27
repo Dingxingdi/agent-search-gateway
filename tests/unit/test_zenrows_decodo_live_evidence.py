@@ -233,6 +233,7 @@ async def test_request_guard_checks_exact_contract(
         '{"url":"https://example.org","markdown":1}',
         '{"url":"https://example.org","markdown":true,"markdown":true}',
     ],
+    ids=["wrong-type", "duplicate"],
 )
 async def test_decodo_fetch_requires_boolean_and_unique_json_fields(body: str) -> None:
     request = _request("decodo", "fetch")
@@ -319,6 +320,7 @@ async def test_fetch_rejects_confirmed_vendor_representations(code: str, status:
         (402, "https://docs.zenrows.com/api-error-codes#RESP001"),
         (402, "https://example.org/api-error-codes#AUTH004"),
     ],
+    ids=["boolean", "success", "code", "origin"],
 )
 async def test_zenrows_fetch_requires_matching_problem_reference_and_error_status(
     status: int, reference: str, depth_limited: bool, monkeypatch: pytest.MonkeyPatch
@@ -924,7 +926,8 @@ async def test_private_workflow_evidence(
     assert report["llm_stages_mocked"] is (stage == "fetch")
     assert report["vendor_transport_mocked"] is True
     assert not paths.socket_file.exists()
-    assert _SECRET not in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert _SECRET not in output and "://" not in output
 
 
 @pytest.mark.parametrize(
@@ -2015,6 +2018,7 @@ async def test_post_bind_setup_failure_removes_owned_listener(
         "https://www.google.com/other?" + urlencode({"q": _QUERY}),
         "https://unrelated.test/search?" + urlencode({"q": _QUERY}),
     ],
+    ids=["query", "duplicate", "path", "origin"],
 )
 async def test_nested_google_query_contract_is_exact(target: str) -> None:
     request = _request("zenrows", "search")

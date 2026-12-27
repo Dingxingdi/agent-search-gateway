@@ -2,17 +2,63 @@
 
 import json
 from collections.abc import AsyncIterator, Mapping
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
 
 from agent_search_gateway.providers.native.youcom import common as youcom
 from agent_search_gateway.providers.native.youcom.mcp import tool_request
+from tests.integration import test_live_alphaxiv_epochal as alpha
+from tests.integration import test_live_deepseek as deepseek
+from tests.integration import test_live_langsearch as langsearch
 from tests.integration import test_live_new_web_providers as web_smoke
+from tests.integration import test_live_rate_limits_and_inputs as inputs
+from tests.integration import test_live_tavily_and_openai as tavily
+from tests.integration import test_live_zenrows_decodo as zenrows
 from tests.integration.test_live_rate_limits_and_inputs import (
     _agent_reply_error,
     _llm_probe_settings,
 )
+
+
+@pytest.mark.parametrize("stage", ["search", "fetch"])
+async def test_missing_credentials_skip_live_entrypoints_before_dispatch(
+    stage: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    for module in (deepseek, zenrows, alpha):
+        monkeypatch.setattr(module, "os", SimpleNamespace(environ={}))
+    worker = Mock(side_effect=AssertionError("unexpected worker"))
+    monkeypatch.setattr(alpha, "_run_live", worker)
+    with pytest.raises(pytest.skip.Exception, match="zero attempts"):
+        await getattr(deepseek, f"test_live_deepseek_{stage}")(tmp_path, caplog)
+    for provider in ("zenrows", "decodo"):
+        with pytest.raises(pytest.skip.Exception, match="zero attempts"):
+            await getattr(zenrows, f"test_live_{stage}")(provider, tmp_path, caplog)
+    for provider in ("alphaxiv", "epochal"):
+        with pytest.raises(pytest.skip.Exception, match="zero attempts"):
+            getattr(alpha, f"test_live_{provider}_{stage}")(tmp_path)
+    worker.assert_not_called()
+
+
+async def test_missing_service_settings_report_no_attempts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for module in (tavily, inputs, langsearch, web_smoke):
+        monkeypatch.setattr(module, "os", SimpleNamespace(environ={}))
+    with pytest.raises(pytest.skip.Exception, match="OPENROUTER_API_KEY.*zero attempts"):
+        await tavily.test_live_openai_chat_response_shape()
+    with pytest.raises(pytest.skip.Exception, match="OPENAI_API_KEY.*zero attempts"):
+        await inputs.test_live_llm_large_input()
+    with pytest.raises(pytest.skip.Exception, match="zero attempts"):
+        await langsearch.test_live_langsearch_search(tmp_path)
+    with pytest.raises(pytest.skip.Exception, match="OPEN_WEBSEARCH_API_URL.*zero attempts"):
+        await web_smoke.test_live_search_returns_valid_urls("open_websearch")
+    monkeypatch.setattr(inputs, "shutil", SimpleNamespace(which=lambda _: None))
+    with pytest.raises(pytest.skip.Exception, match="zero attempts"):
+        await inputs.test_live_agent_large_input(monkeypatch)
 
 
 def test_llm_smoke_prefers_configured_openrouter_free_model(
@@ -175,6 +221,7 @@ async def test_youcom_mcp_smoke_uses_search_url_for_extract(
         (None, {"Content-Type": "text/plain"}),
         (None, {"Accept": "text/html"}),
     ],
+    ids=lambda value: "destination" if isinstance(value, str) else None,
 )
 async def test_youcom_mcp_smoke_blocks_unexpected_destinations(
     destination: str | None,

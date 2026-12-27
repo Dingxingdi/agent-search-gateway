@@ -17,7 +17,12 @@ from agent_search_gateway.providers.http import (
     ProviderResponseFailure,
 )
 from agent_search_gateway.url_normalization import normalize_url
-from tests.support.live_config import build_live_config, direct_adapters, direct_client
+from tests.support.live_config import (
+    build_live_config,
+    direct_adapters,
+    direct_client,
+    required_env,
+)
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("WEB_SEARCH_RUN_INTEGRATION") != "1",
@@ -141,9 +146,7 @@ async def _run(provider: str, stage: str) -> None:
     credential = None
     extra = None
     if provider == "open_websearch":
-        root = os.environ.get("OPEN_WEBSEARCH_API_URL")
-        if not root:
-            pytest.skip("OPEN_WEBSEARCH_API_URL is not set")
+        root = required_env(os.environ, "OPEN_WEBSEARCH_API_URL")
         credential = {"api_url": root}
         if stage == "search":
             extra = {"engines": list(_ENGINES)}

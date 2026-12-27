@@ -145,6 +145,37 @@ def _source() -> dict[str, object]:
 
 
 @pytest.mark.parametrize("stage", ["search", "fetch"])
+async def test_live_entry_skips_only_missing_brightdata_prerequisites(
+    stage: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    paths = RuntimePaths(tmp_path / "config.toml", tmp_path / "daemon.sock", tmp_path / "results")
+    with (
+        patch.object(RuntimePaths, "default", return_value=paths),
+        patch.object(live, "os", environ={}) as environment,
+        patch.object(live, "_run_case", side_effect=AssertionError("unexpected dispatch")),
+    ):
+        with pytest.raises(pytest.skip.Exception, match="zero attempts"):
+            await live._live(stage, tmp_path, caplog)
+        for source in ("[providers.other]", "[providers.brightdata]\ncredentials = []"):
+            paths.config_file.write_text(source, encoding="utf-8")
+            with pytest.raises(pytest.skip.Exception, match="zero attempts"):
+                await live._live(stage, tmp_path, caplog)
+        account = '[[providers.brightdata.credentials]]\napi_key_env = "TEST_WEB"\n'
+        zones = 'search_zone = "search"\nfetch_zone = "fetch"'
+        paths.config_file.write_text(account + zones, encoding="utf-8")
+        with pytest.raises(pytest.skip.Exception, match="zero attempts"):
+            await live._live(stage, tmp_path, caplog)
+        environment.environ["TEST_WEB"] = _KEY
+        paths.config_file.write_text(account, encoding="utf-8")
+        with pytest.raises(pytest.skip.Exception, match="zero attempts"):
+            await live._live(stage, tmp_path, caplog)
+        for source in ("[", "[providers.brightdata]\ncredentials = 1", account + "fetch_zone = 1"):
+            paths.config_file.write_text(source, encoding="utf-8")
+            with pytest.raises(pytest.fail.Exception, match="zero attempts"):
+                await live._live(stage, tmp_path, caplog)
+
+
+@pytest.mark.parametrize("stage", ["search", "fetch"])
 async def test_isolated_simulation_is_safe_and_disclosed(
     stage: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -197,6 +228,7 @@ async def test_isolated_simulation_is_safe_and_disclosed(
     assert not paths.socket_file.exists() and not paths.config_file.exists()
     output = capsys.readouterr().out
     assert json.loads(output) == report
+    assert "://" not in output
     for marker in (_KEY, _ZONE, "synthetic-content", "synthetic-snippet", "custom.example.test"):
         assert marker not in output
     with pytest.raises(_Rejected, match="simulated"):

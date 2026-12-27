@@ -24,6 +24,58 @@ from tests.support.http import recording_response_transport
 from tests.support.template_config import stub_environment
 
 
+def test_selects_exact_explicit_row_without_implicit_endpoint_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = """
+[providers.tavily]
+use_proxy = false
+[[providers.tavily.credentials]]
+api_key_env = "FIRST"
+[[providers.tavily.credentials]]
+api_key_env = "SECOND"
+[[providers.tavily.instances]]
+name = "basic"
+interface = "web"
+endpoint = "search"
+[[providers.tavily.instances]]
+name = "deep"
+interface = "web"
+endpoint = "search"
+enabled = false
+extra_body.search_depth = "advanced"
+"""
+    path = tmp_path / "template.toml"
+    path.write_text(source, encoding="utf-8")
+    monkeypatch.setattr(live, "TEMPLATE", path)
+    key = InstanceKey("tavily", "deep")
+    original = live.provider_template("tavily")
+    for _ in range(2):
+        provider, row = live.selected_template(key)
+        assert row == {**original["instances"][1], "enabled": True}
+        assert provider == {**original, "instances": [row]}
+        assert [member["api_key_env"] for member in provider["credentials"]] == ["FIRST", "SECOND"]
+        row["extra_body"].clear()
+        provider["credentials"].reverse()
+    assert live.provider_template("tavily") == original
+    assert path.read_bytes() == source.encode()
+
+    class NoCredentials(UserDict[str, str]):
+        def __getitem__(self, name: str) -> str:
+            pytest.fail("unexpected credential lookup")
+
+    for case, table, instance in (
+        ("missing", source.replace('name = "basic"', ""), "deep"),
+        ("duplicate", source.replace('name = "basic"', 'name = "deep"'), "deep"),
+        ("endpoint", source, "search"),
+    ):
+        path = tmp_path / f"{case}.toml"
+        path.write_text(table, encoding="utf-8")
+        monkeypatch.setattr(live, "TEMPLATE", path)
+        with pytest.raises(ConfigFailure):
+            live.build_live_config(InstanceKey("tavily", instance), NoCredentials())
+
+
 async def test_probe_selects_only_one_named_endpoint_from_a_fresh_template(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -283,6 +335,7 @@ async def test_direct_probe_honors_template_proxy_setting(
         "https://example.test/api#fragment",
         "https://user:private@example.test/api",
     ],
+    ids=["scheme", "port", "query", "fragment", "userinfo"],
 )
 @pytest.mark.parametrize("source", ["custom", "openrouter", "openai"])
 def test_invalid_chat_base_is_rejected_before_dispatch(base: str, source: str) -> None:
@@ -307,14 +360,14 @@ def test_custom_chat_settings_are_atomic_and_never_guess_another_key() -> None:
         "ASG_LIVE_LLM_BASE_URL": "https://custom.example.test/v1",
         "OPENROUTER_API_KEY": "other",
     }
-    with pytest.raises(pytest.skip.Exception, match="MY_SERVICE"):
+    with pytest.raises(pytest.skip.Exception, match="MY_SERVICE.*zero attempts"):
         live.chat_settings(env)
     env["MY_SERVICE"] = "fixture"
     key, model, url = live.chat_settings(env)
     assert key.reveal() == "fixture"
     assert (model, url) == ("example/model", "https://custom.example.test/v1")
     del env["ASG_LIVE_LLM_BASE_URL"]
-    with pytest.raises(pytest.skip.Exception, match="ASG_LIVE_LLM_BASE_URL"):
+    with pytest.raises(pytest.skip.Exception, match="ASG_LIVE_LLM_BASE_URL.*zero attempts"):
         live.chat_settings(env, allow_template=True)
 
 

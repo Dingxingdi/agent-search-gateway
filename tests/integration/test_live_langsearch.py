@@ -25,7 +25,7 @@ from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_gateway_workflows import _running_daemon
-from tests.support.live_config import build_live_config, key_env
+from tests.support.live_config import build_live_config, key_env, required_env
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("WEB_SEARCH_RUN_INTEGRATION") != "1",
@@ -118,9 +118,7 @@ async def _run(
     *,
     budget: float = 90.0,
 ) -> None:
-    key = env.get(_KEY_ENV, "")
-    if not key.strip():
-        pytest.skip(f"{_KEY_ENV} is not set")
+    key = required_env(env, _KEY_ENV)
 
     evidence = _Evidence()
     clients: list[httpx.AsyncClient] = []

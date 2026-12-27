@@ -39,7 +39,7 @@ from agent_search_gateway.storage.url_store import URLStatus, URLStore
 from agent_search_gateway.url_normalization import normalize_url
 from tests.integration.test_live_langsearch import _search_argv
 from tests.integration.test_live_zenrows_decodo import _private_daemon, _timed_out
-from tests.support.live_config import build_live_config, key_env
+from tests.support.live_config import build_live_config, key_env, required_env
 
 _BASE = "https://api.deepseek.com"
 _KEY_ENV = key_env("deepseek")
@@ -472,10 +472,16 @@ async def _run_case(
         return {
             "provider": "deepseek",
             "stage": stage,
-            "endpoint": _ENDPOINTS[stage],
+            "endpoint": _ENDPOINTS[stage].removeprefix(_BASE),
             "category": category,
             "commands": commands,
-            "attempts": [asdict(attempt) for attempt in probe.attempts],
+            "attempts": [
+                {
+                    **asdict(attempt),
+                    "endpoint": _ENDPOINTS.get(attempt.operation, "unexpected").removeprefix(_BASE),
+                }
+                for attempt in probe.attempts
+            ],
             "accepted": accepted,
             "pair_digests": list(probe.search_pairs.values()),
             "cli_success": code == 0 and not stderr.getvalue(),
@@ -663,7 +669,7 @@ async def test_live_deepseek_search(tmp_path: Path, caplog: pytest.LogCaptureFix
     caplog.set_level(logging.CRITICAL + 1)
     evidence = await _run_case(
         "search",
-        os.environ,
+        {_KEY_ENV: required_env(os.environ, _KEY_ENV)},
         RuntimePaths(tmp_path / "config.toml", tmp_path / "daemon.sock", tmp_path / "results"),
     )
     if evidence["simulated"] is not False:
@@ -675,7 +681,7 @@ async def test_live_deepseek_fetch(tmp_path: Path, caplog: pytest.LogCaptureFixt
     caplog.set_level(logging.CRITICAL + 1)
     evidence = await _run_case(
         "fetch",
-        os.environ,
+        {_KEY_ENV: required_env(os.environ, _KEY_ENV)},
         RuntimePaths(tmp_path / "config.toml", tmp_path / "daemon.sock", tmp_path / "results"),
     )
     if evidence["simulated"] is not False:

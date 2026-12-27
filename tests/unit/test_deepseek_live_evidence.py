@@ -405,7 +405,11 @@ async def test_unusable_search_body_does_not_invalidate_metadata(body: str) -> N
     assert probe.search_pairs and not probe.search_bodies
 
 
-@pytest.mark.parametrize("url", ["relative/path", "ftp://example.test/", "not a URL"])
+@pytest.mark.parametrize(
+    "url",
+    ["relative/path", "ftp://example.test/", "not a URL"],
+    ids=["relative", "scheme", "malformed"],
+)
 async def test_ordinary_invalid_url_fails_provider_staging(url: str) -> None:
     probe = await _observed(
         "search", {"results": [{"url": _TARGET, "summary": "Valid"}, {"url": url, "title": "Bad"}]}
@@ -698,6 +702,7 @@ async def test_real_pipeline_with_simulated_transport_is_disclosed(
     assert lifecycle["daemon_finished"] and lifecycle["socket_removed"]
     public = capsys.readouterr().out
     assert _SECRET not in public and _MARKDOWN not in public and _ABSTRACT not in public
+    assert "://" not in public
     assert json.loads(public) == report
 
 
@@ -965,6 +970,7 @@ async def test_live_entrypoint_rejects_simulated_evidence(
 ) -> None:
     # Calling the entrypoint with a stubbed runner tests gating, not a native API.
     with (
+        patch.object(live, "os", environ={_KEY_ENV: _SECRET}),
         patch.object(live, "_run_case", AsyncMock(return_value={"simulated": True})),
         pytest.raises(pytest.fail.Exception, match="simulated_evidence"),
     ):

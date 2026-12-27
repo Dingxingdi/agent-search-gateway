@@ -42,7 +42,7 @@ from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url
 from tests.integration.test_live_langsearch import _admitted, _cancel_on_shutdown, _search_argv
-from tests.support.live_config import build_live_config, key_env
+from tests.support.live_config import build_live_config, key_env, required_env
 
 _BASE = {"zenrows": "https://api.zenrows.com", "decodo": "https://data.decodo.com"}
 _KEYS = {provider: key_env(provider) for provider in _BASE}
@@ -677,7 +677,7 @@ async def _run_case(
             evidence["attempt_count"] = sum(a.contract for a in probe.attempts)
             evidence["attempts"] = [a.decodo_evidence() for a in probe.attempts]
         else:
-            evidence["endpoint"] = probe.endpoint
+            evidence["endpoint"] = urlsplit(probe.endpoint).path
             evidence["attempts"] = [asdict(a) for a in probe.attempts]
         return evidence
 
@@ -851,7 +851,7 @@ async def test_live_search(provider: str, tmp_path: Path, caplog: pytest.LogCapt
     await _run_case(
         provider,
         "search",
-        os.environ,
+        {_KEYS[provider]: required_env(os.environ, _KEYS[provider])},
         RuntimePaths(tmp_path / "config.toml", tmp_path / "daemon.sock", tmp_path / "results"),
     )
 
@@ -863,6 +863,6 @@ async def test_live_fetch(provider: str, tmp_path: Path, caplog: pytest.LogCaptu
     await _run_case(
         provider,
         "fetch",
-        os.environ,
+        {_KEYS[provider]: required_env(os.environ, _KEYS[provider])},
         RuntimePaths(tmp_path / "config.toml", tmp_path / "daemon.sock", tmp_path / "results"),
     )

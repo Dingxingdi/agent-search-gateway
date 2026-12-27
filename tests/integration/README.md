@@ -51,17 +51,23 @@ and unavailable services cannot count as live passes.
 ## Provider selection
 
 Native probes start with the provider in the checkout's `config.example.toml`.
-The shared helper in `tests/support/live_config.py` enables just the selected
-instance by provider and name, then resolves one credential through the production
-configuration loader. An instance disabled in the example can still be tested.
-Missing or ambiguous names stop the probe before dispatch. The required processing
-instance uses a test credential and a reserved test host. Probes that run Fetch
-control the processing stages locally. The tests keep expected destinations,
-request structure, sample queries and result checks independent of the template.
+The shared helper in `tests/support/live_config.py` validates all instance rows
+of the selected provider, including disabled siblings. Select by provider and
+explicit instance `name`. An endpoint can serve several instances and supplies
+no default name. Missing or duplicate names fail before credential lookup.
+Only the selected row is enabled on a fresh copy, preserving the example and
+credential order. Probes normally use the first credential and the production
+configuration loader. Collection needs only public settings and variable names.
+
+The required processing instance uses a test credential and a reserved test
+host. Probes that run Fetch control the processing stages locally. They verify
+destinations, request structure and results independently of the template.
+Reports use operation names or fixed paths and omit full URLs.
 
 - Set the environment variables named in the selected credential. Only the
   environment holds the actual values. Bright Data also needs a configured
   member with real search and fetch zones in the local unified configuration.
+  The account can override quotas and proxy use. The service endpoint stays fixed.
 - Count upstream requests per endpoint. The alphaXiv search check selects
   `lookup_paper` and `discover_papers` separately. The Baidu check selects
   `web_search` and `agentic_search` separately. Each allows one attempt per
@@ -84,8 +90,11 @@ absent. Set all three options below together to select a service for both checks
 | `ASG_LIVE_LLM_MODEL` | Model identifier |
 | `ASG_LIVE_LLM_BASE_URL` | OpenAI-compatible service base URL |
 
-A missing credential or incomplete override skips the call. Use `pytest -rs`
-to see which setting needs attention. Never paste credentials into test code.
+Use a base URL without user information, query parameters or fragments.
+A partial override skips both checks without falling back to another service.
+Use `pytest -rs` to see missing prerequisites. A skipped probe has zero attempts
+and provides no live evidence. Invalid settings, rejected requests and malformed
+responses remain failures. Never paste credentials into test code.
 
 ## Installation checks
 

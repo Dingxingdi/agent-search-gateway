@@ -37,7 +37,7 @@ from agent_search_gateway.search.urls import (
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url
-from tests.support.live_config import build_live_config, key_env
+from tests.support.live_config import build_live_config, key_env, required_env
 
 _ALPHA = "https://api.alphaxiv.org/mcp/v1"
 _EPOCH = "https://api.epochal.com"
@@ -536,6 +536,7 @@ def _run_live(case: str, tmp_path: Path, *, timeout: float = 110) -> _Report:
 
 
 def _live(case: str, tmp_path: Path) -> None:
+    required_env(os.environ, key_env(case.split("_")[0]))
     report = _run_live(case, tmp_path)
     category = report.category()
     print(
