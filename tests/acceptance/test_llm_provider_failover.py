@@ -53,7 +53,7 @@ from tests.support.agent_search import web_markdown
 from tests.support.controlled import ControlledProvider
 from tests.support.http import llm_text_response
 from tests.support.mixed_llm import ENDPOINTS as _ENDPOINTS
-from tests.support.mixed_llm import mixed_instance, mixed_runtime, mixed_toml
+from tests.support.mixed_llm import mixed_instance, mixed_runtime, mixed_toml, wire_bytes
 from tests.support.unified_quotas import QuotaClock, quota_runtime
 from tests.support.unified_search import (
     LATE_LAST,
@@ -424,6 +424,70 @@ async def test_mixed_protocol_fetch_runs_four_stages(paths: RuntimePaths) -> Non
         }
         assert await _filtering_cli(paths, ["fetch", _TARGET]) == (0, _CLEAN + "\n", "")
         assert len(calls) == 6
+
+
+@pytest.mark.parametrize("stage", _STAGES)
+async def test_same_provider_stage_fallback_prepares_original_for_new_pair(
+    tmp_path: Path, stage: str
+) -> None:
+    focus = "细节"
+    # Every character costs three bytes. Responses can retain exactly 80 + 20
+    # characters, including the witness at the end of the head. Messages cannot.
+    body = "文" * 78 + "证" + "中" * 80 + "尾" * 20
+    raw, clean = "原" + body, "净" + body
+    fitted = "文" * 78 + "证" + TRUNCATION_MARKER + "尾" * 20
+    messages = {
+        "judge": judge_messages("原" + fitted),
+        "content_clean": content_clean_messages("原" + fitted),
+        "safety": safety_messages("净" + fitted),
+        "focus_summary": focus_summary_messages("净" + fitted, focus),
+    }[stage]
+    expected = wire_bytes("responses", "processor", messages)
+    toml = (
+        mixed_toml(())
+        + mixed_instance("preferred", "processing", "messages")
+        + f"""
+[[fetch_llm.{stage}.providers]]
+provider = "mixed"
+instance = "preferred"
+[input_limits]
+llm_request_body_bytes = {len(expected)}
+"""
+    )
+    replies = iter((_ACCEPT, clean, _ACCEPT, "Summary"))
+    decision = stage in {"judge", "safety"}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/messages":
+            if decision:
+                return llm_text_response(request, '{"ok":"true"}')
+            return httpx.Response(401)
+        return llm_text_response(request, next(replies))
+
+    url = normalize_url(_TARGET)
+    async with mixed_runtime(tmp_path, toml, respond) as (runtime, calls):
+        [provider] = runtime.public_providers
+        assert [row.name for row in provider.instances] == ["reader"]
+        await runtime.store.admit_candidate(url, "Article", raw_content=raw)
+        fetch = runtime.fetch_orchestrator.url_fetch
+        assert await fetch(URLFetchRequest(url, focus)) == "Summary"
+        assert await fetch(URLFetchRequest(url)) == clean
+
+    # Invalid decisions switch instances immediately. HTTP failure first
+    # exhausts both credentials with the same prepared Messages request.
+    index = _STAGES.index(stage)
+    attempts = 1 if decision else 2
+    assert len(calls) == len(_STAGES) + attempts
+    first = calls[index]
+    assert first.path == "/v1/messages" and len(first.content) <= len(expected)
+    sent = json.loads(first.content)["messages"][0]["content"]
+    assert TRUNCATION_MARKER in sent and "证" not in sent
+    if not decision:
+        assert calls[index + 1].member != first.member
+        assert calls[index + 1].content == first.content
+    fallback = calls[index + attempts]
+    fallback.check("responses", "processor", messages)
+    assert fallback.content == expected
 
 
 async def test_native_nested_llm_provider_failover_refits_original_page(
