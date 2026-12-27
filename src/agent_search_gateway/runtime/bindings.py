@@ -16,6 +16,7 @@ from ..config.resolve import ResolvedConfig
 from ..contracts.execution import AgentInvocation, LLMInvocation, ReservableFetchProvider
 from ..contracts.instances import EndpointBinding, InstanceKey
 from ..contracts.options import prepare_options
+from ..errors import ConfigFailure, ErrorCode
 from ..fetch.generated import AgentFetchProvider, LLMFetchProvider
 from ..fetch.processing import ProcessingCandidate, ProcessingPool, ProcessingScheduler
 from ..providers.agent.runner import AntigravityRunner
@@ -27,6 +28,7 @@ from .resources import (
     ProviderResources,
     RuntimeResources,
     _prepare_direct_ssl_context,
+    llm_adapter_key,
     native_adapter_key,
 )
 
@@ -118,8 +120,14 @@ def _bind_instance(
     shared: ProviderResources, provider: ResolvedProvider, item: ResolvedInstance
 ) -> BoundInstance:
     """Keep invocation defaults on the instance and transport state on the provider."""
-    if isinstance(shared.target, (PooledLLMClient, AntigravityRunner)):
-        return BoundInstance(item, shared.target, provider.protocol, provider.api_endpoint)
+    if isinstance(shared.target, Mapping):
+        pair = llm_adapter_key(item)
+        client = shared.target.get(pair)
+        if client is None:
+            raise ConfigFailure(ErrorCode.CONFIG_ERROR, f"Missing LLM adapter for {provider.name}")
+        return BoundInstance(item, client, *pair)
+    if isinstance(shared.target, AntigravityRunner):
+        return BoundInstance(item, shared.target)
 
     key = native_adapter_key(item)
     binding = item.binding

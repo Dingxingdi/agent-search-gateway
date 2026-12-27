@@ -385,7 +385,7 @@ async def test_physical_llm_client_prepares_chat_request(tmp_path: Path) -> None
         first = await client.try_reserve()
         assert first is not None
         async with first.consume() as member:
-            assert_request_bytes(member.adapter)
+            assert_request_bytes(member.adapter[("openai", "chat_completions")])
     finally:
         await runtime.aclose()
 
@@ -1589,7 +1589,9 @@ async def test_runtime_rejects_unknown_resolved_llm_pair(tmp_path: Path) -> None
     }
     config = resolve_config(raw, builtin_definitions(), {"TEST_TOKEN": "fixture"})
     first, second = config.providers
-    broken = replace(config, providers=(first, replace(second, api_endpoint="unknown")))
+    (item,) = second.instances
+    invalid = replace(second, instances=(replace(item, endpoint="unknown"),))
+    broken = replace(config, providers=(first, invalid))
     clients: list[CountingAsyncClient] = []
 
     def factory(**kwargs: object) -> httpx.AsyncClient:

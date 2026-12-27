@@ -483,7 +483,8 @@ def _generated_declaration(
             ResolvedInstance(
                 key=key,
                 kind=kind,
-                endpoint=None,
+                protocol=pair[0] if pair else None,
+                endpoint=pair[1] if pair else None,
                 interface=cast(NativeInterface | Literal["processing"], interface),
                 order=index,
                 enabled=enabled,

@@ -512,18 +512,17 @@ async def test_search_model_cost_is_protected_before_reserving_a_credential() ->
     import httpx
 
     from agent_search_gateway.concurrency import CapacityGate
-    from agent_search_gateway.contracts.execution import PreparedLLMClient
     from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest
-    from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+    from agent_search_gateway.credentials.pool import CredentialMember
     from agent_search_gateway.credentials.retry import RetryPolicy
     from agent_search_gateway.errors import ExecutionFailure
     from agent_search_gateway.observability import SecretValue
     from agent_search_gateway.providers.http import HttpExecutor
     from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
-    from agent_search_gateway.providers.llm.pooled import PooledLLMClient
     from agent_search_gateway.runtime.bindings import BoundInstance
     from agent_search_gateway.search.plan import LLMCall, prepare_plan
     from tests.support.instance_config import declare
+    from tests.support.llm_stages import single_pair_client
 
     model = 'new/中"'
     messages = prompts.llm_search_messages("x" * 64)
@@ -565,8 +564,7 @@ async def test_search_model_cost_is_protected_before_reserving_a_credential() ->
             retry_policy=policy,
             request_body_bytes=len(expected),
         )
-        pool = CredentialPool[PreparedLLMClient]("llm", "main", [CredentialMember(client, gate)])
-        provider = PooledLLMClient(pool, client.prepare_request)
+        provider = single_pair_client("main", [CredentialMember(client, gate)])
         view = {
             item.key: BoundInstance(item, provider, main.protocol, main.api_endpoint)
             for item in main.instances

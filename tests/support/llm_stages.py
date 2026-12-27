@@ -11,12 +11,19 @@ from agent_search_gateway.config.references import resolve_processing_pools
 from agent_search_gateway.contracts.execution import (
     ChatMessage,
     FetchLLMStage,
+    LLMAdapters,
     LLMClient,
     LLMInvocation,
+    LLMPair,
     PreparedLLMClient,
 )
 from agent_search_gateway.contracts.instances import InstanceKey
-from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.pool import (
+    CredentialMember,
+    CredentialPool,
+    CredentialStrategy,
+)
+from agent_search_gateway.errors import ErrorCode
 from agent_search_gateway.fetch.processing import (
     ProcessingCandidate,
     ProcessingPool,
@@ -24,7 +31,7 @@ from agent_search_gateway.fetch.processing import (
 )
 from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.llm.stages import LLMStages
-from agent_search_gateway.providers.llm.common import ProtocolLLMClient
+from agent_search_gateway.providers.llm.common import NativeLLMClient, ProtocolLLMClient
 from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.runtime.bindings import BoundInstance, bind_processing
 from tests.support.instance_config import PROCESSOR_TOML, declare
@@ -51,20 +58,40 @@ class _PreparedTestClient:
         return await self.client.complete_json(invocation, messages)
 
 
+def single_pair_client(
+    name: str,
+    members: Sequence[CredentialMember[PreparedLLMClient]],
+    *,
+    pair: LLMPair | None = None,
+    strategy: CredentialStrategy = "round_robin",
+    request_timeout_seconds: float = 30,
+    error_code: ErrorCode = ErrorCode.ALL_PROVIDERS_FAILED,
+) -> PooledLLMClient:
+    """Wrap single-protocol fixtures in the same member layout as runtime assembly."""
+    first = members[0].adapter
+    if pair is None:
+        pair = (
+            (first._protocol, first._api_endpoint)
+            if isinstance(first, NativeLLMClient)
+            else ("openai", "chat_completions")
+        )
+    mapped = [CredentialMember[LLMAdapters]({pair: m.adapter}, m.capacity, m.rate) for m in members]
+    pool = CredentialPool(
+        "llm",
+        name,
+        mapped,
+        strategy=strategy,
+        request_timeout_seconds=request_timeout_seconds,
+        error_code=error_code,
+    )
+    return PooledLLMClient(pool, pair, mapped[0].adapter)
+
+
 def pooled_test_llm(client: LLMClient, capacity: CapacityGate | None = None) -> PooledLLMClient:
     if isinstance(client, PooledLLMClient):
         return client
-    adapter: PreparedLLMClient
-    if isinstance(client, ProtocolLLMClient):
-        adapter = client
-        prepare = client.prepare_request
-    else:
-        adapter = _PreparedTestClient(client)
-        prepare = _PreparedTestClient.prepare_request
-    pool = CredentialPool[PreparedLLMClient](
-        "llm", client.name, [CredentialMember(adapter, capacity)]
-    )
-    return PooledLLMClient(pool, prepare)
+    adapter = client if isinstance(client, ProtocolLLMClient) else _PreparedTestClient(client)
+    return single_pair_client(client.name, [CredentialMember(adapter, capacity)])
 
 
 def processing_pool(

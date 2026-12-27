@@ -17,6 +17,7 @@ from agent_search_gateway.contracts.execution import (
     ChatMessage,
     FetchLLMStage,
     KeywordSearchProvider,
+    LLMAdapters,
     LLMClient,
     LLMInvocation,
     NativeAdapters,
@@ -83,7 +84,7 @@ from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 from tests.scheduler.test_llm import execute_text
 from tests.support.controlled import ControlledProvider, ManualClock
 from tests.support.instance_config import declare
-from tests.support.llm_stages import make_llm_stages, processing_pool
+from tests.support.llm_stages import make_llm_stages, processing_pool, single_pair_client
 from tests.support.logging import structured_test_logger
 
 
@@ -245,10 +246,10 @@ async def test_reserved_llm_call_consumes_first_reservation_and_same_budget(
     member = create_autospec(PreparedLLMClient, instance=True)
     getattr(member, f"complete_{mode}_prepared").side_effect = complete
     prepare = Mock(return_value=prepared)
-    pool = CredentialPool[PreparedLLMClient](
-        "llm", "logical", [CredentialMember(member, gate, rate)]
+    member.prepare_request = prepare
+    provider: ReservableLLMClient = single_pair_client(
+        "logical", [CredentialMember(member, gate, rate)]
     )
-    provider: ReservableLLMClient = PooledLLMClient(pool, prepare)
     await provider.wait_available(budget)
     first = await provider.try_reserve()
     assert first is not None and gate.in_use == 1
@@ -287,12 +288,11 @@ async def test_reserved_llm_call_preserves_final_credential_failure(mode: str) -
     ):
         getattr(member, f"complete_{mode}_prepared").side_effect = error
     gates = [CapacityGate(1), CapacityGate(1)]
-    pool = CredentialPool[PreparedLLMClient](
-        "llm",
+    members[0].prepare_request.return_value = PreparedInput(b"{}", 2, False)
+    provider = single_pair_client(
         "logical",
         [CredentialMember(m, g) for m, g in zip(members, gates, strict=True)],
     )
-    provider = PooledLLMClient(pool, Mock(return_value=PreparedInput(b"{}", 2, False)))
     first = await provider.try_reserve()
     assert first is not None
     try:
@@ -340,10 +340,10 @@ async def test_typed_facades_preserve_success_and_failure_contracts(
         if outcome == "failure" or (outcome == "fallback" and index == 0):
             call.side_effect = failures[index]
     if kind == "llm":
-        llm_pool = CredentialPool[PreparedLLMClient](
-            kind, "logical", [CredentialMember(member) for member in physical], error_code=code
+        physical[0].prepare_request = prepare
+        provider = single_pair_client(
+            "logical", [CredentialMember(member) for member in physical], error_code=code
         )
-        provider = PooledLLMClient(llm_pool, prepare)
         assert isinstance(provider, LLMClient)
     else:
         keys: dict[str, AdapterKey] = {
@@ -942,14 +942,12 @@ def _alias_client(
     adapter = _physical_client(
         http, alias.lower(), alias=alias, rate_gate=rate, request_body_bytes=request_body_bytes
     )
-    credentials = CredentialPool[PreparedLLMClient](
-        "llm",
+    return single_pair_client(
         alias,
         [CredentialMember(adapter, capacity, rate)],
         request_timeout_seconds=timeout,
         error_code=ErrorCode.LLM_STAGE_FAILED,
     )
-    return PooledLLMClient(credentials, adapter.prepare_request)
 
 
 def _window(permits: int) -> RateGate:
@@ -1168,10 +1166,7 @@ async def test_native_fetch_preflight_releases_lease_without_permit_or_fallback(
             executor=HttpExecutor(http, policy, provider_name="A", rate_gate=rate),
             retry_policy=policy,
         )
-        primary = CredentialPool[PreparedLLMClient](
-            "llm", "A", [CredentialMember(adapter, primary_gate, rate)]
-        )
-        client = PooledLLMClient(primary, adapter.prepare_request)
+        client = single_pair_client("A", [CredentialMember(adapter, primary_gate, rate)])
         logger, stream = structured_test_logger("tests.native-preflight")
         clients = {"A": client, "B": _alias_client(http, "B", capacity=backup_gate)}
         router = ProcessingScheduler(
@@ -1265,8 +1260,7 @@ def _decision_router(
             _physical_client(http, host, alias=alias, attempts=2, rate_gate=rates.get(host))
             for host in hosts
         ]
-        pool = CredentialPool[PreparedLLMClient](
-            "llm",
+        clients[alias] = single_pair_client(
             alias,
             [
                 CredentialMember(c, gates[h], rates.get(h))
@@ -1274,7 +1268,6 @@ def _decision_router(
             ],
             strategy="fill_first",
         )
-        clients[alias] = PooledLLMClient(pool, physical[0].prepare_request)
     stage_pool = processing_pool(clients, ("primary", LLMInvocation("A", "primary")))
     return ProcessingScheduler(
         public_pool=processing_pool(clients, ("backup", LLMInvocation("B", "backup"))),
@@ -1288,7 +1281,7 @@ async def _execute_json(
     invocation: LLMInvocation,
     messages: Sequence[ChatMessage],
     prepared: PreparedInput,
-    first: CredentialReservation[PreparedLLMClient],
+    first: CredentialReservation[LLMAdapters],
     budget: SelectionBudget,
 ) -> Mapping[str, object]:
     return await client.complete_json_reserved(
@@ -1444,10 +1437,7 @@ async def test_reserved_llm_preflight_failure_leaves_permit_and_lease_available(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected_send)) as http:
         client = _physical_client(http, "a", rate_gate=rate)
-        pool = CredentialPool[PreparedLLMClient](
-            "llm", "logical", [CredentialMember(client, gate, rate)]
-        )
-        provider = PooledLLMClient(pool, client.prepare_request)
+        provider = single_pair_client("logical", [CredentialMember(client, gate, rate)])
         first = await provider.try_reserve()
         assert first is not None and gate.in_use == 1
         try:
@@ -1478,14 +1468,12 @@ async def test_llm_prepare_failure_never_selects_credential(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         clients = [_physical_client(http, host) for host in ("a", "b")]
-        pool = CredentialPool[PreparedLLMClient](
-            "llm",
+        provider = single_pair_client(
             "logical",
             [CredentialMember(c, g) for c, g in zip(clients, gates, strict=True)],
             error_code=ErrorCode.LLM_STAGE_FAILED,
             request_timeout_seconds=1.0,
         )
-        provider = PooledLLMClient(pool, clients[0].prepare_request)
         messages = [{"role": "user", "content": "short"}]
         complete = getattr(provider, operation)
         with pytest.raises(ExecutionFailure, match=reason) as caught:
@@ -1584,10 +1572,11 @@ async def test_private_llm_byte_budget_and_retry_body(
             )
             for member in ("a", "b")
         ]
-        pool = CredentialPool[PreparedLLMClient](
-            "llm", "main", [CredentialMember(c, g) for c, g in zip(clients, gates, strict=True)]
+        provider = single_pair_client(
+            "main",
+            [CredentialMember(c, g) for c, g in zip(clients, gates, strict=True)],
+            pair=(protocol, endpoint),
         )
-        provider = PooledLLMClient(pool, clients[0].prepare_request)
         plain_input = provider.prepare_request(plain, messages)
         assert plain_input.content == expected(exact + "x", private=False)
         assert not plain_input.input_truncated
@@ -1777,15 +1766,13 @@ async def test_all_llm_stages_share_alias_pool_and_keep_model_selection() -> Non
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
         clients = [_physical_client(http, host, request_body_bytes=65536) for host in ("a", "b")]
-        pool = CredentialPool[PreparedLLMClient](
-            "llm",
+        provider = single_pair_client(
             "logical",
             [CredentialMember(c, CapacityGate(1)) for c in clients],
             strategy="fill_first",
             error_code=ErrorCode.LLM_STAGE_FAILED,
             request_timeout_seconds=1,
         )
-        provider = PooledLLMClient(pool, clients[0].prepare_request)
         stages = make_llm_stages(
             {"logical": provider},
             judge=invocation("judge"),
@@ -1879,10 +1866,10 @@ async def test_search_model_and_messages_isolated_across_member_fallback() -> No
     members = [create_autospec(PreparedLLMClient, instance=True) for _ in range(2)]
     for member in members:
         member.complete_text_prepared.side_effect = complete
-    pool = CredentialPool[PreparedLLMClient](
-        "llm", "main", [CredentialMember(member) for member in members]
+    members[0].prepare_request = prepare
+    client = single_pair_client(
+        "main", [CredentialMember(member) for member in members], pair=("openai", "responses")
     )
-    client = PooledLLMClient(pool, prepare)
     view = _search_view(
         {"main": client},
         {"main": {"alternate": "new", "original": "configured"}},

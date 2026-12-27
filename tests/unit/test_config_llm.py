@@ -193,7 +193,10 @@ def test_same_model_has_separate_search_and_processing_defaults() -> None:
         (0, "web", "web", "same"),
         (1, "processing", "processing", "same"),
     ]
-    assert all(i.kind == "llm" and i.endpoint is None for i in provider.instances)
+    assert all(
+        i.kind == "llm" and (i.protocol, i.endpoint) == ("openai", "responses")
+        for i in provider.instances
+    )
     invocation = web.invocation
     assert isinstance(invocation, LLMInvocation)
     tools = invocation.extra_body["tools"]

@@ -8,12 +8,12 @@ import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation, PreparedLLMClient
+from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.options import OptionError
 from agent_search_gateway.contracts.requests import FetchOverrides, URLFetchRequest
 from agent_search_gateway.contracts.results import URLFetchCandidate
-from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.pool import CredentialMember
 from agent_search_gateway.credentials.rate_limit import SelectionBudget
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
@@ -39,7 +39,7 @@ from agent_search_gateway.storage.url_store import URLStore
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.fakes import FakeURLFetchProvider, pooled_web
 from tests.support.instance_config import declare, native
-from tests.support.llm_stages import make_llm_stages
+from tests.support.llm_stages import make_llm_stages, single_pair_client
 from tests.support.logging import structured_test_logger
 
 _URL = normalize_url("https://example.test/page?x=1")
@@ -72,13 +72,11 @@ def _client(
         )
         for host in ("first", "second")
     ]
-    pool = CredentialPool[PreparedLLMClient](
-        "llm",
+    return single_pair_client(
         "main",
         [CredentialMember(adapter, gate) for adapter in adapters],
         strategy="fill_first",
     )
-    return PooledLLMClient(pool, adapters[0].prepare_request)
 
 
 def _chat_fetch(client: PooledLLMClient) -> LLMFetchProvider:

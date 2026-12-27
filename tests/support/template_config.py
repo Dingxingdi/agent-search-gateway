@@ -120,8 +120,15 @@ def expected_template_instances(*, free_youcom: bool) -> list[TemplateInstance]:
     assert len(expected) == 64
     expected.extend(
         [
-            (InstanceKey("openai_main", "web"), None, "web", True, "gpt-4o-mini", {}),
-            (InstanceKey("openai_main", "processing"), None, "processing", True, "gpt-4o-mini", {}),
+            (InstanceKey("openai_main", "web"), "chat_completions", "web", True, "gpt-4o-mini", {}),
+            (
+                InstanceKey("openai_main", "processing"),
+                "chat_completions",
+                "processing",
+                True,
+                "gpt-4o-mini",
+                {},
+            ),
             (InstanceKey("antigravity", "web"), None, "web", True, None, {}),
         ]
     )
@@ -163,8 +170,9 @@ def assert_fresh_template(path: Path) -> None:
     ]
     expected = expected_template_instances(free_youcom=False)
     for instance_key, endpoint, interface, enabled, _, defaults in expected:
-        if endpoint is None:
+        if instance_key.provider in {"openai_main", "antigravity"}:
             continue
+        assert endpoint is not None
         rows = providers[instance_key.provider][endpoint]
         [row] = [item for item in rows if item.get("name", endpoint) == instance_key.instance]
         fields: dict[str, object] = {"enabled": enabled}

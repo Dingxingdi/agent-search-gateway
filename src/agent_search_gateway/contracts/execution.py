@@ -166,8 +166,12 @@ class PreparedLLMClient(Protocol):
     ) -> Mapping[str, object]: ...
 
 
+LLMPair = tuple[str, str]
+LLMAdapters = Mapping[LLMPair, PreparedLLMClient]
+
+
 class ReservableLLMClient(LLMClient, Protocol):
-    async def try_reserve(self) -> CredentialReservation[PreparedLLMClient] | None: ...
+    async def try_reserve(self) -> CredentialReservation[LLMAdapters] | None: ...
 
     async def wait_available(self, budget: SelectionBudget) -> None: ...
 
@@ -177,7 +181,7 @@ class ReservableLLMClient(LLMClient, Protocol):
 
     def require_reservation(
         self, first: FetchReservation
-    ) -> CredentialReservation[PreparedLLMClient]: ...
+    ) -> CredentialReservation[LLMAdapters]: ...
 
     async def complete_text_reserved(
         self,
@@ -185,7 +189,7 @@ class ReservableLLMClient(LLMClient, Protocol):
         messages: Sequence[ChatMessage],
         prepared: PreparedInput,
         *,
-        first: CredentialReservation[PreparedLLMClient],
+        first: CredentialReservation[LLMAdapters],
         budget: SelectionBudget,
     ) -> str: ...
 
@@ -195,7 +199,7 @@ class ReservableLLMClient(LLMClient, Protocol):
         messages: Sequence[ChatMessage],
         prepared: PreparedInput,
         *,
-        first: CredentialReservation[PreparedLLMClient],
+        first: CredentialReservation[LLMAdapters],
         budget: SelectionBudget,
     ) -> Mapping[str, object]: ...
 
@@ -209,7 +213,7 @@ StageExecutor = Callable[
         LLMInvocation,
         Sequence[ChatMessage],
         "PreparedInput",
-        "CredentialReservation[PreparedLLMClient]",
+        "CredentialReservation[LLMAdapters]",
         "SelectionBudget",
     ],
     Awaitable[RawT],

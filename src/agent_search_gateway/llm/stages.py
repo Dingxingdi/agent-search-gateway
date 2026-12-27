@@ -9,9 +9,9 @@ from ..contracts.execution import (
     AgentInvocation,
     AgentTextRunner,
     ChatMessage,
+    LLMAdapters,
     LLMClient,
     LLMInvocation,
-    PreparedLLMClient,
     ReservableLLMClient,
     StageScheduler,
 )
@@ -37,7 +37,7 @@ async def _execute_json(
     invocation: LLMInvocation,
     messages: Sequence[ChatMessage],
     prepared: PreparedInput,
-    first: CredentialReservation[PreparedLLMClient],
+    first: CredentialReservation[LLMAdapters],
     budget: SelectionBudget,
 ) -> Mapping[str, object]:
     return await client.complete_json_reserved(
@@ -50,7 +50,7 @@ async def _execute_text(
     invocation: LLMInvocation,
     messages: Sequence[ChatMessage],
     prepared: PreparedInput,
-    first: CredentialReservation[PreparedLLMClient],
+    first: CredentialReservation[LLMAdapters],
     budget: SelectionBudget,
 ) -> str:
     return await client.complete_text_reserved(

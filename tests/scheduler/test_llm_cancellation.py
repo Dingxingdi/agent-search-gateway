@@ -8,11 +8,10 @@ import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate, CapacityLease
-from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation, PreparedLLMClient
+from agent_search_gateway.contracts.execution import ChatMessage, LLMAdapters, LLMInvocation
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.credentials.pool import (
     CredentialMember,
-    CredentialPool,
     CredentialReservation,
 )
 from agent_search_gateway.credentials.rate_limit import (
@@ -27,10 +26,10 @@ from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
-from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from tests.scheduler.test_llm import client, execute_text, pool, stage_result
 from tests.scheduler.test_llm_wait import Candidate, running, scheduler, until
 from tests.support.controlled import ManualClock
+from tests.support.llm_stages import single_pair_client
 from tests.support.logging import structured_test_logger
 
 
@@ -76,7 +75,7 @@ async def test_cancelled_reservation_handoff_releases_before_preflight(
     reserve = a.client.try_reserve
     prepare = Mock(wraps=a.client.prepare_request)
 
-    async def return_with_pending_cancel() -> CredentialReservation[PreparedLLMClient] | None:
+    async def return_with_pending_cancel() -> CredentialReservation[LLMAdapters] | None:
         first = await reserve()
         assert first is not None and a.capacity.in_use == 1
         cancel_stage()
@@ -292,7 +291,7 @@ async def test_cancelling_selection_lock_waiter_keeps_owner_and_lock_usable(
     entered, proceed, contended = asyncio.Event(), asyncio.Event(), asyncio.Event()
     reserve, acquire = a.client.try_reserve, router._selection_lock.acquire
 
-    async def paused_reserve() -> CredentialReservation[PreparedLLMClient] | None:
+    async def paused_reserve() -> CredentialReservation[LLMAdapters] | None:
         entered.set()
         await proceed.wait()
         return await reserve()
@@ -520,8 +519,7 @@ async def test_cancellation_stops_physical_attempts_and_preserves_sent_permits(
                     sleep=protocol_backoff,
                 )
                 adapters.append(adapter)
-            credentials = CredentialPool[PreparedLLMClient](
-                "llm",
+            clients[alias] = single_pair_client(
                 alias,
                 [
                     CredentialMember(adapter, gates[host], rates[host])
@@ -529,7 +527,6 @@ async def test_cancellation_stops_physical_attempts_and_preserves_sent_permits(
                 ],
                 strategy="fill_first",
             )
-            clients[alias] = PooledLLMClient(credentials, adapters[0].prepare_request)
         router = ProcessingScheduler(
             stage_pools={"judge": pool(clients, "A")},
             public_pool=pool(clients, "B"),
@@ -547,7 +544,7 @@ async def test_cancellation_stops_physical_attempts_and_preserves_sent_permits(
         if boundary == "first_permit":
             reserve = clients["A"].try_reserve
 
-            async def win_rate_race() -> CredentialReservation[PreparedLLMClient] | None:
+            async def win_rate_race() -> CredentialReservation[LLMAdapters] | None:
                 first = await reserve()
                 assert first is not None
                 await rates["a1"].permit(timeout_seconds=0)
@@ -619,7 +616,7 @@ async def test_cancelled_unsuccessful_probe_stops_before_next_reservation(
     reserve = a.client.try_reserve
     probe_b = AsyncMock(wraps=b.client.try_reserve)
 
-    async def cancel_on_blocked_probe() -> CredentialReservation[PreparedLLMClient] | None:
+    async def cancel_on_blocked_probe() -> CredentialReservation[LLMAdapters] | None:
         first = await reserve()
         assert first is None
         cancel_stage()

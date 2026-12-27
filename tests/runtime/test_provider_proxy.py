@@ -346,7 +346,7 @@ def _mixed_executors(runtime: Runtime) -> dict[str, HttpExecutor]:
         if bound.resolved.kind != "llm":
             continue
         name = key.provider
-        client = only_member(bound.target).adapter
+        client = only_member(bound.target).adapter[("openai", "chat_completions")]
         assert isinstance(client, OpenAIChatCompletionsClient)
         executors[f"llm:{name}"] = client._executor
     return executors

@@ -5,13 +5,17 @@ import sys
 from contextlib import aclosing
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from types import MappingProxyType
+from unittest.mock import DEFAULT, AsyncMock, Mock
 
 import httpx
 import pytest
 
 from agent_search_gateway import runtime
+from agent_search_gateway.config.connections import ResolvedProvider, bind_connections
+from agent_search_gateway.config.declarations import parse_instance_tables
 from agent_search_gateway.config.resolve import resolve_config
+from agent_search_gateway.contracts.execution import LLMInvocation
 from agent_search_gateway.contracts.inputs import prefer_question
 from agent_search_gateway.contracts.instances import (
     EndpointBinding,
@@ -19,11 +23,15 @@ from agent_search_gateway.contracts.instances import (
     ProviderDefinition,
 )
 from agent_search_gateway.contracts.results import KeywordSearchHit
+from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
+from agent_search_gateway.providers.http import HttpExecutor
+from agent_search_gateway.providers.llm.anthropic_messages import AnthropicMessagesClient
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime import assembly, resources
 from agent_search_gateway.storage.paths import RuntimePaths
+from tests.support.http import llm_text_response
 from tests.support.instance_config import runtime_config, runtime_environment
 from tests.support.instance_gateway import CountingAsyncClient
 
@@ -73,6 +81,156 @@ def test_http_client_factory_never_retries_without_limits(use_proxy: bool) -> No
         )
     factory.assert_called_once()
     assert "limits" in factory.call_args.kwargs
+
+
+_LLM_PATHS = {
+    ("openai", "responses"): "/v1/responses",
+    ("anthropic", "messages"): "/v1/messages",
+    ("openai", "chat_completions"): "/v1/chat/completions",
+    ("gemini", "interactions"): "/v1beta/interactions",
+}
+
+
+def _multi_protocol_provider(*, gemini: bool = True) -> ResolvedProvider:
+    rows = [
+        {
+            "name": endpoint,
+            "interface": "web",
+            "protocol": protocol,
+            "endpoint": endpoint,
+            "enabled": gemini or protocol != "gemini",
+            "model": "same",
+            "extra_body": {"max_tokens": 100} if protocol == "anthropic" else {},
+        }
+        for protocol, endpoint in _LLM_PATHS
+    ]
+    rows.append({**rows[0], "name": "another", "model": "other"})
+    credentials = [
+        {"api_url": f"https://{name}.test", "api_key_env": name} for name in ("FIRST", "SECOND")
+    ]
+    data = {"providers": {"local": {"type": "llm", "instances": rows, "credentials": credentials}}}
+    declarations = parse_instance_tables(data, {})
+    (provider,) = bind_connections(data, declarations, {}, {"FIRST": "one", "SECOND": "two"})
+    return provider
+
+
+@pytest.mark.parametrize("gemini", [True, False])
+async def test_two_credentials_allocate_one_executor_each_for_all_active_pairs(
+    monkeypatch: pytest.MonkeyPatch, gemini: bool
+) -> None:
+    provider = _multi_protocol_provider(gemini=gemini)
+    clients: list[CountingAsyncClient] = []
+    calls: list[tuple[str, str]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append((request.url.host, request.url.path))
+        return llm_text_response(request, request.url.path)
+
+    def factory(**kwargs: object) -> CountingAsyncClient:
+        clients.append(CountingAsyncClient(respond))
+        return clients[-1]
+
+    executor_factory = Mock(wraps=HttpExecutor)
+    monkeypatch.setattr(resources, "HttpExecutor", executor_factory)
+    spies = []
+    for name in (
+        "OpenAIResponsesClient",
+        "AnthropicMessagesClient",
+        "OpenAIChatCompletionsClient",
+        "GeminiInteractionsClient",
+    ):
+        spy = Mock(wraps=getattr(resources, name))
+        monkeypatch.setattr(resources, name, spy)
+        spies.append(spy)
+
+    owner = resources.RuntimeResources()
+    builder = resources.HTTPPoolBuilder(owner, factory, None, RetryPolicy(1, 0, 0, 1))
+    pairs = [pair for pair in _LLM_PATHS if gemini or pair[0] != "gemini"]
+    async with aclosing(owner):
+        views = await builder.build_llm(provider, 4096)
+        assert isinstance(views, MappingProxyType)
+        assert list(views) == pairs
+        assert len(clients) == executor_factory.call_count == 2
+        assert not calls
+        assert [spy.call_count for spy in spies] == [2, 2, 2, 2 if gemini else 0]
+        executors = [call.kwargs["executor"] for call in spies[0].call_args_list]
+        assert executors[0] is not executors[1]
+        for spy in spies[1 : len(pairs)]:
+            assert [call.kwargs["executor"] for call in spy.call_args_list] == executors
+
+        order = [*pairs, *reversed(pairs)]
+        for pair in order:
+            view = views[pair]
+            options = {"max_tokens": 100} if pair[0] == "anthropic" else {}
+            reply = await view.complete_text(
+                LLMInvocation("local", "same", options), [{"role": "user", "content": "question"}]
+            )
+            assert reply == _LLM_PATHS[pair]
+        assert calls == [
+            ("first.test" if index % 2 == 0 else "second.test", _LLM_PATHS[pair])
+            for index, pair in enumerate(order)
+        ]
+        for _ in clients:
+            first = await views[pairs[0]].try_reserve()
+            assert first is not None
+            async with first.consume() as member:
+                assert isinstance(member.adapter, MappingProxyType)
+                assert list(member.adapter) == pairs
+    assert all(client.is_closed and client.close_calls == 1 for client in clients)
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["second-adapter", "cancel-build"])
+async def test_multi_protocol_build_closes_each_allocated_client_once(
+    monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    provider = _multi_protocol_provider()
+    clients: list[CountingAsyncClient] = []
+    failure = ValueError("second member adapter failed")
+
+    def factory(**kwargs: object) -> CountingAsyncClient:
+        clients.append(CountingAsyncClient())
+        if cancel:
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+        return clients[-1]
+
+    adapter = Mock(wraps=AnthropicMessagesClient, side_effect=[DEFAULT, failure])
+    monkeypatch.setattr(resources, "AnthropicMessagesClient", adapter)
+    owner = resources.RuntimeResources()
+    builder = resources.HTTPPoolBuilder(owner, factory, None, RetryPolicy(1, 0, 0, 1))
+
+    async def build() -> None:
+        async with owner.close_on_error():
+            await builder.build_llm(provider, 4096)
+
+    if cancel:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.create_task(build())
+        assert len(clients) == 1
+    else:
+        with pytest.raises(ValueError) as caught:
+            await build()
+        assert caught.value is failure
+        assert len(clients) == 2
+    assert all(client.is_closed and client.close_calls == 1 for client in clients)
+
+
+@pytest.mark.parametrize("endpoint", [None, "unsupported"])
+async def test_incomplete_or_unknown_pair_stops_before_http_allocation(
+    endpoint: str | None,
+) -> None:
+    provider = _multi_protocol_provider()
+    first, *rest = provider.instances
+    broken = replace(provider, instances=(*rest, replace(first, endpoint=endpoint)))
+    owner = resources.RuntimeResources()
+    factory = Mock(wraps=CountingAsyncClient)
+    builder = resources.HTTPPoolBuilder(owner, factory, None, RetryPolicy(1, 0, 0, 1))
+    async with aclosing(owner):
+        with pytest.raises(ConfigFailure) as caught:
+            await builder.build_llm(broken, 4096)
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    factory.assert_not_called()
 
 
 async def test_resource_owner_closes_registered_clients_once() -> None:

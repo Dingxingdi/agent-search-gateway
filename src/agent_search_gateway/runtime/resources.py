@@ -4,9 +4,10 @@ import asyncio
 import logging
 import os
 import ssl
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TypeVar
 
 import httpx
@@ -15,7 +16,7 @@ from ..concurrency import CapacityGate, join_cleanup, make_capacity_gate
 from ..config.connections import ResolvedCredential, ResolvedProvider
 from ..config.declarations import AgentProviderConfig, ResolvedInstance
 from ..config.loader import ResolvedInputLimits
-from ..contracts.execution import NativeAdapters, PreparedLLMClient
+from ..contracts.execution import LLMAdapters, LLMPair, NativeAdapters
 from ..contracts.instances import AdapterKey, EndpointBinding, NativeAdapter, NativeInterface
 from ..credentials.pool import CredentialMember, CredentialPool
 from ..credentials.quota import QuotaRef
@@ -219,40 +220,57 @@ class HTTPPoolBuilder:
 
     async def build_llm(
         self, provider: ResolvedProvider, request_body_bytes: int
-    ) -> PooledLLMClient:
-        create = _llm_adapter(provider, self.retry, request_body_bytes)
+    ) -> Mapping[LLMPair, PooledLLMClient]:
+        create = _llm_adapters(provider, self.retry, request_body_bytes)
         pool, first = await self.build_pool("llm", provider, create)
-        return PooledLLMClient(pool, first.prepare_request)
+        return MappingProxyType({pair: PooledLLMClient(pool, pair, first) for pair in first})
 
 
-def _llm_adapter(
+def llm_adapter_key(item: ResolvedInstance) -> LLMPair:
+    if not item.protocol or not item.endpoint:
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Missing LLM protocol or endpoint")
+    return item.protocol, item.endpoint
+
+
+def _llm_adapters(
     provider: ResolvedProvider, retry: RetryPolicy, request_body_bytes: int
-) -> Callable[[ResolvedCredential, HttpExecutor], PreparedLLMClient]:
-    factories: dict[tuple[str, str], type[ProtocolLLMClient]] = {
+) -> Callable[[ResolvedCredential, HttpExecutor], LLMAdapters]:
+    factories: dict[LLMPair, type[ProtocolLLMClient]] = {
         ("anthropic", "messages"): AnthropicMessagesClient,
         ("gemini", "interactions"): GeminiInteractionsClient,
         ("openai", "chat_completions"): OpenAIChatCompletionsClient,
         ("openai", "responses"): OpenAIResponsesClient,
     }
-    if provider.protocol is None or provider.api_endpoint is None:
-        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Missing LLM protocol or endpoint")
-    factory = factories.get((provider.protocol, provider.api_endpoint))
-    if factory is None:
-        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Unsupported LLM protocol and endpoint")
+    active: dict[LLMPair, type[ProtocolLLMClient]] = {}
+    for item in provider.instances:
+        if not item.enabled:
+            continue
+        pair = llm_adapter_key(item)
+        factory = factories.get(pair)
+        if factory is None:
+            raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Unsupported LLM protocol and endpoint")
+        active[pair] = factory
+    if not active:
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Missing active LLM instance")
 
-    def create(credential: ResolvedCredential, executor: HttpExecutor) -> PreparedLLMClient:
+    def create(credential: ResolvedCredential, executor: HttpExecutor) -> LLMAdapters:
         api_url = credential.options.get("api_url")
         if not isinstance(api_url, str) or credential.api_key is None:
             raise ConfigFailure(
                 ErrorCode.CONFIG_ERROR, f"Invalid configuration for LLM provider {provider.name}"
             )
-        return factory(
-            name=provider.name,
-            api_url=api_url,
-            secret=credential.api_key,
-            executor=executor,
-            request_body_bytes=request_body_bytes,
-            retry_policy=retry,
+        return MappingProxyType(
+            {
+                pair: factory(
+                    name=provider.name,
+                    api_url=api_url,
+                    secret=credential.api_key,
+                    executor=executor,
+                    request_body_bytes=request_body_bytes,
+                    retry_policy=retry,
+                )
+                for pair, factory in active.items()
+            }
         )
 
     return create
@@ -303,7 +321,7 @@ def _create_adapter(
 class ProviderResources:
     """Allocate one pool or process runner for all enabled instances of a provider."""
 
-    target: CredentialPool[NativeAdapters] | PooledLLMClient | AntigravityRunner
+    target: CredentialPool[NativeAdapters] | Mapping[LLMPair, PooledLLMClient] | AntigravityRunner
     transport_kinds: tuple[str, ...] = ()
 
     @classmethod
