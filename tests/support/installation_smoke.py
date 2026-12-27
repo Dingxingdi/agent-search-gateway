@@ -20,8 +20,12 @@ ROOT = Path(__file__).resolve().parents[2]
 VERSION: str = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))["project"]["version"]
 _REPO = "https://github.com/Dingxingdi/agent-search-gateway.git"
 _COMMITS = {
-    "7.0.0": "000e144c5dbc42eb74841758aede99bec900de72",
-    "7.1.0": "0474d8907898eac3ae765a790ee1cac22478927e",
+    "0.18.0": "b8dc3eb1e3cceee7f7696ad640b56fe27dc770be",
+    "0.19.0": "45ca4ab3c1b457ebab79199eaaa9f5b8ba00b9e3",
+}
+_TAG_OIDS = {
+    "0.18.0": "308f3af3ea330c7536e0e64bcaa3c2f23c201716",
+    "0.19.0": "8b9af6950c7ff8ec80088451f72f325f65c033d8",
 }
 _COMMANDS = (NAME, "asg", f"{NAME}-mcp")
 
@@ -130,8 +134,12 @@ class Installation:
 
     def install_tag(self, version: str, *, mcp: bool) -> None:
         tag = f"v{version}"
-        ref = f"refs/tags/{tag}^{{}}"
-        assert self.run("git", "ls-remote", _REPO, ref).split() == [_COMMITS[version], ref]
+        ref = f"refs/tags/{tag}"
+        peeled = f"{ref}^{{}}"
+        remote = self.run("git", "ls-remote", _REPO, ref, peeled)
+        assert sorted(remote.splitlines()) == sorted(
+            [f"{_TAG_OIDS[version]}\t{ref}", f"{_COMMITS[version]}\t{peeled}"]
+        ), tag
         extra = "[mcp]" if mcp else ""
         self.install(f"{NAME}{extra} @ git+{_REPO}@{tag}")
         self.check_tag(version, mcp=mcp)

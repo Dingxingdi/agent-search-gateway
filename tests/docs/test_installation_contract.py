@@ -3,7 +3,100 @@ from pathlib import Path
 
 import pytest
 
+from scripts.release_migration.manifest import load_manifest
+from tests.support import installation_smoke
+
 _ROOT = Path(__file__).parents[2]
+
+
+def _check_official_pins() -> None:
+    rows = {row.target_tag: row for row in load_manifest()}
+    versions = ("0.18.0", "0.19.0")
+    for version in versions:
+        row = rows[f"v{version}"]
+        assert installation_smoke._COMMITS.get(version) == row.target_commit, row.target_tag
+        assert installation_smoke._TAG_OIDS.get(version) == row.target_oid, row.target_tag
+    assert installation_smoke._COMMITS.keys() == set(versions)
+    assert installation_smoke._TAG_OIDS.keys() == set(versions)
+
+
+def test_official_installation_pins_use_migrated_commits() -> None:
+    _check_official_pins()
+
+
+@pytest.mark.parametrize("version", ["0.18.0", "0.19.0"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_official_installation_pin_mismatch_names_tag(
+    version: str, empty: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = next(row for row in load_manifest() if row.target_tag == f"v{version}")
+    monkeypatch.setitem(installation_smoke._COMMITS, version, "" if empty else row.source_commit)
+    with pytest.raises(AssertionError, match=re.escape(row.target_tag)):
+        _check_official_pins()
+
+
+def test_official_installation_requires_annotated_tag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    version = "0.18.0"
+    tool = installation_smoke.Installation(tmp_path, tmp_path / "uv")
+    oid = installation_smoke._TAG_OIDS[version]
+    commit = installation_smoke._COMMITS[version]
+    ref = f"refs/tags/v{version}"
+    peeled = f"{ref}^{{}}"
+    run = Mock()
+    install = Mock()
+    monkeypatch.setattr(type(tool), "run", run)
+    monkeypatch.setattr(type(tool), "install", install)
+    monkeypatch.setattr(type(tool), "check_tag", Mock())
+    for invalid in (
+        f"{commit}\t{peeled}\n",
+        f"{'1' * 40}\t{ref}\n{commit}\t{peeled}\n",
+        f"{oid}\t{ref}\n{'2' * 40}\t{peeled}\n",
+    ):
+        run.return_value = invalid
+        with pytest.raises(AssertionError, match=re.escape(version)):
+            tool.install_tag(version, mcp=False)
+    install.assert_not_called()
+
+    run.return_value = f"{oid}\t{ref}\n{commit}\t{peeled}\n"
+    tool.install_tag(version, mcp=False)
+    run.assert_called_with("git", "ls-remote", installation_smoke._REPO, ref, peeled)
+    install.assert_called_once()
+
+
+@pytest.mark.parametrize("version", ["0.18.0", "0.19.0"])
+def test_official_template_rejection_requires_pinned_download(
+    version: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import runpy
+    import subprocess
+    import urllib.request
+    from unittest.mock import Mock
+
+    smoke = runpy.run_path(str(_ROOT / "tests/integration/test_installation_smoke.py"))
+    docs = runpy.run_path(str(_ROOT / "tests/docs/test_installation_template.py"))
+    expected = b"[web_providers.tavily]\n"
+    probe = smoke["_official_template_script"](version, expected)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cli = Mock(return_value=f"{installation_smoke.NAME} {version}\n")
+    monkeypatch.setattr(subprocess, "check_output", cli)
+    download = Mock()
+    monkeypatch.setattr(urllib.request, "urlopen", download)
+    download.side_effect = [docs["_project"](version), docs["_Response"](expected + b"# changed")]
+    with pytest.raises(AssertionError, match="config.example.toml"):
+        exec(probe, {})
+    download.side_effect = [docs["_project"](version), OSError("network")]
+    with pytest.raises(OSError, match="network"):
+        exec(probe, {})
+    download.side_effect = [docs["_project"](version, name="other")]
+    with pytest.raises(ValueError, match="does not declare"):
+        exec(probe, {})
+    download.side_effect = [docs["_project"](version), docs["_Response"](expected)]
+    exec(probe, {})
+    assert not list(tmp_path.iterdir())
 
 
 def _section(document: str, heading: str) -> str:

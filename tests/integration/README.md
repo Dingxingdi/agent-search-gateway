@@ -90,16 +90,28 @@ to see which setting needs attention. Never paste credentials into test code.
 ## Installation checks
 
 Start with a clean `dist/` directory and build only the current candidate.
+Before publication, select the candidate tests. They install the wheel, sdist
+and checkout under temporary homes. The README downloader uses the installed
+CLI with local responses from the checkout's metadata and template. Dependency
+installation can require network access.
 
 ```bash
 uv build
-ASG_RUN_INSTALLATION_SMOKE=1 uv run --extra mcp pytest tests/integration/test_installation_smoke.py -v
+ASG_RUN_INSTALLATION_SMOKE=1 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest -v -rs tests/integration/test_installation_smoke.py -k test_candidate_
 ```
 
-The suite installs actual distributions and official Git tags under temporary
-homes. It verifies that upgrading and uninstalling preserve user files and that
-the README downloader rejects the old v7.1.0 configuration without leaving a
-partial file. The positive candidate check runs the installed CLI and the README
-script with the checkout's metadata and configuration template standing in for
-the two unpublished release files. Add a separate live download check pinned to
-a compatible official tag once that release exists.
+The two unselected `test_official_` cases remain pending. Once the historical
+tags are public, follow [rollout step D](../../docs/maintainers/20261227-release-and-instance-rollout.md)
+in a clean checkout with both pinned commits available to `git archive`. Rebuild
+the candidate and run the full suite without a filter.
+
+```bash
+ASG_RUN_INSTALLATION_SMOKE=1 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest -v -rs tests/integration/test_installation_smoke.py
+```
+
+The full suite checks the remote annotated tags and peeled commits for
+`v0.18.0` and `v0.19.0`, the installed Git sources and the downloaded templates
+against their archived bytes. Each legacy template must fail with
+`Obsolete provider settings` and leave no partial file. Upgrade and uninstall
+must preserve user configuration and results. Missing objects, network errors,
+unexpected downloads and skipped checks block release.
