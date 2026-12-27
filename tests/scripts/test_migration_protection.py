@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 import time
 from dataclasses import dataclass
@@ -10,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.release_migration import cleanup, ledger, protection, snapshot
+from scripts.release_migration import cleanup, ledger, manifest, protection, snapshot
 from scripts.release_migration.ledger import Event, Ledger, fingerprint
 from scripts.release_migration.snapshot import Record
 from tests.scripts import test_migration_cleanup as gate
@@ -84,12 +85,19 @@ class Admin:
             raise TimeoutError("sensitive detail")
 
     def revoke(self, change: protection.Change) -> None:
+        if self.fault == "crash":
+            os._exit(74)
         self.event("restore")
+        if self.fault == "not-applied":
+            self.fault = ""
+            raise TimeoutError("private detail")
         state = self.inspect().rules
         for rule in state:
             if rule["id"] in change.ids:
                 rule["bypass_actors"].remove(change.actor)
         self.write(state)
+        if self.fault == "lost-reply":
+            raise TimeoutError("private detail")
 
 
 @pytest.fixture
@@ -286,3 +294,321 @@ def test_independent_deadline_works_while_the_ledger_writer_is_still_held(
         window.check()
         pytest.fail("expired window")
     assert admin.calls() == ["grant", "restore"]
+
+
+def _all_tags(root: Path, patch: pytest.MonkeyPatch) -> tuple[gate.Services, Admin]:
+    rows = manifest.load_manifest(frozen=False)
+    state = rules()[:2]
+    for i, row in enumerate(rows[6:], 3):
+        deletion = dict(rules()[-1], id=i)
+        deletion["conditions"]["ref_name"]["include"] = ["refs/tags/" + row.source_tag]
+        state.append(deletion)
+    admin = Admin(root)
+    admin.write(state)
+    patch.setattr(gate, "RULES", admin.inspect().digest())
+    service = gate.Services(root, patch)
+    journal = Ledger(root)
+    for row in service.rows[6:]:
+        release = snapshot.cleanup_intents(row, service.originals[row.source_tag])["release"]
+        journal._append(Event(release, "intent", "read-back", release.before))
+        service.remove(release.exact_id)
+        journal._append(Event(release, "verified", "continue-verification", "absent"))
+
+    def read(item: ledger.Intent) -> ledger.Fact:
+        if item.service == "rules":
+            return ledger.Fact(item.exact_id, admin.inspect().digest())
+        if item.service == "git":
+            pair = service.tags.get(item.tag)
+            return ledger.Fact(item.tag, fingerprint(pair) if pair else "absent")
+        return service.read(item)
+
+    patch.setattr(ledger, "read_live", read)
+    return service, admin
+
+
+@pytest.mark.parametrize("at", [1, 13, 25])
+@pytest.mark.parametrize("fault", ["timeout", "cancel"])
+def test_abort_restores_before_retry_or_any_other_action(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, at: int, fault: str
+) -> None:
+    service, admin = _all_tags(tmp_path, monkeypatch)
+    before = admin.inspect()
+    index = service.index
+
+    def guarded_index() -> dict[str, list[Record]]:
+        assert admin.inspect() == before
+        return index()
+
+    monkeypatch.setattr(service, "index", guarded_index)
+    tags = [r.source_tag for r in service.rows[6:]]
+    deleted: list[str] = []
+
+    def remove(item: ledger.Intent, change: protection.Change) -> bool:
+        assert item.tag == tags[len(deleted)]
+        assert admin.inspect().rules == change.effective()
+        pending = Ledger(tmp_path)._latest()[item.key]
+        assert pending.intent == item and pending.state == "intent"
+        assert fingerprint(service.tags.pop(item.tag)) == item.before
+        admin.event(item.tag)
+        deleted.append(item.tag)
+        if len(deleted) == at:
+            if fault == "cancel":
+                raise KeyboardInterrupt
+            raise TimeoutError("private detail")
+        return True
+
+    with pytest.raises(KeyboardInterrupt if fault == "cancel" else cleanup.Blocked):
+        cleanup.issue_tags(tmp_path, admin, Admin(tmp_path), remove, remote=service)
+    assert admin.calls() == ["grant", *tags[:at], "restore"]
+    assert admin.inspect() == before
+    for _ in range(2):
+        plan = cleanup.gate(tmp_path, remote=service)
+        assert plan["remaining"]["git"] == tags[at:]
+    assert admin.calls() == ["grant", *tags[:at], "restore"]
+    assert all(event.state == "verified" for event in Ledger(tmp_path)._latest().values())
+
+
+def _die_in_request(root: Path) -> None:
+    with pytest.MonkeyPatch.context() as patch:
+        service, admin = _all_tags(root, patch)
+
+        def interrupt(item: ledger.Intent, change: protection.Change) -> bool:
+            assert Ledger(root)._latest()[item.key].state == "intent"
+            admin.event(item.tag)
+            service.tags.pop(item.tag)
+            (root / "tags.json").write_text(json.dumps(service.tags))
+            os._exit(73)
+
+        cleanup.issue_tags(root, admin, Admin(root), interrupt, remote=service)
+
+
+def test_hard_exit_is_recovered_before_any_pending_read(tmp_path: Path) -> None:
+    worker = multiprocessing.get_context("spawn").Process(target=_die_in_request, args=(tmp_path,))
+    worker.start()
+    worker.join(15)
+    assert worker.exitcode == 73
+    admin = Admin(tmp_path)
+    (directory,) = (tmp_path / "rules").iterdir()
+    deadline = time.monotonic() + 10
+    while not (directory / "restored.json").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert admin.calls() == ["grant", "v1.0.0", "restore"]
+    assert snapshot._read(directory / "ready.json")["pid"] != worker.pid
+    baseline = snapshot._read(directory / "intent.json")["baseline"]
+    assert admin.inspect().digest() == baseline
+    seen: list[str] = []
+
+    def restart(item: ledger.Intent) -> ledger.Fact:
+        seen.append(item.service)
+        if item.service == "rules":
+            return ledger.Fact(item.exact_id, admin.inspect().digest())
+        if item.service == "git":
+            assert item.tag not in snapshot._read(tmp_path / "tags.json")
+        return ledger.Fact(item.exact_id, "absent")
+
+    for _ in range(2):
+        seen.clear()
+        events = Ledger(tmp_path).resume(restart, record=True)
+        assert all(event.state == "verified" for event in events)
+        assert seen[0] == "rules" and seen[-1] == "git"
+        assert admin.calls() == ["grant", "v1.0.0", "restore"]
+
+
+@pytest.mark.parametrize("fault", ["lost-reply", "not-applied"])
+def test_recovery_timeout_reads_before_another_conditional_removal(
+    setup: tuple[gate.Services, Admin], fault: str
+) -> None:
+    service, admin = setup
+    with cleanup.tag_window(service.repo, admin, Admin(service.repo, fault), remote=service):
+        pass
+    assert admin.inspect().rules == rules()
+    assert admin.calls() == (
+        ["grant", "restore"] if fault == "lost-reply" else ["grant", "restore", "restore"]
+    )
+
+
+@pytest.mark.parametrize("fault", ["scope", "concurrent", "another-actor", "unknown", "crash"])
+def test_only_a_separable_change_can_be_revoked_and_drift_freezes_writes(
+    setup: tuple[gate.Services, Admin], fault: str
+) -> None:
+    service, admin = setup
+    root = service.repo
+    observer = Admin(root, "readback" if fault == "unknown" else fault)
+    with (
+        pytest.raises(cleanup.Blocked, match="restore"),
+        cleanup.tag_window(root, admin, observer, remote=service) as window,
+    ):
+        state = admin.inspect().rules
+        if fault == "scope":
+            state[-1]["conditions"]["ref_name"]["include"].append("refs/tags/v0.1.0")
+        if fault == "concurrent":
+            state[1]["rules"].append({"type": "creation"})
+        if fault == "another-actor":
+            state[-1]["bypass_actors"].append(state[0]["bypass_actors"][0])
+        admin.write(state)
+    separable = fault in ("concurrent", "another-actor")
+    if separable:
+        state[-1]["bypass_actors"].remove(window.change.actor)
+    assert admin.inspect().rules == state
+    assert admin.calls() == (["grant", "restore"] if separable else ["grant"])
+    directory = root / "rules" / window.change.run
+    alert = snapshot._read(directory / "alert.json")
+    assert alert["rules"] == [3] and alert["next_step"] == "restore-or-escalate"
+    assert alert["risk"] and alert["last_step"] and "private" not in str(alert)
+    # The ordinary service reports the pinned digest. Its view alone must not
+    # release pending items after the independent observer failed to verify.
+    service.calls.clear()
+    for _ in range(2):
+        events = Ledger(root).resume(service.read, record=True)
+        assert len(events) == 1 and events[0].next_step == "restore-or-escalate"
+        with pytest.raises(cleanup.Blocked, match="restore"):
+            cleanup.gate(root, remote=service)
+    assert service.calls == ["rules"] * 4
+
+    # An independent administrator has now checked and resolved the conflict.
+    # Review the sealed original intent twice, without another remote write.
+    before = admin.calls()
+    admin.write(rules())
+    seal = snapshot._read(directory / "ready.json")["seal"]
+    for _ in range(2):
+        protection.review_recovery(directory, seal, Admin(root))
+        assert snapshot._read(directory / "alert.json") == alert
+        assert (directory / "restored.json").exists()
+        assert admin.calls() == before
+    assert Ledger(root)._rules(service.read).state == "verified"
+
+
+def test_retry_requires_fresh_review_of_unchanged_tag_and_idle_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, admin = _all_tags(tmp_path, monkeypatch)
+    tags = [r.source_tag for r in service.rows[6:]]
+    attempted: list[str] = []
+
+    def remove(item: ledger.Intent, change: protection.Change) -> bool:
+        attempted.append(item.tag)
+        if len(attempted) == 2:
+            raise TimeoutError
+        if len(attempted) == 3:
+            assert change.refs == ["refs/tags/" + tag for tag in tags[1:]]
+            assert Ledger(tmp_path)._latest()[item.key].state == "retry"
+        service.tags.pop(item.tag)
+        return True
+
+    with pytest.raises(cleanup.Blocked):
+        cleanup.issue_tags(tmp_path, admin, Admin(tmp_path), remove, remote=service)
+    for _ in range(2):
+        with pytest.raises(cleanup.Blocked, match="read-back"):
+            cleanup.issue_tags(tmp_path, admin, Admin(tmp_path), remove, remote=service)
+    assert attempted == tags[:2] and admin.calls() == ["grant", "restore"]
+
+    def reviewed(item: ledger.Intent) -> bool:
+        assert admin.calls() == ["grant", "restore"]
+        return item.tag == tags[1]
+
+    with pytest.raises(cleanup.Blocked, match="read-back"):
+        cleanup.issue_tags(
+            tmp_path, admin, Admin(tmp_path), remove, remote=service, retry_idle=lambda _: False
+        )
+    cleanup.issue_tags(
+        tmp_path, admin, Admin(tmp_path), remove, remote=service, retry_idle=reviewed
+    )
+    assert attempted == tags[:2] + tags[1:]
+    assert admin.calls() == ["grant", "restore"] * 2
+    assert cleanup.gate(tmp_path, remote=service)["next_step"] == "pypi"
+    with pytest.raises(cleanup.Blocked, match="remaining"):
+        cleanup.issue_tags(tmp_path, admin, Admin(tmp_path), remove, remote=service)
+    assert admin.calls() == ["grant", "restore"] * 2
+
+
+@pytest.mark.parametrize("fault", ["oid", "commit", "not-applied", "refused", "rules"])
+def test_first_change_or_failure_inside_window_stops_all_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    service, admin = _all_tags(tmp_path, monkeypatch)
+    first, second = service.rows[6:8]
+
+    def change_after_first(item: ledger.Intent, change: protection.Change) -> bool:
+        admin.event(item.tag)
+        assert item.tag == first.source_tag
+        if fault == "refused":
+            return False
+        if fault != "not-applied":
+            service.tags.pop(item.tag)
+        if fault == "rules":
+            admin.write(change.original.rules)
+        if fault == "oid":
+            service.tags[second.source_tag] = ("f" * 40, second.source_commit)
+        if fault == "commit":
+            service.tags[second.source_tag] = (second.source_oid, "f" * 40)
+        return True
+
+    with pytest.raises(cleanup.Blocked):
+        cleanup.issue_tags(tmp_path, admin, Admin(tmp_path), change_after_first, remote=service)
+    expected = ["grant", first.source_tag] + ([] if fault == "rules" else ["restore"])
+    assert admin.calls() == expected
+    assert ("cleanup", "git", second.source_tag) not in Ledger(tmp_path)._latest()
+    for _ in range(2):
+        if fault == "rules":
+            assert (
+                cleanup.gate(tmp_path, remote=service)["remaining"]["git"][0] == second.source_tag
+            )
+        else:
+            with pytest.raises(cleanup.Blocked):
+                cleanup.gate(tmp_path, remote=service)
+    assert admin.calls() == expected
+
+
+def test_verified_tag_cannot_be_retried_after_unknown_or_recreation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, admin = _all_tags(tmp_path, monkeypatch)
+    row = service.rows[6]
+    item = snapshot.cleanup_intents(row, service.originals[row.source_tag])["git"]
+    journal = Ledger(tmp_path)
+    journal._append(Event(item, "intent", "read-back", item.before))
+    journal._append(Event(item, "verified", "continue-verification", "absent"))
+
+    def unknown(candidate: ledger.Intent) -> ledger.Fact | None:
+        return None if candidate == item else ledger.read_live(candidate)
+
+    journal.resume(unknown, record=True)
+    with (
+        pytest.raises(cleanup.Blocked, match="read-back"),
+        cleanup.tag_window(
+            tmp_path, admin, Admin(tmp_path), remote=service, retry_idle=lambda _: True
+        ),
+    ):
+        pytest.fail("recreated tag approved for deletion")
+
+
+def test_ordinary_ledger_writer_cannot_delete_an_old_tag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, admin = _all_tags(tmp_path, monkeypatch)
+    row = service.rows[6]
+    item = snapshot.cleanup_intents(row, service.originals[row.source_tag])["git"]
+    with pytest.raises(ValueError, match="window"):
+        Ledger(tmp_path).issue(
+            item, ledger.read_live, lambda: admin.event(item.tag), ledger.Access(True, True, True)
+        )
+    assert not (tmp_path / "calls").exists()
+
+
+def test_restart_rechecks_role_in_the_bound_recovery_receipt(
+    setup: tuple[gate.Services, Admin],
+) -> None:
+    service, admin = setup
+    with cleanup.tag_window(service.repo, admin, Admin(service.repo), remote=service) as window:
+        pass
+    path = service.repo / "rules" / window.change.run / "restored.json"
+    receipt = snapshot._read(path)
+    receipt["readback"]["admin_role"] += 1
+    path.write_text(json.dumps(receipt))
+
+    def read(item: ledger.Intent) -> ledger.Fact:
+        assert item.service == "rules", "untrusted receipt released pending requests"
+        return service.read(item)
+
+    events = Ledger(service.repo).resume(read)
+    assert events[0].next_step == "restore-or-escalate"

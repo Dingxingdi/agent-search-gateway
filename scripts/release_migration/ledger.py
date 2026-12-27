@@ -180,8 +180,23 @@ class Event:
     at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     assets: dict[str, int] = field(default_factory=dict)
     indexed: list[str] = field(default_factory=list)
+    recovery: str = ""
 
     def validate_progress(self, previous: Event | None) -> None:
+        if self.state == "retry" and (
+            self.intent.phase != "cleanup"
+            or self.intent.service != "git"
+            or self.observed != self.intent.before
+            or previous is None
+            or previous.state not in ("intent", "pending", "retry")
+        ):
+            raise ValueError("invalid tag retry")
+        if self.recovery and (
+            self.intent.service != "rules"
+            or self.state not in ("intent", "pending", "verified")
+            or not re.fullmatch("[0-9a-f]{32}:[0-9a-f]{64}", self.recovery)
+        ):
+            raise ValueError("invalid recovery intent")
         plan = self.intent.delivery
         if plan is None:
             if self.state == "supplement" or self.assets or self.indexed:
@@ -251,6 +266,13 @@ def check(intent: Intent, read: Reader, prior: Event | None) -> Event:
     if intent.delivery:
         return _check_delivery(intent, intent.delivery, fact, prior)
     actual = fact.fingerprint if fact else "unknown"
+    if (
+        intent.phase == "cleanup"
+        and intent.service == "git"
+        and prior
+        and prior.state == "conflict"
+    ):
+        return prior
     if intent.service == "rules":
         if fact != Fact(intent.exact_id, intent.expected):
             return Event(intent, "pending", "restore-or-escalate", actual)
@@ -309,7 +331,8 @@ class Ledger:
                 or (previous and previous.intent != item)
                 or (event.state == "verified" and event.observed != item.expected)
                 or (event.state == "intent" and event.observed != item.before)
-                or event.state not in ("intent", "verified", "pending", "conflict", "supplement")
+                or event.state
+                not in ("intent", "verified", "pending", "conflict", "supplement", "retry")
                 or (item.service != "rules" and (previous is None) != (event.state == "intent"))
             ):
                 raise ValueError("missing or conflicting migration intent")
@@ -344,7 +367,14 @@ class Ledger:
         previous = self._latest().get(("protection", "rules", "repository"))
         if not previous:
             raise ValueError("verify protection first")
-        return check(previous.intent, read, previous)
+        result = check(previous.intent, read, previous)
+        if previous.recovery:
+            from .protection import confirmed
+
+            result = replace(result, recovery=previous.recovery)
+            if result.state != "verified" or not confirmed(self.path.parent, previous):
+                return replace(result, state="pending", next_step="restore-or-escalate")
+        return result
 
     def mark_window(self, read: Reader) -> None:
         """Before the administrator opens an exception, persist the duty to restore it."""
@@ -421,6 +451,8 @@ class Ledger:
     def issue(
         self, item: Intent, read: Reader, request: Callable[[], None], access: Access
     ) -> Event:
+        if item.phase == "cleanup" and item.service == "git":
+            raise ValueError("old tags require a supervised protection window")
         if item.delivery:
             raise ValueError("use deliver for a bound delivery")
         with self._writer():
@@ -454,6 +486,14 @@ class Ledger:
                         continue
                     status = check(prior.intent, read, prior)
                     results.append(status)
+                    # Never let a transient outage erase proof of a completed deletion.
+                    if (
+                        prior.intent.phase == "cleanup"
+                        and prior.intent.service == "git"
+                        and prior.state == "verified"
+                        and status.state == "pending"
+                    ):
+                        continue
                     if record and status != replace(prior, at=status.at):
                         self._append(status)
             return results

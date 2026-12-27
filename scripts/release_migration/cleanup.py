@@ -7,13 +7,14 @@ import subprocess
 import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from xml.etree import ElementTree
 
 from . import acceptance, history, ledger, manifest, preparation, protection, snapshot
-from .ledger import Fact, Intent, Ledger, fingerprint
+from .ledger import Event, Fact, Intent, Ledger, fingerprint
 from .manifest import Row
 from .snapshot import Record, Remote
 
@@ -234,7 +235,11 @@ class _Catalog:
 
 
 def _remaining(
-    rows: tuple[Row, ...], originals: dict[str, Record], catalog: _Catalog, journal: Ledger
+    rows: tuple[Row, ...],
+    originals: dict[str, Record],
+    catalog: _Catalog,
+    journal: Ledger,
+    retry_idle: Callable[[Intent], bool] | None,
 ) -> dict[str, list[Intent]]:
     expected: dict[str, list[Intent]] = {"release": [], "git": [], "pypi": []}
     for row in rows:
@@ -278,12 +283,24 @@ def _remaining(
                         raise Blocked(f"{service}/{item.tag}")
                     remaining[service].append(item)
                     continue
+                if (
+                    not earlier_pending
+                    and service == "git"
+                    and observed == item.before
+                    and prior.state in ("intent", "retry", "pending")
+                    and retry_idle is not None
+                    and ledger.read_live(item) == Fact(item.tag, item.before)
+                    and retry_idle(item) is True
+                ):
+                    remaining[service].append(item)
+                    continue
                 if earlier_pending or observed != "absent" or prior.state == "conflict":
                     raise Blocked(f"read-back/{service}/{item.tag}")
-                # A missing release after a timeout needs an independent read by ID.
-                # Tag and index completion additionally require their own recovery reviews.
+                # Only after recovery, confirm catalog absence independently by exact ID.
                 if prior.state != "verified":
-                    if service != "release" or catalog.refs.get(item.tag) != sources[item.tag]:
+                    if service == "pypi" or (
+                        service == "release" and catalog.refs.get(item.tag) != sources[item.tag]
+                    ):
                         raise Blocked(f"read-back/{service}/{item.tag}")
                     result = ledger.check(item, ledger.read_live, prior)
                     if result.state != "verified":
@@ -320,7 +337,12 @@ class _Plan:
     remaining: dict[str, list[Intent]]
 
 
-def _inspect(root: Path, remote: Remote, journal: Ledger) -> _Plan:
+def _inspect(
+    root: Path,
+    remote: Remote,
+    journal: Ledger,
+    retry_idle: Callable[[Intent], bool] | None = None,
+) -> _Plan:
     _protection(journal)
     with _checking("verify-frozen-targets"):
         rows = manifest.load_manifest()
@@ -352,7 +374,7 @@ def _inspect(root: Path, remote: Remote, journal: Ledger) -> _Plan:
     _control(control, run)
     _owner(root, control)
     with _checking("verify-cleanup"):
-        remaining = _remaining(rows, originals, catalog, journal)
+        remaining = _remaining(rows, originals, catalog, journal, retry_idle)
     return _Plan(control, run, remaining)
 
 
@@ -427,11 +449,12 @@ def tag_window(
     *,
     remote: Remote,
     seconds: int = 60,
+    retry_idle: Callable[[Intent], bool] | None = None,
 ) -> Iterator[protection.Window]:
     """Constrain a supervised administrator session to the remaining approved tags."""
     journal = Ledger(root)
     with journal._writer():
-        plan = _inspect(root, remote, journal)
+        plan = _inspect(root, remote, journal, retry_idle)
         if plan.remaining["release"] or not plan.remaining["git"]:
             raise Blocked("verify-remaining-tags")
         with (
@@ -441,3 +464,46 @@ def tag_window(
             ) as session,
         ):
             yield session
+
+
+def issue_tags(
+    root: Path,
+    operator: protection.Operator,
+    recovery: protection.Recovery,
+    request: Callable[[Intent, protection.Change], bool],
+    *,
+    remote: Remote,
+    seconds: int = 60,
+    retry_idle: Callable[[Intent], bool] | None = None,
+) -> None:
+    """Supervise one window. No automatic retries, login or other work inside.
+
+    The administrator's bounded request must fence the run and deadline, require
+    the exact original tag object and commit, and acknowledge only a single deletion.
+    Acknowledgement is not evidence of completion. Reconcile only after recovery.
+    Supply retry_idle only for an explicit administrator review confirming that
+    the earlier request failed and is no longer in flight, before a new window.
+    """
+    journal = Ledger(root)
+    with tag_window(
+        root, operator, recovery, remote=remote, seconds=seconds, retry_idle=retry_idle
+    ) as session:
+        prior = journal._latest()
+        expected = {
+            tag: fingerprint(pair)
+            for tag, pair in snapshot.target_refs(manifest.load_manifest()).items()
+        }
+        expected.update((item.tag, item.before) for item in session.items)
+        for item in session.items:
+            session.check()
+            actual = {tag: fingerprint(pair) for tag, pair in remote.refs().items()}
+            if actual != expected or ledger.read_live(item) != Fact(item.tag, item.before):
+                raise Blocked(f"read-back/git/{item.tag}")
+            action = "retry" if item.key in prior else "intent"
+            journal._append(Event(item, action, "read-back", item.before))
+            session.active()
+            if request(item, deepcopy(session.change)) is not True:
+                raise Blocked(f"read-back/git/{item.tag}")
+            del expected[item.tag]
+    if gate(root, remote=remote)["remaining"]["git"]:
+        raise Blocked("verify-remaining-tags")

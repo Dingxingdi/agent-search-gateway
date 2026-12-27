@@ -80,8 +80,9 @@ class Operator(Protocol):
 class Recovery(Protocol):
     """Separately authorized, spawnable service. Use bounded requests and independent reads.
 
-    A revoke conditionally removes only this run's specified actor on its rule IDs.
-    Both adapters must fence late writes after a disconnect or deadline.
+    Revoke only this run's actor where still present on its approved rule IDs.
+    Condition the write on the revision just inspected. Both adapters must fence
+    late writes after a disconnect or deadline. Monitor alert.json independently.
     """
 
     def inspect(self) -> Snapshot: ...
@@ -194,29 +195,122 @@ def _load(directory: Path, seal: str) -> Change:
     return change
 
 
+def confirmed(root: Path, event: Event) -> bool:
+    """Require an independent, sealed read-back in addition to the live rules digest."""
+    run, seal = event.recovery.split(":")
+    directory = root / "rules" / run
+    try:
+        change = _load(directory, seal)
+        receipt = snapshot._read(directory / "restored.json")
+        return (
+            not directory.parent.is_symlink()
+            and snapshot._read(directory / "ready.json")["seal"] == seal
+            and snapshot._read(directory / "armed.json")["seal"] == seal
+            and change.original.digest() == event.intent.expected
+            and receipt["verified"] is True
+            and _same(Snapshot(**receipt["readback"]), change.original)
+        )
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
+
+
+def _outstanding(change: Change, actual: Snapshot) -> bool:
+    """Preserve disjoint actors and rules. Never guess on changed scope or identity."""
+    actual.digest()  # Require unique and complete identities before considering a write.
+    if (
+        type(actual.admin_role) is not int
+        or actual.admin_role != change.original.admin_role
+        or not isinstance(actual.revision, str)
+        or not actual.revision
+    ):
+        raise ValueError("cannot establish administrator")
+    current = {rule["id"]: rule for rule in actual.rules}
+    pending = False
+    for rule in change.original.rules:
+        if rule["id"] not in change.ids:
+            continue
+        observed = current[rule["id"]]
+        actors = observed["bypass_actors"]
+        if not isinstance(actors, list) or fingerprint(
+            dict(observed, bypass_actors=[])
+        ) != fingerprint(rule):
+            raise ValueError("conflicting protection")
+        matching = [
+            actor
+            for actor in actors
+            if actor["actor_type"] == "RepositoryRole"
+            and actor["actor_id"] == change.original.admin_role
+        ]
+        if matching:
+            if fingerprint(matching) != fingerprint([change.actor]):
+                raise ValueError("ambiguous administrator exception")
+            pending = True
+    return pending
+
+
 def _restore(directory: Path, change: Change, recovery: Recovery) -> None:
     actual = recovery.inspect()
-    if any(
-        rule["id"] in change.ids and change.actor in rule["bypass_actors"] for rule in actual.rules
-    ):
-        recovery.revoke(change)
+    for _ in range(2):
+        if not _outstanding(change, actual):
+            break
+        try:
+            recovery.revoke(deepcopy(change))
+        except TimeoutError:
+            # A lost reply may already have closed the window. Only a *fresh*
+            # observation of our own remaining exception permits one more revoke.
+            actual = recovery.inspect()
+            continue
         actual = recovery.inspect()
-    _save(
-        directory / "restored.json",
-        dict(
-            at=datetime.now(UTC).isoformat(),
-            readback=asdict(actual),
-            verified=_same(actual, change.original),
-        ),
-    )
+        break
+    _record_recovery(directory, change, actual)
+
+
+def _record_recovery(directory: Path, change: Change, actual: Snapshot) -> None:
+    verified = _same(actual, change.original)
+    path = directory / ("restored.json" if verified else "unverified.json")
+    if not path.exists():
+        _save(
+            path, dict(at=datetime.now(UTC).isoformat(), readback=asdict(actual), verified=verified)
+        )
+    if not verified:
+        raise ValueError("unverified protection")
+
+
+def review_recovery(directory: Path, seal: str, recovery: Recovery) -> None:
+    """Independently recheck after administrator intervention. Never send a revoke."""
+    change = _load(directory, seal)
+    if (
+        snapshot._read(directory / "ready.json")["seal"] != seal
+        or snapshot._read(directory / "armed.json")["seal"] != seal
+        or recovery.ready(deepcopy(change)) is not True
+    ):
+        raise ValueError("unverified recovery")
+    _record_recovery(directory, change, recovery.inspect())
+
+
+def _alert(directory: Path, ids: list[int], step: str) -> None:
+    if not (directory / "alert.json").exists():
+        _save(
+            directory / "alert.json",
+            dict(
+                at=datetime.now(UTC).isoformat(),
+                rules=ids,
+                last_step=step,
+                risk="unverified-administrator-bypass",
+                next_step="restore-or-escalate",
+            ),
+        )
 
 
 def _watch(directory: Path, seal: str, recovery: Recovery, channel: Connection) -> None:
     # A separate process has no inherited ledger lock. It can restore even if the
     # operator is dead, disconnected, or stuck inside a request holding the lock.
+    ids: list[int] = []
+    step = "intent-sealed"
     try:
         os.setsid()  # A terminal cancellation of the operator must not cancel recovery.
         change = _load(directory, seal)
+        ids = change.ids
         if recovery.ready(deepcopy(change)) is not True or not callable(recovery.revoke):
             raise ValueError("cannot establish independent recovery")
         current = recovery.inspect()
@@ -227,9 +321,12 @@ def _watch(directory: Path, seal: str, recovery: Recovery, channel: Connection) 
         # The operator closes its end on normal completion and on every failure.
         channel.poll(max(0, change.expires - time.time()))
         if (directory / "armed.json").exists():
+            step = "window-armed"
+            if (directory / "effective.json").exists():
+                step = "effective-readback"
             _restore(directory, change, recovery)
     except Exception:
-        _save(directory / "alert.json", dict(next_step="restore-or-escalate"))
+        _alert(directory, ids, step)
     finally:
         channel.close()
 
@@ -310,8 +407,16 @@ def _window(
             raise ValueError("protection changed")
         session = Window(items, change, operator, local)
         session.active()
-        journal._append(Event(baseline.intent, "intent", "restore-or-escalate", baseline.observed))
         _save(directory / "armed.json", dict(seal=seal))
+        journal._append(
+            Event(
+                baseline.intent,
+                "intent",
+                "restore-or-escalate",
+                baseline.observed,
+                recovery=f"{change.run}:{seal}",
+            )
+        )
         armed = True
         session.active()
         operator.grant(deepcopy(change))
@@ -321,10 +426,8 @@ def _window(
         local.close()
         process.join(10)
         if armed:
-            path = directory / "restored.json"
-            if not path.is_file() or snapshot._read(path)["verified"] is not True:
-                raise ValueError("restore-or-escalate")
             result = journal._rules(ledger.read_live)
             if result.state != "verified":
+                _alert(directory, change.ids, "window-armed")
                 raise ValueError("restore-or-escalate")
             journal._append(result)
