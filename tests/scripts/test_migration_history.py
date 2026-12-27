@@ -263,6 +263,12 @@ def test_formal_review_requires_own_source_control_and_recovery_registration(
     registration["control_commit"] = git(repo, "rev-parse", "HEAD")
     write(formal, "history.json", json.dumps(registration))
     assert history.history_check(formal, rows, row.target_tag)["row"] == asdict(row)
+    alias = tmp_path / "alias"
+    alias.symlink_to(rehearsal, target_is_directory=True)
+    linked = alias / restored.relative_to(rehearsal)
+    write(formal, "history.json", json.dumps(dict(registration, repository=str(linked))))
+    with pytest.raises(history.HistoryError, match="recovery registration"):
+        history.history_check(formal, rows, row.target_tag)
     registration["control_commit"] = "b" * 40
     write(formal, "history.json", json.dumps(registration))
     with pytest.raises(ValueError, match="control"):

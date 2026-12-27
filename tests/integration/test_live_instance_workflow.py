@@ -293,7 +293,7 @@ async def run_probe(
 
         category = "workflow_error"
         with TemporaryDirectory(dir="/tmp", prefix="asg-") as home:
-            paths = RuntimePaths.from_home(Path(home))
+            paths = RuntimePaths.from_home(Path(home).resolve(strict=True))
             runtime = await Runtime.build(config, paths, http_client_factory=client)
             daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
             async with aclosing(runtime), _running_daemon(daemon):

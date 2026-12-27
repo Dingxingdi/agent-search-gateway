@@ -380,6 +380,7 @@ def history_check(root: Path, rows: tuple[Row, ...], tag: str) -> Record:
         or repo.name != "repo"
         or restored.parent.name != "drill"
         or not restored.name.startswith("restore-")
+        or repo.resolve() != repo
     ):
         raise HistoryError("invalid control or recovery registration")
     report = snapshot._read(restored / "result.json")

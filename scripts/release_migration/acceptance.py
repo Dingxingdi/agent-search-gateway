@@ -277,6 +277,17 @@ class _EntryPoints(configparser.ConfigParser):
         return optionstr
 
 
+def _manual_template(readme: str) -> bool:
+    """Recognize the ordered legacy instructions without backtracking over the README."""
+    for line in readme.split("\n"):
+        tail = line.partition("Create ")[2]
+        tail = tail.partition("config.toml")[2]
+        tail = tail.partition("from ")[2]
+        if "config.example.toml" in tail:
+            return True
+    return False
+
+
 def _capabilities(root: Path, row: Row, wheel: Path, profile: Record) -> Capabilities:
     """Use only the registered historical commit and the measured wheel."""
     repo = (
@@ -320,10 +331,7 @@ def _capabilities(root: Path, row: Row, wheel: Path, profile: Record) -> Capabil
         if not isinstance(tools, list) or not tools or tools != sorted(set(tools)):
             raise ValueError("unknown historical MCP contract")
     examples = re.findall(r"^python3 - <<'PY'\n(.*?)\nPY$", readme, flags=re.M | re.S)
-    if len(examples) > 1 or (
-        not examples
-        and not re.search(r"Create .*config\.toml.*from .*config\.example\.toml", readme)
-    ):
+    if len(examples) > 1 or (not examples and not _manual_template(readme)):
         raise ValueError("unknown historical template instructions")
     return Capabilities(
         scripts,
@@ -535,7 +543,7 @@ def _matrix(stage: Path, caps: Capabilities, report: Record) -> None:
         if key.startswith("switch-"):
             results[key]["previous_wheel"] = report["previous_wheel"]
         with tempfile.TemporaryDirectory(prefix="asg-accept-") as temp:
-            _install(Path(temp), item, caps, results[key])
+            _install(Path(temp).resolve(strict=True), item, caps, results[key])
 
 
 def _checks(caps: Capabilities, plan: Record) -> list[str]:
@@ -627,7 +635,7 @@ def recheck(row: Row, report: Record, remote: Remote) -> None:
         raise ValueError("changed target release")
     current: Record = {}
     with tempfile.TemporaryDirectory() as temp:
-        _downloads(Path(temp), remote, row.target_tag, release, current)
+        _downloads(Path(temp).resolve(strict=True), remote, row.target_tag, release, current)
     if (
         current["github"] != report["github"]
         or current["pypi"] != report["pypi"]

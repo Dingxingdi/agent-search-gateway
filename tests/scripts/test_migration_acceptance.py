@@ -154,12 +154,55 @@ def test_row_requires_independent_downloads_and_all_applicable_installs(
     assert snapshot._read(record)["check"] == "pypi"
 
 
+@pytest.mark.parametrize("check", ["github", "index"])
+def test_failed_download_records_the_active_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, check: str
+) -> None:
+    service = published(tmp_path, monkeypatch)
+    if check == "github":
+        service.files[3] += b"changed"
+    else:
+        service.pypi[service.row.target_tag[1:]].clear()
+    assert accept(tmp_path, service) == 1
+    record = tmp_path / "target" / service.row.target_tag / "acceptance/1/evidence.json"
+    assert snapshot._read(record)["check"] == check
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Create your `config.toml` from the `config.example.toml` file.", True),
+        ("Create config.toml\nfrom config.example.toml", False),
+        ("Create config.example.toml from config.toml", False),
+        pytest.param("Create config.toml from " * 10_000, False, id="long-incomplete"),
+    ],
+)
+def test_manual_template_instructions_must_be_in_order_on_one_line(
+    text: str, expected: bool
+) -> None:
+    assert acceptance._manual_template(text) is expected
+
+
 def test_accept_rechecks_signatures_for_both_downloads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     service, _ = installation(tmp_path, monkeypatch)
     assert accept(tmp_path, service) == 0
     assert sorted(service.verified) == sorted(list(service.payloads) * 2)
+
+
+def test_linked_temp_parent_allows_install_and_independent_recheck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _ = installation(tmp_path, monkeypatch, retain=True)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    alias = tmp_path / "linked-temp"
+    alias.symlink_to(scratch, target_is_directory=True)
+    monkeypatch.setattr("tempfile.tempdir", str(alias))
+    assert accept(tmp_path, service) == 0
+    report = acceptance.verify(tmp_path, (service.row,), service.row)
+    acceptance.recheck(service.row, report, service)
 
 
 def test_delivery_receipt_binds_only_validated_publication_inputs() -> None:
