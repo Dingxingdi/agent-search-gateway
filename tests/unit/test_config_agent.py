@@ -1,10 +1,12 @@
 """Agent configuration stays independent of LLM Search and Fetch pools."""
 
 import copy
+import tomllib
 
 import pytest
 
 from agent_search_gateway.config import AgentProviderConfig, ResolvedConfig, resolve_config
+from agent_search_gateway.config.declarations import ProviderDeclaration, parse_instance_tables
 from agent_search_gateway.contracts.execution import AgentInvocation
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
@@ -15,6 +17,85 @@ from tests.unit.test_config_llm import (
     _processing_invocations,
     _web_invocations,
 )
+
+
+def test_named_agent_without_enabled_becomes_active() -> None:
+    data = tomllib.loads("""
+        [[providers.antigravity.instances]]
+        name = "general"
+        interface = "web"
+
+        [[providers.antigravity.instances]]
+        name = "off"
+        interface = "fetch"
+        enabled = false
+    """)
+    original = copy.deepcopy(data)
+    (provider,) = parse_instance_tables(data, {})
+    assert isinstance(provider, ProviderDeclaration)
+    assert provider.kind == "agent" and provider.active
+    general, off = provider.instances
+    assert general.enabled and general.invocation == AgentInvocation("antigravity", None)
+    assert not off.enabled and off.invocation is None
+    assert data == original
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("command", "agy --private"),
+        ("command", "/opt/agy;private"),
+        ("command", False),
+        ("timeout_seconds", 0),
+        ("max_concurrency", True),
+        ("pass_env", ["NAME=private"]),
+        ("type", "llm"),
+        ("credentials", []),
+        ("model", "private"),
+        ("harness", "private"),
+    ],
+)
+def test_agent_process_options_are_checked_without_active_instances(
+    field: str, value: object
+) -> None:
+    with pytest.raises(ConfigFailure) as caught:
+        parse_instance_tables({"providers": {"antigravity": {field: value}}}, {})
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert "providers.antigravity" in caught.value.message
+    if field != "type":
+        assert f"providers.antigravity.{field}" in caught.value.message
+    assert "private" not in caught.value.message
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("model", " --private"),
+        ("model", "m\nprivate"),
+        ("model", ""),
+        ("model", None),
+        ("model", False),
+        ("interface", "processing"),
+        ("interface", "resolve"),
+        ("interface", "private"),
+        ("protocol", "openai"),
+        ("endpoint", "responses"),
+        ("extra_body", {}),
+        ("command", "agy"),
+        ("timeout_seconds", 1),
+        ("pass_env", ["NAME"]),
+        ("max_concurrency", 1),
+        ("rate_limits", []),
+        ("min_interval_seconds", 1),
+    ],
+)
+def test_disabled_agent_validates_explicit_instance_fields(field: str, value: object) -> None:
+    row = {"name": "off", "interface": "web", "enabled": False, field: value}
+    with pytest.raises(ConfigFailure) as caught:
+        parse_instance_tables({"providers": {"antigravity": {"instances": [row]}}}, {})
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert f"providers.antigravity.instances[0].{field}" in caught.value.message
+    assert "private" not in caught.value.message
 
 
 @pytest.mark.parametrize(
@@ -40,6 +121,31 @@ def test_agent_instance_accepts_only_one_optional_safe_model(search: object, suf
     assert caught.value.code is ErrorCode.CONFIG_ERROR
     assert f"providers.antigravity.instances[0]{suffix}" in str(caught.value)
     assert "private-value" not in str(caught.value)
+
+
+def test_agent_declarations_bind_models_without_starting_a_process() -> None:
+    from unittest.mock import patch
+
+    table = {
+        "command": "/opt/Agent Tools/agy",
+        "timeout_seconds": 12,
+        "max_concurrency": 2,
+        "pass_env": ["ALLOWED"],
+        "instances": [
+            {"name": "papers", "interface": "academic"},
+            {"name": "pages", "interface": "fetch", "model": " pinned "},
+        ],
+    }
+    with patch("asyncio.create_subprocess_exec") as spawn, patch("subprocess.Popen") as popen:
+        (provider,) = parse_instance_tables({"providers": {"antigravity": table}}, {})
+        spawn.assert_not_called()
+        popen.assert_not_called()
+    assert provider.agent == AgentProviderConfig(
+        "antigravity", "antigravity", "/opt/Agent Tools/agy", 2, 12, ("ALLOWED",)
+    )
+    papers, pages = provider.instances
+    assert papers.invocation == AgentInvocation("antigravity")
+    assert pages.invocation == AgentInvocation("antigravity", " pinned ")
 
 
 def test_agent_instances_bind_optional_models_to_one_process_policy() -> None:

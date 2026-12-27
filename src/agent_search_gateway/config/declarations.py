@@ -245,35 +245,50 @@ class _InstanceRow:
     fields: Mapping[str, object] = field(repr=False)
 
 
-@dataclass(frozen=True, slots=True)
-class _ProviderTable:
-    name: str
-    kind: ProviderKind
-    instances: tuple[_InstanceRow, ...]
-
-
 def parse_instance_tables(
     data: Mapping[str, object], catalog: Mapping[str, ProviderDefinition]
-) -> tuple[ProviderDeclaration | _ProviderTable, ...]:
+) -> tuple[ProviderDeclaration, ...]:
     """Index explicit instance names before binding provider-specific fields."""
-    providers: list[ProviderDeclaration | _ProviderTable] = []
+    providers: list[ProviderDeclaration] = []
     for name, table, kind in _provider_tables(data, catalog):
+        label = f"providers.{name}"
         sources: dict[InstanceKey, str] = {}
         rows = []
-        for index, path, row in _instance_entries(table, f"providers.{name}"):
+        for index, path, row in _instance_entries(table, label):
             key = _instance_key(name, row.get("name"), path, sources)
             interface = _required_string(row, "interface", path)
             enabled = _enabled(row, path, default=True)
             rows.append(_InstanceRow(key, interface, index, path, enabled, row))
+        agent = None
         if kind == "native":
             instances = tuple(_native_instance(entry, catalog[name]) for entry in rows)
-            providers.append(ProviderDeclaration(name, instances))
         elif kind == "llm":
             instances = tuple(_llm_instance(entry) for entry in rows)
-            providers.append(ProviderDeclaration(name, instances, kind="llm"))
         else:
-            providers.append(_ProviderTable(name, kind, tuple(rows)))
+            _check_keys(table, _provider_settings(kind) | {"instances"}, label)
+            agent = _agent_provider(name, table, label)
+            instances = tuple(_agent_instance(entry) for entry in rows)
+        providers.append(ProviderDeclaration(name, instances, kind=kind, agent=agent))
     return tuple(providers)
+
+
+def _agent_instance(row: _InstanceRow) -> ResolvedInstance:
+    _check_keys(row.fields, {"name", "interface", "enabled", "model"}, row.path)
+    if row.interface not in PUBLIC_INTERFACES:
+        raise _config_error(f"{row.path}.interface must be one of {', '.join(PUBLIC_INTERFACES)}")
+    return ResolvedInstance(
+        key=row.key,
+        kind="agent",
+        endpoint=None,
+        interface=cast(NativeInterface, row.interface),
+        order=row.order,
+        enabled=row.enabled,
+        path=row.path,
+        binding=AgentInvocation,
+        policy=None,
+        model=_agent_model(row.fields, row.path),
+        _defaults={},
+    )
 
 
 def _native_instance(row: _InstanceRow, definition: ProviderDefinition) -> ResolvedInstance:
