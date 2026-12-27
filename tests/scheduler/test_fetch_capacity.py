@@ -43,7 +43,7 @@ from agent_search_gateway.fetch.sources import FetchOutcome, FetchScheduler
 from agent_search_gateway.fetch.workflow import FetchWorkflow
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.observability.context import instance_context
+from agent_search_gateway.observability.context import current_invocation, instance_context
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.providers.native.parallel.extract import ParallelExtract
@@ -423,17 +423,46 @@ async def _llm_fetch_pair(sent: list[str]) -> AsyncIterator[RuntimeBindings]:
     local = data["providers"]["local"]
     local["credentials"][0]["max_concurrency"] = 1
     local["credentials"][0]["min_interval_seconds"] = 10
-    for name, endpoint in (("reader", "responses"), ("other", "chat_completions")):
+    for name, endpoint in (
+        ("reader", "responses"),
+        ("same-pair", "responses"),
+        ("other", "chat_completions"),
+    ):
         local["instances"].append(
             dict(name=name, model=name, interface="fetch", protocol="openai", endpoint=endpoint)
         )
 
     def respond(request: httpx.Request) -> httpx.Response:
+        identity = current_invocation()
+        assert identity is not None and identity.interface == "fetch"
+        assert identity.instance == json.loads(request.content)["model"]
         sent.append(request.url.path)
         return llm_text_response(request, "## Content\nbody")
 
     async with _fetch_bindings(data, httpx.MockTransport(respond)) as bindings:
         yield bindings
+
+
+@pytest.mark.parametrize("sibling", ["other", "same-pair"])
+async def test_bound_llm_fetch_owns_its_ticket_without_scheduler_context(sibling: str) -> None:
+    sent: list[str] = []
+    url = normalize_url("https://example.test/page")
+    async with _llm_fetch_pair(sent) as bindings:
+        owner = bindings.fetch_view[InstanceKey("local", "reader")].fetch_provider()
+        other = bindings.fetch_view[InstanceKey("local", sibling)].fetch_provider()
+        ticket = await owner.try_reserve_fetch()
+        assert ticket is not None
+        try:
+            with pytest.raises(ValueError, match="another instance"):
+                await other.fetch_reserved(url, ticket, SelectionBudget(1))
+            assert not sent
+            assert await other.try_reserve_fetch() is None
+            result = await owner.fetch_reserved(url, ticket, SelectionBudget(1))
+            assert result.raw_content == "body"
+        finally:
+            await ticket.release()
+        assert sent == ["/v1/responses"]
+        assert current_invocation() is None
 
 
 @pytest.mark.parametrize("reason", ["another instance", "another pool"])

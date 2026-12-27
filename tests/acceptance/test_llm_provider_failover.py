@@ -94,12 +94,18 @@ async def test_one_alias_routes_four_pairs_with_one_rotation(
     rows = tuple(reversed(_ENDPOINTS)) if reverse_rows else tuple(_ENDPOINTS)
     endpoints = tuple(reversed(_ENDPOINTS)) if reverse_calls else tuple(_ENDPOINTS)
 
+    query = "version=v1&route=a%2Fb&route="
+    queries: list[bytes] = []
+    toml = mixed_toml(rows).replace("https://a.test", f"https://a.test/?{query}")
+    toml = toml.replace("https://b.test", f"https://b.test?{query}#section")
+
     def respond(request: httpx.Request) -> httpx.Response:
         model = json.loads(request.content)["model"]
+        queries.append(request.url.query)
         reply = web_markdown(f"https://example.test/{model}", model + " result")
         return llm_text_response(request, reply)
 
-    async with mixed_runtime(tmp_path, mixed_toml(rows), respond) as (runtime, calls):
+    async with mixed_runtime(tmp_path, toml, respond) as (runtime, calls):
         for index, endpoint in enumerate(endpoints):
             name = f"web-{endpoint}"
             question = f"Find {endpoint}"
@@ -113,6 +119,7 @@ async def test_one_alias_routes_four_pairs_with_one_rotation(
             assert len(calls) == index + 1
             calls[-1].check(endpoint, name, llm_search_messages(question))
     assert [call.member for call in calls] == ["A", "B", "A", "B"]
+    assert queries == [query.encode()] * 4
 
 
 @pytest.mark.parametrize(

@@ -333,7 +333,10 @@ class HttpExecutor:
             if response_decoder is None:
                 return response_context.payload
             decoded = response_decoder(response)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
+            # Only the standard LLM envelope treats decoder depth as a protocol retry.
+            if isinstance(exc, RecursionError) and (stage != "llm" or response_decoder is not None):
+                raise
             failure = ProtocolFailure(
                 ErrorCode.PROTOCOL_ERROR,
                 f"{self._provider_name}/{stage}: response was not valid JSON",

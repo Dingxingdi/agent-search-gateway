@@ -1,4 +1,6 @@
 import json
+import logging
+import sys
 import time
 from functools import partial
 from pathlib import Path
@@ -8,11 +10,12 @@ import pytest
 
 from agent_search_gateway.config.declarations import parse_declarations
 from agent_search_gateway.contracts.execution import LLMInvocation
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.options import OptionError
 from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, parse_search_request
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, InputFailure, ProtocolFailure
-from agent_search_gateway.llm.prompts import llm_search_messages
+from agent_search_gateway.llm.prompts import judge_messages, llm_search_messages
 from agent_search_gateway.llm.stages import llm_search_markdown
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.http import HttpExecutor
@@ -22,9 +25,11 @@ from agent_search_gateway.providers.llm.gemini_interactions import GeminiInterac
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from agent_search_gateway.providers.llm.openai_responses import OpenAIResponsesClient
 from agent_search_gateway.providers.llm.options import prepare_llm_invocation
+from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.runtime.bindings import BoundInstance
 from agent_search_gateway.search.plan import LLMCall, prepare_plan
 from tests.support.fakes import FakeLLMClient
+from tests.support.http import llm_text_response
 from tests.support.instance_config import declare
 from tests.support.llm_stages import pooled_test_llm
 from tests.support.logging import structured_test_logger
@@ -107,6 +112,51 @@ async def test_mixed_pair_classifies_its_own_unusable_response(
     assert [attempt.member for attempt in calls] == ["A", "B"]
     for attempt in calls:
         attempt.check(endpoint, name, messages)
+
+
+@pytest.mark.parametrize("endpoint", ["chat_completions", "responses"])
+@pytest.mark.parametrize("failure", ["integer", "depth", "envelope"])
+async def test_private_json_decode_limits_retry_and_fall_back(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, endpoint: str, failure: str
+) -> None:
+    marker = "PRIVATE_OPTION"
+    if failure == "integer":
+        limit = sys.get_int_max_str_digits()
+        if not limit:
+            pytest.skip("No interpreter integer digit limit")
+        value = "9" * max(5000, limit + 1)
+    else:
+        value = "[" * 10_000 + "0" + "]" * 10_000
+    content = f'{{"{marker}":{value}}}'
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if failure == "envelope":
+            return httpx.Response(200, content=content)
+        return llm_text_response(request, content)
+
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
+    toml = mixed_toml(processing=endpoint).replace(
+        "max_attempts = 1", "max_attempts = 2\nbase_delay_seconds = 0.001"
+    )
+    messages = judge_messages("page")
+    invocation = LLMInvocation("mixed", "processor", {"vendor": marker}, options_supplied=True)
+    async with mixed_runtime(tmp_path, toml, respond) as (runtime, calls):
+        client = runtime.bindings.directory[InstanceKey("mixed", "processor")].target
+        assert isinstance(client, PooledLLMClient)
+        with pytest.raises(ProtocolFailure) as caught:
+            await client.complete_json(invocation, messages)
+
+    assert [call.member for call in calls] == ["A", "A", "B", "B"]
+    for call in calls:
+        call.check(endpoint, "processor", messages, vendor=marker)
+    error = caught.value
+    assert error.code is ErrorCode.PROTOCOL_ERROR
+    assert error.diagnostics["category"] == ("decode" if failure == "envelope" else "invalid_json")
+    assert error.__cause__ is error.__context__ is None
+    assert marker not in repr((str(error), error.args, vars(error)))
+    fields = [getattr(record, "gateway_fields", {}) for record in caplog.records]
+    assert sum(event.get("reason") == "protocol_retry" for event in fields) == 2
+    assert marker not in caplog.text + repr(fields)
 
 
 @pytest.mark.parametrize(

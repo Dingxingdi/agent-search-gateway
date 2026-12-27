@@ -10,10 +10,12 @@ from ..contracts.execution import (
     LLMInvocation,
     ReservableLLMClient,
 )
+from ..contracts.instances import InstanceKey
 from ..contracts.options import NativeOptions, OptionError, PreparedOptions
 from ..contracts.results import URLFetchCandidate
 from ..credentials.rate_limit import SelectionBudget
 from ..llm.prompts import fetch_content_messages
+from ..observability.context import instance_context
 from ..providers.agent.runner import AntigravityRunner
 from ..providers.llm.options import prepare_llm_invocation
 from ..url_normalization import NormalizedURL
@@ -28,10 +30,12 @@ class LLMFetchProvider:
         client: ReservableLLMClient,
         invocation: LLMInvocation,
         *,
+        key: InstanceKey,
         protocol: str,
         endpoint: str,
     ) -> None:
         self.name = client.name
+        self._key = key
         self._client = client
         self._invocation = deepcopy(invocation)
         self._protocol = protocol
@@ -61,16 +65,19 @@ class LLMFetchProvider:
     async def fetch(
         self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
     ) -> URLFetchCandidate:
-        text = await self._client.complete_text(
-            self._request(effective_options), fetch_content_messages(url)
-        )
-        return parse_fetch_markdown(text)
+        with instance_context(self._key, "fetch"):
+            text = await self._client.complete_text(
+                self._request(effective_options), fetch_content_messages(url)
+            )
+            return parse_fetch_markdown(text)
 
     async def try_reserve_fetch(self) -> FetchReservation | None:
-        return await self._client.try_reserve()
+        with instance_context(self._key, "fetch"):
+            return await self._client.try_reserve()
 
     async def wait_fetch_available(self, budget: SelectionBudget) -> None:
-        await self._client.wait_available(budget)
+        with instance_context(self._key, "fetch"):
+            await self._client.wait_available(budget)
 
     async def fetch_reserved(
         self,
@@ -80,18 +87,19 @@ class LLMFetchProvider:
         *,
         effective_options: PreparedOptions | None = None,
     ) -> URLFetchCandidate:
-        reservation = self._client.require_reservation(first)
-        try:
-            invocation = self._request(effective_options)
-            messages = fetch_content_messages(url)
-            prepared = self._client.prepare_request(invocation, messages)
-        except BaseException:
-            await reservation.release()
-            raise
-        text = await self._client.complete_text_reserved(
-            invocation, messages, prepared, first=reservation, budget=budget
-        )
-        return parse_fetch_markdown(text)
+        with instance_context(self._key, "fetch"):
+            reservation = self._client.require_reservation(first)
+            try:
+                invocation = self._request(effective_options)
+                messages = fetch_content_messages(url)
+                prepared = self._client.prepare_request(invocation, messages)
+            except BaseException:
+                await reservation.release()
+                raise
+            text = await self._client.complete_text_reserved(
+                invocation, messages, prepared, first=reservation, budget=budget
+            )
+            return parse_fetch_markdown(text)
 
 
 class AgentFetchProvider:

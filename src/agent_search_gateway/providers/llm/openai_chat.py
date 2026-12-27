@@ -36,7 +36,7 @@ def _payload_diagnostics(payload: object) -> Mapping[str, object]:
 def _response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
     try:
         payload = response.payload
-    except ValueError:
+    except (ValueError, RecursionError):
         return {"category": "decode", "semantic_result": "unknown"}
     return _payload_diagnostics(payload)
 

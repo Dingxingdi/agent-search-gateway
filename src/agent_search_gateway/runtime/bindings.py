@@ -52,7 +52,9 @@ class BoundInstance:
         invocation = self.resolved.invocation
         if isinstance(self.target, PooledLLMClient) and isinstance(invocation, LLMInvocation):
             protocol, endpoint = llm_adapter_key(self.resolved)
-            return LLMFetchProvider(self.target, invocation, protocol=protocol, endpoint=endpoint)
+            return LLMFetchProvider(
+                self.target, invocation, key=self.resolved.key, protocol=protocol, endpoint=endpoint
+            )
         if isinstance(self.target, AntigravityRunner) and isinstance(invocation, AgentInvocation):
             return AgentFetchProvider(self.target, invocation)
         raise TypeError("Invalid Fetch binding")
