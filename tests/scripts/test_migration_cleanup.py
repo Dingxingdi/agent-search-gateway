@@ -60,7 +60,9 @@ class Services(Service):
         self.tags = snapshot._sources(self.rows) | snapshot.target_refs(self.rows)
         self.originals: dict[str, Record] = {}
         self.evidence: dict[str, Path] = {}
-        self.caps = acceptance.Capabilities({"asg": "main"}, True, ["tool"], b"template", "")
+        self.caps = acceptance.Capabilities(
+            {"asg": "main"}, True, ["tool"], b"template", "download"
+        )
         patch.setattr(cli, "load_manifest", lambda: self.rows)
         patch.setattr(manifest, "load_manifest", lambda: self.rows)
         patch.setattr(cli, "Remote", lambda: self)
@@ -257,6 +259,19 @@ class Services(Service):
         self.calls.append(item.service)
         if item.service == "rules":
             return Fact(item.exact_id, self.rules)
+        if item.service == "pypi":
+            files = self.pypi.get(item.exact_id)
+            if files is None:
+                return Fact(item.exact_id, "absent")
+            return Fact(
+                item.exact_id,
+                fingerprint(
+                    sorted(
+                        [f["filename"], f["size"], f["digests"]["sha256"], f["yanked"]]
+                        for f in files
+                    )
+                ),
+            )
         assert item.service == "release"
         matches = [r for r in self.metadata if r["tag_name"] == item.tag]
         if not matches:
@@ -267,6 +282,8 @@ class Services(Service):
     def install(
         self, home: Path, plan: Record, caps: acceptance.Capabilities, result: Record
     ) -> None:
+        if "previous_wheel" in result:
+            result["switched_from"] = "12.0.0"
         result.update(
             status="passed",
             check="complete",
@@ -616,3 +633,355 @@ def test_original_assets_are_downloaded_before_the_authorized_request(service: S
     with pytest.raises(cleanup.Blocked, match="v1.0.0"):
         cleanup.issue_release(service.repo, "7", service.remove, remote=service)
     assert not service.writes
+
+
+@pytest.fixture
+def restored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Services:
+    from tests.scripts.test_migration_protection import Admin, _all_tags
+
+    service, admin = _all_tags(tmp_path, monkeypatch)
+    cleanup.issue_tags(
+        tmp_path,
+        admin,
+        Admin(tmp_path),
+        lambda item, _: fingerprint(service.tags.pop(item.tag)) == item.before,
+        remote=service,
+    )
+    service.writes.clear()
+    return service
+
+
+def test_yanked_version_is_still_pending_and_stops_following_deletes(restored: Services) -> None:
+    service = restored
+    root = service.repo
+    journal = Ledger(root)
+    row = next(r for r in service.rows if r.source_tag == "v7.2.0")
+    item = snapshot.cleanup_intents(row, service.originals[row.source_tag])["pypi"]
+    journal._append(ledger.Event(item, "intent", "read-back", item.before))
+    for file in service.pypi["7.2.0"]:
+        file["yanked"] = True
+    with pytest.raises(cleanup.Blocked, match="read-back/pypi"):
+        cleanup.gate(root, remote=service)
+    # A subsequent public omission cannot override the Owner's last observation.
+    service.pypi.pop("7.2.0")
+    journal.resume(ledger.read_live, record=True)
+    with pytest.raises(cleanup.Blocked, match="read-back/pypi"):
+        cleanup.gate(root, remote=service)
+    assert ("cleanup", "pypi", "8.0.0") not in journal._latest()
+    assert not service.writes
+
+
+def test_single_owner_checklist_requires_concordant_readback(
+    restored: Services, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = restored.repo
+    assert cli.main(["gate", "--root", str(root)]) == 0
+    assert json.loads(capsys.readouterr().out).get("review") == "pypi-review"
+    args = ["pypi-review", "--root", str(root), "--version", "7.2.0"]
+    assert cli.main(args) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["project"] == acceptance.NAME and plan["version"] == "7.2.0"
+    assert plan["files"] == restored.originals["v7.2.0"]["pypi"]
+    assert plan["target"] == "v0.20.0" and plan["status"] == "manual-review"
+    assert Ledger(root)._latest()["cleanup", "pypi", "7.2.0"].state == "intent"
+    for version in ("7.2.0", "8.0.0", "0.28.0", "12.0.0", "7.2.1"):
+        assert cli.main([*args[:-1], version]) == 1
+    for state in ("absent", "unknown", "yanked"):
+        assert cli.main([*args, "--owner-status", state]) == 1
+    restored.pypi.pop("7.2.0")
+    assert cli.main([*args, "--owner-status", "unknown"]) == 1
+    assert cli.main([*args, "--owner-status", "absent"]) == 0
+    assert Ledger(root)._latest()["cleanup", "pypi", "7.2.0"].state == "verified"
+    assert cli.main(args) == 1
+    assert cli.main([*args[:-1], "8.0.0"]) == 0
+    assert not restored.writes
+
+
+def test_interrupted_owner_review_stays_on_original_version(restored: Services) -> None:
+    root = restored.repo
+    cleanup.pypi_review(root, "7.2.0", "", remote=restored)
+    restored.pypi.pop("7.2.0")
+    record = snapshot._read(root / "owner.json")
+    _write(root / "owner.json", dict(record, expires_at=datetime.now(UTC).isoformat()))
+    with pytest.raises(cleanup.Blocked, match="owner"):
+        cleanup.pypi_review(root, "7.2.0", "absent", remote=restored)
+    _write(root / "owner.json", record)
+    with pytest.raises(cleanup.Blocked):
+        cleanup.pypi_review(root, "8.0.0", "", remote=restored)
+    cleanup.pypi_review(root, "7.2.0", "absent", remote=restored)
+    assert cleanup.gate(root, remote=restored)["remaining"]["pypi"][0] == "8.0.0"
+    assert not restored.writes
+
+
+@pytest.fixture
+def finished(restored: Services, monkeypatch: pytest.MonkeyPatch) -> Services:
+    root = restored.repo
+    journal = Ledger(root)
+    for row in restored.rows:
+        if row.old_pypi:
+            item = snapshot.cleanup_intents(row, restored.originals[row.source_tag])["pypi"]
+            journal._append(ledger.Event(item, "intent", "read-back", item.before))
+            restored.pypi.pop(item.exact_id)
+            snapshot._save(root / f"owner-{item.exact_id}.json", cleanup._confirmation(item))
+            journal._append(ledger.Event(item, "verified", "continue-verification", "absent"))
+    main = {
+        "pyproject.toml": '[project]\nname = "agent-search-gateway"\nversion = "0.29.0"',
+        history.MODULE: '__version__ = "0.29.0"',
+        "uv.lock": '[[package]]\nname = "agent-search-gateway"\nversion = "0.29.0"',
+        "config.example.toml": 'app = "agent-search-gateway_0.29.0"',
+        "README.md": "Install v0.29.0",
+    }
+    history_files = {"README.md": "Install v0.28.0", "config.example.toml": "template"}
+
+    def blob(repo: Path, commit: str, name: str) -> str:
+        if repo == acceptance.CONTROL_ROOT:
+            assert commit == CONTROL
+            return main[name]
+        assert commit == restored.rows[-1].target_commit
+        return history_files[name]
+
+    monkeypatch.setattr(history, "_blob", blob)
+    return restored
+
+
+def test_historical_default_and_main_are_distinct_and_reachable(
+    finished: Services, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = finished.repo
+    assert cleanup.gate(root, remote=finished)["next_step"] == "final"
+    assert cli.main(["final", "--root", str(root)]) == 0
+    assert json.loads(capsys.readouterr().out)["phase"] == "final"
+    path = root / "final.json"
+    assert path.exists(), "31 measured rows and 59 confirmations must yield a sealed history"
+    report = snapshot._read(path)
+    assert report["phase"] == "final" and report["status"] == "verified"
+    assert report["main"]["version"] == "0.29.0" and report["default"] == "0.28.0"
+    assert len(report["rows"]) == 31 and len(report["affected"]) == 59
+    assert report["restored_at"] and not report["pending"]
+    assert set(report["installs"]) == {"default-base", "default-mcp", "switch-base", "switch-mcp"}
+    assert report["installs"]["default-mcp"]["requirement"] == acceptance.NAME + "[mcp]"
+    assert not finished.writes
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "overwrite",
+        "mirror",
+        "missing",
+        "extra",
+        "premature",
+        "main-template",
+        "late-change",
+        "switch",
+        "publisher",
+        "in-flight",
+    ],
+)
+def test_final_never_promotes_incomplete_results(
+    finished: Services,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = finished.repo
+    if fault == "missing":
+        finished.pypi["0.28.0"].pop()
+    elif fault in {"extra", "premature"}:
+        finished.pypi["0.29.0" if fault == "premature" else "10.2.0"] = []
+    elif fault == "publisher":
+        record = snapshot._read(root / "owner.json")
+        _write(root / "owner.json", dict(record, publisher=[]))
+    elif fault == "in-flight":
+        finished.active = "queued"
+    else:
+
+        def install(
+            home: Path, plan: Record, caps: acceptance.Capabilities, result: Record
+        ) -> None:
+            finished.install(home, plan, caps, result)
+            if fault == "overwrite":
+                result["preserved"] = False
+            if fault == "mirror":
+                result["metadata"]["version"] = "12.0.0"
+            if fault == "main-template":
+                result["template_sha256"] = acceptance.candidate(CONTROL)["template_sha256"]
+            if fault == "late-change":
+                finished.tags["v0.29.0"] = ("c" * 40, CONTROL)
+            if fault == "switch":
+                result["switched_from"] = "0.28.0"
+
+        monkeypatch.setattr(acceptance, "_install", install)
+    assert cli.main(["final", "--root", str(root)]) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "pending"
+    assert not (root / "final.json").exists() and not finished.writes
+
+
+def test_offline_final_cannot_report_a_formal_pass(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "drill").mkdir()
+    assert cli.main(["final", "--root", str(tmp_path)]) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "offline"
+    assert not (tmp_path / "final.json").exists()
+
+
+def _publish(finished: Services, patch: pytest.MonkeyPatch) -> Record:
+    root = finished.repo
+    history_report = cleanup.final(root, remote=finished)
+    tag = "v0.29.0"
+    oid = "b" * 40
+    row = Row(tag, oid, CONTROL, tag, oid, CONTROL, "retain", True)
+    dist = Service(root, (row,))
+    release = dist.metadata[0]
+    release.update(id=120, published_at=datetime.now(UTC).isoformat())
+    finished.metadata.append(release)
+    finished.tags[tag] = (oid, CONTROL)
+    finished.pypi.update(dist.pypi)
+    checksums = {}
+    for asset, entry in zip(release["assets"], dist.pypi["0.29.0"], strict=True):
+        n = asset["id"] + 500
+        finished.files[n] = dist.files[asset["id"]]
+        asset.update(id=n, state="uploaded")
+        entry["number"] = n
+        checksums[entry["filename"]] = entry["digests"]["sha256"]
+    review = dict(
+        phase="release",
+        control_sha=CONTROL,
+        tag=tag,
+        tag_oid=oid,
+        publish_run_id="333",
+        release_id=120,
+        body_sha256=hashlib.sha256(b"notes").hexdigest(),
+        publisher=[ledger.REPOSITORY, "release.yml", "pypi"],
+        dist=checksums,
+        final_sha256=snapshot._hash(root / "final.json"),
+        checks=dict.fromkeys(
+            (
+                "migration",
+                "omitted_enabled",
+                "doctor",
+                "daemon",
+                "cli",
+                "mcp_stdio",
+                "mcp_http",
+                "rollback",
+            ),
+            "passed",
+        ),
+    )
+    _write(root / "release-review.json", review)
+
+    def api(path: str, *, paginated: bool = False) -> Any:
+        if path == "actions/runs/333":
+            return dict(
+                id=333,
+                path=preparation.WORKFLOW,
+                event="push",
+                head_branch=tag,
+                head_sha=CONTROL,
+                repository=dict(full_name=ledger.REPOSITORY),
+                head_repository=dict(full_name=ledger.REPOSITORY),
+                run_attempt=1,
+                status="completed",
+                conclusion="success",
+                display_title="Release " + tag,
+            )
+        if path == "actions/runs/333/jobs?per_page=100":
+            jobs = [
+                dict(name=name, run_id=333, status="completed", conclusion="success", run_attempt=1)
+                for name in (
+                    "Verify and build distributions",
+                    "Attest build provenance",
+                    "Publish GitHub Release",
+                    "Publish to PyPI",
+                )
+            ]
+            return dict(jobs=jobs, total_count=len(jobs))
+        return finished.api(path, paginated=paginated)
+
+    patch.setattr(acceptance, "github", api)
+    patch.setattr(preparation, "github", api)
+    patch.setattr(history, "profile", lambda *args: {})
+    patch.setattr(preparation, "_verify_signatures", lambda *args: "333")
+    patch.setattr(
+        acceptance,
+        "_capabilities",
+        lambda root, row, *args: (
+            replace(finished.caps, template=b'app = "agent-search-gateway_0.29.0"')
+            if row.target_tag == tag
+            else finished.caps
+        ),
+    )
+    return history_report
+
+
+def test_release_seal_is_independent_and_rechecks_original_history(
+    finished: Services, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = finished.repo
+    archived = _publish(finished, monkeypatch)
+    before = (root / "final.json").read_bytes()
+    assert cli.main(["release", "--root", str(root)]) == 0
+    assert (root / "release.json").exists(), "32nd version requires an independent result"
+    report = snapshot._read(root / "release.json")
+    assert report["phase"] == "release" and report["default"] == "0.29.0"
+    assert report["rows"].keys() == {*archived["rows"], "v0.29.0"}
+    assert report["installs"]["pypi-base"]["requirement"] == acceptance.NAME + "==0.29.0"
+    assert len(report["installs"]) == 8
+    assert (root / "final.json").read_bytes() == before and not finished.writes
+
+
+@pytest.mark.parametrize(
+    "fault", ["mirror", "stale", "status", "proof", "artifact", "old", "binding", "in-flight"]
+)
+def test_release_interruption_preserves_the_history(
+    finished: Services, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    root = finished.repo
+    _publish(finished, monkeypatch)
+    before = (root / "final.json").read_bytes()
+    journal = Ledger(root).path.read_bytes()
+    path = root / "release-review.json"
+    review = snapshot._read(path)
+    if fault == "mirror":
+
+        def stale(home: Path, plan: Record, caps: acceptance.Capabilities, result: Record) -> None:
+            finished.install(home, plan, caps, result)
+            if plan["requirement"] == acceptance.NAME:
+                result["metadata"]["version"] = "0.28.0"
+
+        monkeypatch.setattr(acceptance, "_install", stale)
+    elif fault == "stale":
+        review["final_sha256"] = "d" * 64
+    elif fault == "status":
+        review["checks"]["mcp_stdio"] = "pending"
+    elif fault == "proof":
+        monkeypatch.setattr(preparation, "_verify_signatures", lambda *args: "334")
+    elif fault == "artifact":
+        review["dist"] = {}
+    elif fault == "old":
+        finished.pypi["0.28.0"].pop()
+    elif fault == "binding":
+        review["publisher"] = []
+    else:
+        finished.active = "in_progress"
+    _write(path, review)
+    for _ in range(2):
+        with pytest.raises(cleanup.Blocked):
+            cleanup.release(root, remote=finished)
+        assert not (root / "release.json").exists()
+        assert Ledger(root).path.read_bytes() == journal
+        assert (root / "final.json").read_bytes() == before and not finished.writes
+
+
+def test_resume_does_not_report_public_omission_as_owner_verification(
+    restored: Services, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "read_live", ledger.read_live)
+    root = restored.repo
+    cleanup.pypi_review(root, "7.2.0", "", remote=restored)
+    restored.pypi.pop("7.2.0")
+    assert cli.main(["resume", "--root", str(root)]) == 1
+    row = json.loads(capsys.readouterr().out)[-1]
+    assert row["state"] == "pending" and row["next_step"] == "review-owner"

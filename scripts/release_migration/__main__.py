@@ -7,6 +7,7 @@ import http.client
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -22,6 +23,15 @@ def _resume(root: Path) -> int:
     if not fresh and root.is_dir():
         try:
             events = ledger.resume(read_live)
+            for i, event in enumerate(events):
+                item = event.intent
+                if (
+                    item.phase == "cleanup"
+                    and item.service == "pypi"
+                    and event.state == "verified"
+                    and not cleanup.owner_confirmed(root, item)
+                ):
+                    events[i] = replace(event, state="pending", next_step="review-owner")
         except (KeyError, TypeError, ValueError, OSError):
             pass  # Never print a corrupt record, a remote payload or an exception string.
         else:
@@ -54,6 +64,9 @@ def main(argv: list[str] | None = None) -> int:
     resume = commands.add_parser("resume", help="check protection before outstanding requests")
     resume.add_argument("--root", required=True, type=Path)
     for name, help_text in (
+        ("release", "verify and seal 32 releases after historical acceptance"),
+        ("final", "verify and seal 31 historical releases and default installations"),
+        ("pypi-review", "record one manual Owner checklist or read-back (handbook F)"),
         ("gate", "verify formal evidence and list remaining objects (handbook D/E)"),
         ("accept", "verify one exact historical release and installation matrix"),
         ("snapshot", "read and seal the original releases"),
@@ -64,6 +77,11 @@ def main(argv: list[str] | None = None) -> int:
     ):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("--root", required=True, type=Path)
+        if name == "pypi-review":
+            command.add_argument("--version", required=True)
+            command.add_argument(
+                "--owner-status", choices=["absent", "unchanged", "unknown", "yanked"], default=""
+            )
         if name == "restore-check":
             command.add_argument("--drill", action="store_true")
         if name in {"accept", "archive-run", "history-check"}:
@@ -73,14 +91,35 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "resume":
         return _resume(args.root)
+    result: dict[str, object]
     try:
+        if args.command in ("final", "release"):
+            check = cleanup.final if args.command == "final" else cleanup.release
+            result = check(args.root, remote=Remote())
+            print(
+                json.dumps(
+                    {
+                        key: result[key]
+                        for key in ("phase", "status", "default", "next_step")
+                        if key in result
+                    }
+                )
+            )
+            return int(result["status"] != "verified")
+        if args.command == "pypi-review":
+            print(
+                json.dumps(
+                    cleanup.pypi_review(args.root, args.version, args.owner_status, remote=Remote())
+                )
+            )
+            return 0
         if args.command == "gate":
             print(json.dumps(cleanup.gate(args.root, remote=Remote())))
             return 0
         if args.command in {"history-check", "freeze"}:
             drill = history.is_drill(args.root)
             rows = load_manifest(frozen=not drill)
-            result: dict[str, object] = {
+            result = {
                 "phase": "drill" if drill else "history",
                 "check": args.command,
             }
@@ -115,7 +154,16 @@ def main(argv: list[str] | None = None) -> int:
         else:
             restore_check(args.root, rows)
     except cleanup.Blocked as exc:
-        print(json.dumps({"phase": "cleanup", "status": "blocked", "next_step": str(exc)}))
+        phase = args.command if args.command in ("final", "release") else "cleanup"
+        print(
+            json.dumps(
+                {
+                    "phase": phase,
+                    "status": "blocked" if phase == "cleanup" else "pending",
+                    "next_step": str(exc),
+                }
+            )
+        )
         return 1
     except history.HistoryError as exc:
         print(f"{args.command} incomplete. {exc}", file=sys.stderr)

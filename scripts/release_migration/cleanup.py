@@ -1,4 +1,4 @@
-"""Read-only, fail-closed inventory for handbook D/E. No remote deletion command."""
+"""Read-only, fail-closed inventory for handbook D–G. No remote deletion command."""
 
 from __future__ import annotations
 
@@ -191,9 +191,12 @@ class _Catalog:
     index: dict[str, str]
 
     @classmethod
-    def collect(cls, remote: Remote, rows: tuple[Row, ...]) -> _Catalog:
+    def collect(cls, remote: Remote, rows: tuple[Row, ...], *, release: bool = False) -> _Catalog:
         tags = {r.target_tag for r in rows} | {r.source_tag for r in rows}
         versions = {r.target_tag[1:] for r in rows} | manifest.OLD_PYPI
+        if release:
+            tags.add(acceptance.RELEASE_TAG)
+            versions.add(acceptance.RELEASE_TAG[1:])
         refs = remote.refs()
         releases = snapshot._catalog(remote, tags)
         indexed = remote.index()
@@ -240,6 +243,7 @@ def _remaining(
     catalog: _Catalog,
     journal: Ledger,
     retry_idle: Callable[[Intent], bool] | None,
+    review: str,
 ) -> dict[str, list[Intent]]:
     expected: dict[str, list[Intent]] = {"release": [], "git": [], "pypi": []}
     for row in rows:
@@ -294,6 +298,10 @@ def _remaining(
                 ):
                     remaining[service].append(item)
                     continue
+                if service == "pypi" and item.exact_id == review and not earlier_pending:
+                    # Only the named pending item may reach the two-sided read-back.
+                    remaining[service].append(item)
+                    continue
                 if earlier_pending or observed != "absent" or prior.state == "conflict":
                     raise Blocked(f"read-back/{service}/{item.tag}")
                 # Only after recovery, confirm catalog absence independently by exact ID.
@@ -306,12 +314,26 @@ def _remaining(
                     if result.state != "verified":
                         raise Blocked(f"read-back/{service}/{item.tag}")
                     journal._append(result)
-                if (
-                    service == "pypi"
-                    and ledger.check(item, ledger.read_live, prior).state != "verified"
-                ):
-                    raise Blocked(f"read-back/{service}/{item.tag}")
+                if service == "pypi":
+                    with _checking(f"read-back/pypi/{item.tag}"):
+                        if (
+                            not owner_confirmed(journal.path.parent, item)
+                            or ledger.check(item, ledger.read_live, prior).state != "verified"
+                        ):
+                            raise Blocked(f"read-back/pypi/{item.tag}")
     return remaining
+
+
+def _confirmation(item: Intent) -> Record:
+    # An index-only Ledger.resume cannot attest what the Owner saw.
+    return dict(project=acceptance.NAME, intent=asdict(item), management="absent")
+
+
+def owner_confirmed(root: Path, item: Intent) -> bool:
+    try:
+        return snapshot._read(root / f"owner-{item.exact_id}.json") == _confirmation(item)
+    except (OSError, ValueError):
+        return False
 
 
 def _owner(root: Path, control: str) -> None:
@@ -335,6 +357,9 @@ class _Plan:
     control: str
     run: str
     remaining: dict[str, list[Intent]]
+    reports: dict[str, Record]
+    originals: dict[str, Record]
+    catalog: _Catalog
 
 
 def _inspect(
@@ -342,6 +367,9 @@ def _inspect(
     remote: Remote,
     journal: Ledger,
     retry_idle: Callable[[Intent], bool] | None = None,
+    *,
+    review: str = "",
+    release: bool = False,
 ) -> _Plan:
     _protection(journal)
     with _checking("verify-frozen-targets"):
@@ -361,21 +389,22 @@ def _inspect(
     run = _regressions(root, rows, control)
     _control(control, run)
     with _checking("catalog"):
-        catalog = _Catalog.collect(remote, rows)
+        catalog = _Catalog.collect(remote, rows, release=release)
     for row in rows:
         with _checking(f"live/{row.target_tag}"):
             report = reports[row.target_tag]
             catalog.target(row, report)
             acceptance.recheck(row, report, remote)
     with _checking("recheck-catalog"):
-        if _Catalog.collect(remote, rows) != catalog:
+        if _Catalog.collect(remote, rows, release=release) != catalog:
             raise Blocked("recheck-catalog")
     _protection(journal)
     _control(control, run)
-    _owner(root, control)
+    if not release:
+        _owner(root, control)
     with _checking("verify-cleanup"):
-        remaining = _remaining(rows, originals, catalog, journal, retry_idle)
-    return _Plan(control, run, remaining)
+        remaining = _remaining(rows, originals, catalog, journal, retry_idle, review)
+    return _Plan(control, run, remaining, reports, originals, catalog)
 
 
 def gate(root: Path, *, remote: Remote) -> Record:
@@ -383,10 +412,12 @@ def gate(root: Path, *, remote: Remote) -> Record:
     journal = Ledger(root)
     with journal._writer():
         remaining = _inspect(root, remote, journal).remaining
+        step = next((key for key, items in remaining.items() if items), "final")
         return dict(
             phase="cleanup",
             status="verified",
-            next_step=next((key for key, items in remaining.items() if items), "final"),
+            next_step=step,
+            **({"review": "pypi-review"} if step == "pypi" else {}),
             remaining={key: [item.exact_id for item in items] for key, items in remaining.items()},
         )
 
@@ -507,3 +538,191 @@ def issue_tags(
             del expected[item.tag]
     if gate(root, remote=remote)["remaining"]["git"]:
         raise Blocked("verify-remaining-tags")
+
+
+def _restored(journal: Ledger) -> str:
+    with _checking("verify-recovery"):
+        event = journal._latest()["protection", "rules", "repository"]
+        if not event.recovery or not protection.confirmed(journal.path.parent, event):
+            raise Blocked("verify-recovery")
+        run = event.recovery.split(":")[0]
+        receipt = snapshot._read(journal.path.parent / "rules" / run / "restored.json")
+        at = datetime.fromisoformat(receipt["at"])
+        if at > datetime.now(UTC):
+            raise Blocked("verify-recovery")
+        return at.isoformat()
+
+
+def pypi_review(root: Path, version: str, status: str, *, remote: Remote) -> Record:
+    """Prepare one manual checklist or reconcile one Owner observation. Never click."""
+    journal = Ledger(root)
+    with journal._writer(), _checking("review-pypi"):
+        if version not in manifest.OLD_PYPI:
+            raise Blocked("select-remaining-pypi")
+        plan = _inspect(root, remote, journal, review=version if status else "")
+        _restored(journal)
+        pending = plan.remaining["pypi"]
+        if (
+            plan.remaining["release"]
+            or plan.remaining["git"]
+            or not pending
+            or pending[0].exact_id != version
+        ):
+            raise Blocked("select-remaining-pypi")
+        item = pending[0]
+        previous = journal._latest().get(item.key)
+        path = root / f"owner-{version}.json"
+        failure = f"read-back/pypi/{item.tag}"
+        if (previous is None) != (not status) or path.is_symlink():
+            raise Blocked(failure)
+        if path.exists() and (status != "absent" or not owner_confirmed(root, item)):
+            raise Blocked(failure)
+        if status not in ("", "unchanged", "absent"):
+            if previous and previous.state != "verified":
+                journal._append(Event(item, "pending", "read-back", "unknown"))
+            raise Blocked(failure)
+        expected = "absent" if status == "absent" else item.before
+        if plan.catalog.original(item) != expected or ledger.read_live(item) != Fact(
+            version, expected
+        ):
+            raise Blocked(failure)
+        _owner(root, plan.control)
+        if status == "absent":
+            if not path.exists():
+                protection._save(path, _confirmation(item))
+            if previous and previous.state != "verified":
+                journal._append(Event(item, "verified", "continue-verification", "absent"))
+            return dict(phase="cleanup", version=version, status="verified")
+        if previous and previous.state not in ("intent", "pending"):
+            raise Blocked(failure)
+        original = plan.originals[item.tag]
+        if not previous:
+            journal._append(Event(item, "intent", "read-back", item.before))
+        return dict(
+            phase="cleanup",
+            status="manual-review",
+            project=acceptance.NAME,
+            version=version,
+            target=original["row"]["target_tag"],
+            files=original["pypi"],
+        )
+
+
+def _receipt(path: Path, phase: str) -> Record:
+    report = snapshot._read(path)
+    digest = report.pop("seal")
+    if (
+        digest != fingerprint(report)
+        or report["phase"] != phase
+        or report["status"] != "verified"
+        or report["pending"] != []
+    ):
+        raise Blocked(f"verify-{phase}-seal")
+    return report
+
+
+def _seal(root: Path, report: Record) -> Record:
+    report.update(status="verified", at=datetime.now(UTC).isoformat(), pending=[])
+    protection._save(root / (report["phase"] + ".json"), dict(report, seal=fingerprint(report)))
+    return report
+
+
+def final(root: Path, *, remote: Remote) -> Record:
+    """Seal 31 measured rows before a new tag exists. A rehearsal can never qualify."""
+    journal = Ledger(root)
+    with journal._writer(), _checking("verify-history"):
+        if history.is_drill(root):
+            return dict(phase="drill", status="offline", next_step="verify-formal-targets")
+        if (root / "final.json").exists():
+            return _receipt(root / "final.json", "final")
+        plan = _inspect(root, remote, journal)
+        if any(plan.remaining.values()):
+            raise Blocked("finish-cleanup")
+        restored = _restored(journal)
+        with _checking("verify-main"):
+            main = acceptance.candidate(plan.control)
+        rows = manifest.load_manifest()
+        with _checking("verify-default/v0.28.0"):
+            report = acceptance.historical_default(
+                root, rows, plan.reports["v0.28.0"], plan.originals["v12.0.0"]
+            )
+        # Re-read after all isolated installations. Never seal over a racing publication.
+        _protection(journal)
+        _control(plan.control, plan.run)
+        _owner(root, plan.control)
+        if _Catalog.collect(remote, rows) != plan.catalog:
+            raise Blocked("recheck-catalog")
+        report.update(
+            control_sha=plan.control,
+            main=main,
+            rows=plan.reports,
+            restored_at=restored,
+            verify_run_id=plan.run,
+            baseline_sha256=snapshot._hash(root / "baseline.json"),
+            affected=[asdict(e) for e in journal._latest().values() if e.intent.phase == "cleanup"],
+            publisher=snapshot._read(root / "owner.json")["publisher"],
+        )
+        return _seal(root, report)
+
+
+def release(root: Path, *, remote: Remote) -> Record:
+    """Seal a separate 32-row result. Never re-open the historical cleanup."""
+    journal = Ledger(root)
+    tag = acceptance.RELEASE_TAG
+    with journal._writer(), _checking("verify-release"):
+        archive = _receipt(root / "final.json", "final")
+        if (root / "release.json").exists():
+            return _receipt(root / "release.json", "release")
+        review = snapshot._read(root / "release-review.json")
+        if any(
+            e.state != "verified" for e in journal._latest().values() if e.intent.phase == "cleanup"
+        ):
+            raise Blocked("verify-cleanup-history")
+        plan = _inspect(root, remote, journal, release=True)
+        if (
+            any(plan.remaining.values())
+            or plan.reports != archive["rows"]
+            or plan.control != archive["control_sha"]
+            or acceptance.candidate(plan.control) != archive["main"]
+            or _restored(journal) != archive["restored_at"]
+            or plan.catalog.refs.get(tag) != (review["tag_oid"], plan.control)
+        ):
+            raise Blocked("verify-release-history")
+        with _checking("verify-release/v0.29.0"):
+            report = acceptance.released(root, remote, review, plan.catalog.releases[tag], archive)
+            plan.catalog.target(
+                Row(
+                    tag,
+                    review["tag_oid"],
+                    plan.control,
+                    tag,
+                    review["tag_oid"],
+                    plan.control,
+                    "retain",
+                    False,
+                ),
+                report,
+            )
+        _protection(journal)
+        _control(plan.control, plan.run)
+        if _Catalog.collect(remote, manifest.load_manifest(), release=True) != plan.catalog:
+            raise Blocked("recheck-catalog")
+        report.update(
+            control_sha=plan.control,
+            restored_at=archive["restored_at"],
+            rows={
+                **plan.reports,
+                tag: {
+                    k: report[k]
+                    for k in (
+                        "github",
+                        "pypi",
+                        "release",
+                        "publication",
+                        "provenance_sha256",
+                        "installs",
+                    )
+                },
+            },
+        )
+        return _seal(root, report)

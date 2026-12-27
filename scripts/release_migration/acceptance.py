@@ -279,7 +279,11 @@ class _EntryPoints(configparser.ConfigParser):
 
 def _capabilities(root: Path, row: Row, wheel: Path, profile: Record) -> Capabilities:
     """Use only the registered historical commit and the measured wheel."""
-    repo = root / "history" / row.target_tag / "checkout"
+    repo = (
+        CONTROL_ROOT
+        if row.target_tag == RELEASE_TAG
+        else root / "history" / row.target_tag / "checkout"
+    )
 
     def blob(path: str) -> str:
         return history._blob(repo, row.target_commit, path)
@@ -413,7 +417,36 @@ def _install(home: Path, plan: Record, caps: Capabilities, result: Record) -> No
     uv = shutil.which("uv")
     if not uv:
         raise ValueError("missing uv")
-    execute(uv, "tool", "install", plan["requirement"])
+    config = home / ".config/agent-search-gateway-cli/config.toml"
+    if previous := result.get("previous_wheel"):
+        wheel = Path(previous)
+        source = f"{NAME}[mcp] @ {wheel.as_uri()}" if plan["mcp"] else previous
+        execute(uv, "tool", "install", source)
+        old = json.loads(execute(python, "-I", "-c", _METADATA))
+        if (
+            old["name"] != NAME
+            or old["version"] != "12.0.0"
+            or old["direct"] != wheel.as_uri()
+            or old["mcp"] != plan["mcp"]
+        ):
+            raise ValueError("unexpected original installation")
+        marker = home / ".cache/agent-search-gateway-cli/results/switch-marker"
+        marker.parent.mkdir(parents=True)
+        marker.write_bytes(b"original result")
+        config.parent.mkdir(parents=True)
+        config.write_bytes(caps.template + b"\n# original config\n")
+        execute(uv, "tool", "install", "--force", plan["requirement"])
+        if (
+            config.is_symlink()
+            or config.read_bytes() != caps.template + b"\n# original config\n"
+            or marker.is_symlink()
+            or marker.read_bytes() != b"original result"
+        ):
+            raise ValueError("lost configuration or results")
+        result["switched_from"] = old["version"]
+        config.unlink()  # Private test marker only. Now check a fresh tagged template.
+    else:
+        execute(uv, "tool", "install", plan["requirement"])
     result["check"] = "metadata"
     observed = json.loads(execute(python, "-I", "-c", _METADATA))
     if observed != {k: v for k, v in plan.items() if k != "requirement"}:
@@ -438,7 +471,6 @@ def _install(home: Path, plan: Record, caps: Capabilities, result: Record) -> No
             ):
                 raise ValueError("unexpected CLI version")
     result["check"] = "template"
-    config = home / ".config/agent-search-gateway-cli/config.toml"
     if caps.downloader:
         execute(python, "-I", "-c", caps.downloader)
     else:
@@ -472,8 +504,24 @@ def _install(home: Path, plan: Record, caps: Capabilities, result: Record) -> No
     )
 
 
+def _installations(stage: Path, caps: Capabilities, report: Record) -> dict[str, Record]:
+    plans = _plan(stage, report["manifest"], caps)
+    phase = report.get("phase")
+    if phase not in ("final", "release"):
+        return plans
+    if not caps.version_flag or not caps.tools or not caps.downloader or "asg" not in caps.scripts:
+        raise ValueError("incomplete current CLI contract")
+    closing = {} if phase == "final" else plans.copy()
+    for extra in ("base", "mcp"):
+        exact = plans[f"pypi-{extra}"]
+        closing[f"default-{extra}"] = dict(exact, requirement=exact["requirement"].split("==")[0])
+        if phase == "final":
+            closing[f"switch-{extra}"] = exact
+    return closing
+
+
 def _matrix(stage: Path, caps: Capabilities, report: Record) -> None:
-    plan = _plan(stage, report["manifest"], caps)
+    plan = _installations(stage, caps, report)
     results = {
         key: dict(
             status="not-run",
@@ -484,6 +532,8 @@ def _matrix(stage: Path, caps: Capabilities, report: Record) -> None:
     }
     report.update(required=list(plan), installs=results, not_applicable=caps.absent(), skipped=[])
     for key, item in plan.items():
+        if key.startswith("switch-"):
+            results[key]["previous_wheel"] = report["previous_wheel"]
         with tempfile.TemporaryDirectory(prefix="asg-accept-") as temp:
             _install(Path(temp), item, caps, results[key])
 
@@ -502,7 +552,7 @@ def _checks(caps: Capabilities, plan: Record) -> list[str]:
 
 
 def _validate_matrix(stage: Path, caps: Capabilities, report: Record) -> None:
-    plan = _plan(stage, report["manifest"], caps)
+    plan = _installations(stage, caps, report)
     results = report["installs"]
     if (
         report["required"] != list(plan)
@@ -517,6 +567,7 @@ def _validate_matrix(stage: Path, caps: Capabilities, report: Record) -> None:
         expected = {k: v for k, v in item.items() if k != "requirement"}
         if (
             result["status"] != "passed"
+            or (key.startswith("switch-") and result.get("switched_from") != "12.0.0")
             or result["check"] != "complete"
             or result["publication_sha256"] != fingerprint(report["publication"])
             or result["checked"] != _checks(caps, item)
@@ -635,3 +686,168 @@ def accept(root: Path, rows: tuple[Row, ...], tag: str, *, remote: Remote) -> Re
         finally:
             report["at"] = datetime.now(UTC).isoformat()
             snapshot._save(stage / "evidence.json", report)
+
+
+RELEASE_TAG = "v0.29.0"
+
+
+def candidate(control: str) -> Record:
+    """Read the merged commit, independently of both installed and checked-out versions."""
+
+    def blob(name: str) -> str:
+        return history._blob(CONTROL_ROOT, control, name)
+
+    version = RELEASE_TAG[1:]
+    project = tomllib.loads(blob("pyproject.toml"))["project"]
+    locked = [p["version"] for p in tomllib.loads(blob("uv.lock"))["package"] if p["name"] == NAME]
+    template = blob("config.example.toml")
+    readme = blob("README.md")
+    if (
+        project["name"] != NAME
+        or project["version"] != version
+        or blob(history.MODULE).splitlines().count(f'__version__ = "{version}"') != 1
+        or locked != [version]
+        or f"{NAME}_{version}" not in template
+        or RELEASE_TAG not in readme
+    ):
+        raise ValueError("wrong main candidate")
+    return dict(
+        version=version,
+        commit=control,
+        template_sha256=hashlib.sha256(template.encode()).hexdigest(),
+        readme_sha256=hashlib.sha256(readme.encode()).hexdigest(),
+    )
+
+
+def historical_default(
+    root: Path, rows: tuple[Row, ...], target: Record, original: Record
+) -> Record:
+    row = Row(**target["row"])
+    repo = root / "history" / row.target_tag / "checkout"
+    directory = _directory(root, row)
+    stage = directory / str(len(list(directory.iterdir())))
+    wheel = next(f["filename"] for f in target["github"] if f["kind"] == "wheel")
+    profile = history.history_check(root, rows, row.target_tag)["profile"]
+    caps = _capabilities(root, row, stage / "github" / wheel, profile)
+    old = next(f["filename"] for f in original["pypi"] if f["filename"].endswith(".whl"))
+    template = history._blob(repo, row.target_commit, "config.example.toml").encode()
+    readme = history._blob(repo, row.target_commit, "README.md").encode()
+    if caps.template != template or row.target_tag != "v0.28.0" or row.source_tag != "v12.0.0":
+        raise ValueError("wrong historical installer")
+    report = dict(
+        phase="final",
+        default="0.28.0",
+        manifest=target["manifest"],
+        publication=target["publication"],
+        previous_wheel=str(root / "source" / row.source_tag / "pypi" / old),
+        template_sha256=hashlib.sha256(template).hexdigest(),
+        readme_sha256=hashlib.sha256(readme).hexdigest(),
+    )
+    _matrix(stage, caps, report)
+    _validate_matrix(stage, caps, report)
+    return report
+
+
+def _release_run(review: Record) -> Row:
+    tag, control, oid = RELEASE_TAG, review["control_sha"], review["tag_oid"]
+    number = review["publish_run_id"]
+    run = github(f"actions/runs/{positive_id(number)}")
+    if (
+        not isinstance(run, dict)
+        or run["id"] != int(number)
+        or run["path"] != preparation.WORKFLOW
+        or run["head_sha"] != control
+        or (run["event"], run["head_branch"]) not in (("push", tag), ("workflow_dispatch", "main"))
+        or run["repository"]["full_name"] != REPOSITORY
+        or run["head_repository"]["full_name"] != REPOSITORY
+        or (run["status"], run["conclusion"], run["run_attempt"]) != ("completed", "success", 1)
+        or run["display_title"] != f"Release {tag}"
+    ):
+        raise ValueError("wrong release run")
+    jobs = preparation._list(number, "jobs")
+    for name in (
+        "Verify and build distributions",
+        "Attest build provenance",
+        "Publish GitHub Release",
+        "Publish to PyPI",
+    ):
+        (job,) = [j for j in jobs if j["name"] == name]
+        if (job["status"], job["conclusion"], job["run_id"], job["run_attempt"]) != (
+            "completed",
+            "success",
+            int(number),
+            1,
+        ):
+            raise ValueError("incomplete delivery")
+    # Use the signature verifier's tag-ref path for a push, main for an approved repair.
+    # This identity is never added to the historical manifest.
+    return Row(
+        tag,
+        oid,
+        control,
+        tag,
+        oid,
+        control,
+        "retain" if run["event"] == "push" else "rebuild",
+        False,
+    )
+
+
+def released(root: Path, remote: Remote, review: Record, release: Record, final: Record) -> Record:
+    """Verify handbook G independently of the 31 historical targets."""
+    tag, control = RELEASE_TAG, final["control_sha"]
+    checks = (
+        "migration",
+        "omitted_enabled",
+        "doctor",
+        "daemon",
+        "cli",
+        "mcp_stdio",
+        "mcp_http",
+        "rollback",
+    )
+    if (
+        review["phase"] != "release"
+        or review["control_sha"] != control
+        or review["tag"] != tag
+        or not re.fullmatch("[0-9a-f]{40}", review["tag_oid"])
+        or review["final_sha256"] != snapshot._hash(root / "final.json")
+        or review["release_id"] != release["id"]
+        or release["name"] != tag
+        or not release["body"].strip()
+        or review["body_sha256"] != hashlib.sha256(release["body"].encode()).hexdigest()
+        or datetime.fromisoformat(release["published_at"]) <= datetime.fromisoformat(final["at"])
+        or review["checks"] != dict.fromkeys(checks, "passed")
+        or review["publisher"] != [REPOSITORY, "release.yml", "pypi"]
+    ):
+        raise ValueError("incomplete release review")
+    row = _release_run(review)
+    run = review["publish_run_id"]
+    if preparation._release(row) != release:
+        raise ValueError("changed release")
+    report: Record = dict(phase="release", default=tag[1:], publication=review)
+    # Keep downloads and signatures for independent inspection after the run.
+    stage = Path(tempfile.mkdtemp(prefix="release-", dir=root))
+    _downloads(stage, remote, tag, release, report)
+    files = report["github"]
+    if {f["filename"]: f["sha256"] for f in files} != review["dist"]:
+        raise ValueError("distributions differ from the reviewed build")
+    proofs = preparation._proofs(files, remote)
+    snapshot._save(stage / "provenance.json", proofs)
+    for side in ("github", "pypi"):
+        builder = preparation._verify_signatures(stage / side, files, proofs, row, control, run)
+        if builder != run:
+            raise ValueError("wrong signing run")
+    wheel = next(f["filename"] for f in files if f["kind"] == "wheel")
+    caps = _capabilities(root, row, stage / "github" / wheel, history.profile(CONTROL_ROOT, row))
+    if hashlib.sha256(caps.template).hexdigest() != final["main"]["template_sha256"]:
+        raise ValueError("wrong release template")
+    report.update(
+        manifest=dict(version=tag[1:], dist=files),
+        provenance_sha256=fingerprint(proofs),
+        evidence=stage.name,
+        check="complete",
+    )
+    _matrix(stage, caps, report)
+    _validate_matrix(stage, caps, report)
+    return report

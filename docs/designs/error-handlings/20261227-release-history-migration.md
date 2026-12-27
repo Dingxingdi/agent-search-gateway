@@ -75,9 +75,40 @@
 
 九项清理后，干净环境的默认安装应为 `0.28.0`。此时 `main` 已包含 `0.29.0` 候选。用各自提交核对版本、指南和模板。若仍解析到旧包，分别核查索引、镜像、缓存和安装约束，禁止扩大删除范围。保护、文件、安装和旧行为回归任一未证实，均暂停 `v0.29.0`。
 
+#### F 的逐项核对和封存
+
+手册 F 的每一项都先执行一次下列首条命令，将版本替换为**本项**精确值。只有输出 `manual-review` 且 Owner 核对项目、版本、目标及两包摘要一致，才可在管理页人工处理本项。命令已在 `events.jsonl` 预写意图，不会发出删除请求。Owner 在管理页复查确已消失后再执行第二条，仍使用同一版本。只有回读为 `verified` 才进入下一项。
+
+```bash
+python -m scripts.release_migration pypi-review --root "$M" --version 7.2.0
+python -m scripts.release_migration pypi-review --root "$M" --version 7.2.0 --owner-status absent
+```
+
+管理页仅撤回用 `--owner-status yanked`，不明确用 `--owner-status unknown`，均暂停。超时或中止后按 D.1 更新本人确认，核对原事项及在途操作。仅当确认前次未执行、无在途请求、两端仍是原发行时，才能用 `--owner-status unchanged` 重新调出同一清单。公开索引清除后还须有管理页核实，单独运行 `resume` 不产生 `owner-<版本>.json` 回执。
+
+执行手册 F 的 `final --root "$M"` 前，复核 D.1 的发布绑定和 Owner 记录。工具独立重测两种默认安装和从原备份 wheel 显式切换，核对配置及结果标记。审查 `$M/final.json` 的 31 行证据、受影响对象、保护恢复时间、主线候选和历史安装。演练目录输出 `offline`，正式目录证据不足输出 `pending`，两者均不放行。已封存后复读只返回历史结论，正式发布另行核验。
+
 ### 4.1 正式发布中断
 
 历史结论一经封存，后续恢复只核对 `0.29.0` 的标签、合并提交、运行 ID、原产物和两端结果。部分发布按 `RELEASING.md` 恢复，优先使用原字节，只补经核验的缺件。发布后默认安装仍为 `0.28.0` 时，先查索引与安装来源。不要重跑清理、删除已迁移版本、重打标签或撤销历史验收。阶段结束或中断时关闭本轮放行并核实排队、等待审批和在途任务，未确认的写入先回查。
+
+#### G 的独立验收
+
+手册 G 第 1–5 步完成、确认放行关闭后，将人工回读和原构建清单登记到 `$M/release-review.json`，保留原始运行及迁移检查依据。以下均为该 JSON 对象的字段。
+
+| 字段 | 来源 |
+|---|---|
+| `phase`、`tag`、`control_sha`、`tag_oid` | `release`、`v0.29.0`、核准的合并提交、已核实的完整附注标签对象 ID |
+| `publish_run_id`、`publisher` | 成功的正式投递运行 ID 字符串，回读的 `["Dingxingdi/agent-search-gateway", "release.yml", "pypi"]` |
+| `release_id`、`body_sha256` | 公开 Release 的数字 ID、经审查的发行说明原始 UTF-8 字节摘要，不追加换行 |
+| `dist`、`final_sha256` | 原构建清单中两个文件名到 SHA-256 小写十六进制值的映射，另用 `sha256sum "$M/final.json"` 取得已封存文件的摘要 |
+| `checks` | 按 G 逐项实测 `migration`、`omitted_enabled`、`doctor`、`daemon`、`cli`、`mcp_stdio`、`mcp_http`、`rollback`，将对应结果登记为对象。全部为 `passed` 才通过 |
+
+```bash
+python -m scripts.release_migration release --root "$M"
+```
+
+工具回查 31 行和正式标签、运行、证明与两端下载，在独立环境复测精确安装、默认安装及两个发行文件。下载和证明按尝试保存在 `$M/release-*/`，通过后单独封存 `$M/release.json` 的 32 行结果。出现 `pending` 时按 G 恢复，不修改 `final.json`。
 
 ## 5. 交接记录
 
