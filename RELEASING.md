@@ -1,6 +1,8 @@
 # Release process
 
-The project uses Semantic Versioning. The release workflow targets GitHub Releases and PyPI with the same wheel and source distribution. Before pushing a release tag or starting a manual run, complete the [publisher setup checklist](docs/maintainers/repository-settings.md#releases). PyPI Trusted Publishing requires a protected `pypi` environment and a matching publisher on PyPI. There is no API-token fallback. Treat the first live upload and installation as pending until independently verified.
+During [0.x development](docs/public-interface.md#versioning), features and breaking changes increment the minor version. Reset the patch number to zero. Backward-compatible fixes increment the patch version. Document any incompatible changes and the steps to migrate.
+
+The release workflow targets GitHub Releases and PyPI with the same wheel and source distribution. Before pushing a release tag or starting a manual run, complete the [publisher setup checklist](docs/maintainers/repository-settings.md#releases). PyPI Trusted Publishing requires a protected `pypi` environment and a matching publisher on PyPI. There is no API-token fallback. Merging a change does not publish it. Verify each upload and installation independently.
 
 ## Prepare a release
 
@@ -25,7 +27,7 @@ The project uses Semantic Versioning. The release workflow targets GitHub Releas
    uv build
    ```
 
-   For the first release with named provider instances, use a major version. Verify the [manual migration](README.md#provider-configuration-migration) against a private copy, including both processing pool examples. Confirm the release template, CLI, daemon and optional MCP server agree on the instances shown by `asg status`. Keep the previous package and its matching configuration together for rollback.
+   Verify the [manual migration](README.md#provider-configuration-migration) against a private copy, including both processing pool examples. Confirm the release template, CLI, daemon and optional MCP server agree on the instances shown by `asg status`. Keep the previous package and its matching configuration together for rollback.
 
 5. Merge the release preparation pull request and verify that the required `verify` check passes on `main`.
 
@@ -52,7 +54,9 @@ Before requesting `publish-history`, exclude other in-flight runs for this targe
 
 ### Publish a regular release
 
-For a regular release, set `TAG` to the approved version tag, then create and push only that annotated tag.
+**Transition to v0.29.0.** Follow [step G of the migration runbook](docs/maintainers/20261227-release-and-instance-rollout.md#g--正式发布并独立验收-0290). First verify the sealed `final.json` for all 31 historical releases, default installation of `0.28.0`, restored tag protection, closed historical dispatch and the live configuration regression. The `0.28.0` tag belongs to the old configuration. It must never point at the merged candidate. Confirm `verify` succeeded at the reviewed merge commit and `main` still points to it. Only after authorized read-back of `ASG_RELEASE_TRANSITION` as `release:<CONTROL_SHA>` may the maintainer create the annotated tag at that exact commit using `git tag -a v0.29.0 "$CONTROL_SHA" -m 'agent-search-gateway v0.29.0'` and push just `refs/tags/v0.29.0`. If the tag already exists, stop and follow G for recovery. Close the authorization and verify the 32nd release separately.
+
+For later regular releases, set `TAG` to the approved version tag, then create and push only that annotated tag.
 
 ```bash
 git switch main

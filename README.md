@@ -5,15 +5,17 @@
 
 `agent-search-gateway` runs a local foreground daemon. Use `search` to combine Web retrieval, academic discovery and model-generated results. Use `fetch` to read a discovered or known HTTP(S) URL.
 
-**Breaking change in v12.0.0.** [Migrate provider declarations, Search selectors, Fetch options and Status consumers](#provider-configuration-migration) together. Instances using the same API key share limits within the daemon. Omitting `instance` can trigger additional paid Search calls.
+**Version history.** The [31 historical versions](docs/designs/architectures/20261227-release-history-migration.md#11-版本对照和清理边界) end at `12.0.0 → 0.28.0`. That change only renumbers the original named-instance release. Check [GitHub Releases](https://github.com/Dingxingdi/agent-search-gateway/releases) and [PyPI](https://pypi.org/project/agent-search-gateway/#history) before using a tag, filename or pin. A version in this guide may still be awaiting publication. Already on a higher number? [Switch explicitly](#upgrade-or-uninstall).
 
-**Breaking change in v10.0.0.** Omitted provider settings can change results and costs. [Review your request options](#migrating-provider-request-options) before upgrading the CLI, daemon and MCP server together. For v9.0.0 use its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v9.0.0/README.md).
+**Breaking change in v0.28.0.** [Migrate provider declarations, Search selectors, Fetch options and Status consumers](#provider-configuration-migration) together. Instances using the same API key share limits within the daemon. Omitting `instance` can trigger additional paid Search calls.
+
+**Breaking change in v0.23.0.** Omitted provider settings can change results and costs. [Review your request options](#migrating-provider-request-options) before upgrading the CLI, daemon and MCP server together. See the [archived guide for v0.22.0](https://github.com/Dingxingdi/agent-search-gateway/blob/877ccce425d7f61ee2383a4d27b8e2d221415680/README.md).
 
 The gateway keeps URL records and body state in daemon memory. Restarting the daemon clears that state. The daemon communicates over a local Unix-domain socket, so this version targets Unix-like environments. Persistent URL state, remote daemon access, and automatic repairs are unsupported. `doctor` checks pre-start configuration and dependency readiness; `status` checks the Gateway Unix socket independently and lists the public instances enabled in the running daemon.
 
 ## Installation
 
-Use Python 3.11 or newer on a Unix-like system with [uv](https://docs.astral.sh/uv/). Choose **one** command for your source and feature set. The official Git tag works independently of PyPI. Use PyPI as the recommended source **only after verified publication** of the release you want. Provider options require v8.0.0 or later. Before upgrading, review the [11 settings that moved](#provider-options-migration).
+Use Python 3.11 or newer on a Unix-like system with [uv](https://docs.astral.sh/uv/). Choose **one** command for your source and feature set. The official Git tag works independently of PyPI. Use PyPI as the recommended source **only after verified publication** of the release you want. Provider options require v0.21.0 or later. Before upgrading, review the [11 settings that moved](#provider-options-migration).
 
 ### Choose a source
 
@@ -34,9 +36,9 @@ The base install includes `agent-search-gateway-mcp`. You can run `agent-search-
 
 ### Version-matched configuration
 
-v12.0.0 introduces named provider instances. For a new installation, use the [v12.0.0 template](https://github.com/Dingxingdi/agent-search-gateway/blob/v12.0.0/config.example.toml). When upgrading, follow the [one-time provider instance migration](#provider-configuration-migration). If you still use v11.2.0 with interface tables, use its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.2.0/README.md) and [template](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.2.0/config.example.toml). For v10.1.0, follow its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v10.1.0/README.md) and [tagged configuration template](https://github.com/Dingxingdi/agent-search-gateway/blob/v10.1.0/config.example.toml). For a development checkout, use its own [template](config.example.toml). The downloader below requires an official release that matches the installed version and ships an instance template.
+Named provider instances first appeared in v0.28.0. See the [original migration guide](https://github.com/Dingxingdi/agent-search-gateway/blob/19d01878b82f01f9b7b0af30f4222c50a4719970/README.md#provider-configuration-migration). For interface tables, see the [v0.27.0 guide](https://github.com/Dingxingdi/agent-search-gateway/blob/c2816c43c52850c43a48d93569d34ab3aa38071c/README.md). For the earlier layout, see the [v0.24.0 guide](https://github.com/Dingxingdi/agent-search-gateway/blob/485c8664699a3ed80475c63848c950d56a3c4c7a/README.md). These archived guides use the original numbering. Get `config.example.toml` from the exact release you installed. For a development checkout, use its own [template](config.example.toml). The downloader below requires an official release that matches the installed version and ships an instance template.
 
-Upgrading to v10.0.0 changes which [provider request options](#migrating-provider-request-options) the gateway sends. For older files, also check the [v8 provider options migration](#provider-options-migration).
+Upgrading to v0.23.0 changes which [provider request options](#migrating-provider-request-options) the gateway sends. For older files, also check the [v0.21.0 provider options migration](#provider-options-migration).
 
 With the installed CLI on your PATH, run this once using Python 3.11 or newer. It preserves any existing `~/.config/agent-search-gateway-cli/config.toml`, including a dangling symlink. For a new file it checks the official tag's package name and version, then downloads and checks that tag's `config.example.toml`.
 
@@ -197,7 +199,7 @@ else:
 PY
 ```
 
-If the version is unsupported (including dev, post or local builds), a download fails or the filesystem lacks hard links, stop and check the error. Use a matching official release checkout to inspect the template. Never substitute `main`. A development checkout can share a version number with a release and contain different settings. The downloader uses the installed version’s tag and rejects older interface tables, including the v11.2.0 template.
+If the version is unsupported (including dev, post or local builds), a download fails or the filesystem lacks hard links, stop and check the error. Use a matching official release checkout to inspect the template. Never substitute `main`. A development checkout can share a version number with a release and contain different settings. The downloader uses the installed version’s tag and rejects older interface tables, including the v0.27.0 template.
 
 Adjust the enabled providers in your file. Only providers that require credentials use `api_key_env` in the default template. Providers with optional authentication may also set it. Export the environment variables named by each credential entry. The configuration stores environment-variable names only. Credential values remain in the daemon process environment.
 
@@ -232,6 +234,8 @@ agent-search-gateway start --debug
 ### Upgrade or uninstall
 
 Stop the foreground daemon first with `agent-search-gateway stop` from another terminal and wait for the foreground process to exit. Stop any separate MCP server before changing its installation.
+
+An old installation such as `12.0.0` sorts higher than every `0.x` release. An ordinary upgrade can leave it installed. Save your package, configuration and results together. After verifying the target on PyPI, replace the placeholder with its exact version and run `uv tool install --force 'agent-search-gateway==<published PEP 440 version>'` or `uv tool install --force 'agent-search-gateway[mcp]==<published PEP 440 version>'`. Check `agent-search-gateway --version` and follow that release’s migration guide before restarting. Keep the old configuration for rollback.
 
 | Goal | Command |
 |---|---|
@@ -576,7 +580,7 @@ The 40 native providers expose 65 endpoints and 68 endpoint/interface combinatio
 | alphaXiv | no | yes |
 | Epochal | yes | yes |
 
-Parallel accepts Search `mode` values `turbo`, `fast`, `basic` or `advanced` in `extra_body`. Omitting `mode` leaves Parallel to choose `advanced`, which can cost more than the v9 sample’s `turbo`. The service chooses the result count unless you set `advanced_settings.max_results`. Results beyond ten can add charges. Search and Extract accept separate `advanced_settings.fetch_policy` objects in the `extra_body` of each `search` and `extract` row. Their optional fields are integer `max_age_seconds` (at least 600), numeric `timeout_seconds` and boolean `disable_cache_fallback`. The gateway omits each policy unless supplied. Extract always requests full content internally. Set `api_key_env` in each credential. See [provider options](#provider-options) for a nested override.
+Parallel accepts Search `mode` values `turbo`, `fast`, `basic` or `advanced` in `extra_body`. Omitting `mode` leaves Parallel to choose `advanced`, which can cost more than the v0.22.0 sample’s `turbo`. The service chooses the result count unless you set `advanced_settings.max_results`. Results beyond ten can add charges. Search and Extract accept separate `advanced_settings.fetch_policy` objects in the `extra_body` of each `search` and `extract` row. Their optional fields are integer `max_age_seconds` (at least 600), numeric `timeout_seconds` and boolean `disable_cache_fallback`. The gateway omits each policy unless supplied. Extract always requests full content internally. Set `api_key_env` in each credential. See [provider options](#provider-options) for a nested override.
 
 Jina Reader is a credential-free, fetch-only provider, so its configuration must omit `api_key_env`. Each actual Jina Reader request sends `X-No-Cache: true` to refresh Reader-side content. This does not bypass content already prepared by the gateway: a URL with a ready body still short-circuits before provider dispatch, and the gateway exposes no force-refresh option. Use `fetch.order` to give Jina priority when free-first behavior is desired.
 
@@ -614,7 +618,7 @@ The examples start disabled. Set `enabled = true` independently on Nimble `searc
 
 Web Search returns metadata. To retrieve a page body, call `fetch` explicitly. The daemon tries enabled Fetch providers according to `fetch.order`, followed by unlisted enabled providers in declaration order. To use a single Fetch provider, enable Fetch only for that provider. The `--providers` selector applies to Search.
 
-Nimble Search leaves `search_depth` to the service unless you supply it. Its current `standard` depth costs more per successful paid search than v9’s `lite`, even though the gateway returns metadata only.
+Nimble Search leaves `search_depth` to the service unless you supply it. Its current `standard` depth costs more per successful paid search than v0.22.0’s `lite`, even though the gateway returns metadata only.
 
 Valyu's standard Search may retrieve and charge for upstream content even when the gateway discards it. Explicit `response_length` and `max_num_results` settings bound individual requests. Web, Academic and Fetch share one local credential pool. The gateway limits attempts per key. The upstream account can still incur charges across keys.
 
@@ -720,7 +724,7 @@ The gateway keeps Search web-only and reserves `sources` and `scrapeOptions`. It
 | `extra_body.formats` | Nonempty list of unique `"markdown"` and/or `"rawHtml"` strings |
 | `extra_body.parsers` | List of unique `"pdf"` and/or `"image"` strings, possibly empty |
 
-**Check PDF costs before upgrading.** Omission currently enables both PDF text extraction and image OCR upstream. Use `["pdf"]` or `["image"]` for one parser, or `[]` to disable both as in v9. Images may fail without OCR. Firecrawl charges one credit per PDF page with parsing enabled. With parsing off it charges one per file up to 10 MB and one per page above that size. A base64-only PDF cannot supply usable text and can trigger another billable Fetch attempt. Check the [dated supplier terms](docs/provider-rate-limits.md#native-request-options-and-costs) against your plan.
+**Check PDF costs before upgrading.** Omission currently enables both PDF text extraction and image OCR upstream. Use `["pdf"]` or `["image"]` for one parser, or `[]` to disable both as in v0.22.0. Images may fail without OCR. Firecrawl charges one credit per PDF page with parsing enabled. With parsing off it charges one per file up to 10 MB and one per page above that size. A base64-only PDF cannot supply usable text and can trigger another billable Fetch attempt. Check the [dated supplier terms](docs/provider-rate-limits.md#native-request-options-and-costs) against your plan.
 
 #### Doubao, You.com, Keenable, and open-webSearch
 
@@ -922,7 +926,7 @@ If unsupported wrapper formats affect your results, set `enabled = false` on `[[
 
 ## Provider options
 
-Set defaults per operation in TOML. For Search, supply native fields in each invocation’s `extra_body`. For Fetch, supply an alias map in CLI `--options` or MCP `options`. Keep the API’s field names and nesting. Before upgrading, [review omitted settings and restore selected v9 values](#migrating-provider-request-options).
+Set defaults per operation in TOML. For Search, supply native fields in each invocation’s `extra_body`. For Fetch, supply an alias map in CLI `--options` or MCP `options`. Keep the API’s field names and nesting. Before upgrading, [review omitted settings and restore selected v0.22.0 values](#migrating-provider-request-options).
 
 ### Setting defaults
 
@@ -1028,9 +1032,9 @@ Each native object allows 32 levels of objects and arrays, counting its root as 
 
 ### Provider options migration
 
-**Breaking change in v8.0.0.** Move the following 11 settings by hand in `~/.config/agent-search-gateway-cli/config.toml`. The replacement column names the endpoint followed by the field to set on its instance row. Keep your values and the exact casing. Remove each old key or subtable, even on disabled providers. The gateway rejects old locations, including files containing both spellings. Upgrades never rewrite the file.
+**Breaking change in v0.21.0.** Move the following 11 settings by hand in `~/.config/agent-search-gateway-cli/config.toml`. The replacement column names the endpoint followed by the field to set on its instance row. Keep your values and the exact casing. Remove each old key or subtable, even on disabled providers. The gateway rejects old locations, including files containing both spellings. Upgrades never rewrite the file.
 
-| Provider table | Removed path | Replacement path | If omitted in v8 and v9 |
+| Provider table | Removed path | Replacement path | If omitted in v0.21.0 and v0.22.0 |
 |---|---|---|---|
 | `providers.parallel` | `mode` | `search.extra_body.mode` | Send no mode |
 | `providers.parallel` | `search_fetch_policy` | `search.extra_body.advanced_settings.fetch_policy` | Send no Search policy |
@@ -1048,17 +1052,17 @@ Use the replacement column as endpoint and field names. For example, put `extra_
 
 ## Migrating provider request options
 
-**Breaking change in v10.0.0.** The gateway now sends an optional Web, academic or open-access (OA) field only if you supply it. Review omitted settings before upgrading. A provider may return a different number of results, change how it retrieves content or charge more.
+**Breaking change in v0.23.0.** The gateway now sends an optional Web, academic or open-access (OA) field only if you supply it. Review omitted settings before upgrading. A provider may return a different number of results, change how it retrieves content or charge more.
 
 | Starting point | What to do |
 |---|---|
-| Existing file with omitted fields | Pin any v9 values you depend on. For example, a plain Brave search for `graph` now sends only `q=graph`. |
-| Existing file with explicit values | Keep the values you want, including any copied from the v9 sample. An existing engine list alone no longer adds a limit. Upgrades never rewrite your file. |
+| Existing file with omitted fields | Pin any v0.22.0 values you depend on. For example, a plain Brave search for `graph` now sends only `q=graph`. |
+| Existing file with explicit values | Keep the values you want, including any copied from the v0.22.0 sample. An existing engine list alone no longer adds a limit. Upgrades never rewrite your file. |
 | Fresh [template](config.example.toml) | Most optional examples are comments. The [dblp identifier](#migrating-dblp-to-v1) is active. Enable only the services and options you need. Enabled Linkup Search requires `extra_body.depth` and enabled alphaXiv `discover_papers` requires `extra_body.difficulty` at startup. |
 
 Start with the configured fields for the operation. Each Web or academic Search entry and each eligible Fetch provider can override its own copy. A field absent from both is omitted upstream. OA uses configuration only. See [merging and protected fields](#choosing-targets-and-merging-fields) and [Fetch reuse](#when-an-override-takes-effect).
 
-### Restore selected v9 values
+### Restore selected v0.22.0 values
 
 Edit `~/.config/agent-search-gateway-cli/config.toml` manually. **Copy only the settings you want.** Merge fields into existing endpoint rows. These standalone fragments deliberately omit `enabled`. Adding duplicate rows can cause a name collision or increase costs.
 
@@ -1187,13 +1191,13 @@ To keep ZenRows adaptive access on every credential, including backups, choose o
 
 A mixed pool can leave a backup without adaptive access. If even one URL supplies `mode`, a shared setting or request override for that key conflicts with it. When using adaptive access, remove `js_render` and `premium_proxy` for that operation from the credential URLs, settings and requests, even when false.
 
-**Rolling back to v9.** Save a copy of your configuration before editing it. The v9 daemon adds `mode=auto` itself and rejects explicit ZenRows mode settings in `extra_body`. Restore the saved file or remove the new mode settings, including any you added to credential URLs. Remove matching request overrides, run `asg doctor` with v9, then restart the matching daemon and clients.
+**Rolling back to v0.22.0.** Save a copy of your configuration before editing it. The v0.22.0 daemon adds `mode=auto` itself and rejects explicit ZenRows mode settings in `extra_body`. Restore the saved file or remove the new mode settings, including any you added to credential URLs. Remove matching request overrides, run `asg doctor` with v0.22.0, then restart the matching daemon and clients.
 
 ### Check costs and restart
 
 Review the [dated supplier defaults and costs](docs/provider-rate-limits.md#native-request-options-and-costs), especially Parallel mode, Nimble depth, Firecrawl PDF parsing and academic page sizes. Local request limits cannot cap spending. Retries, credential changes and Fetch fallback can each add charges, even when the gateway discards a result.
 
-Use matching versions of the CLI, daemon and MCP server. Review your pins, run `asg doctor`, fix any errors and restart the daemon, MCP server and clients. A request override cannot repair invalid configuration. For earlier upgrades, also check the [v8 key moves](#provider-options-migration) and [v9 unified search changes](#unified-search-migration).
+Use matching versions of the CLI, daemon and MCP server. Review your pins, run `asg doctor`, fix any errors and restart the daemon, MCP server and clients. A request override cannot repair invalid configuration. For earlier upgrades, also check the [v0.21.0 key moves](#provider-options-migration) and [v0.22.0 unified search changes](#unified-search-migration).
 
 ## Commands
 
@@ -1270,7 +1274,7 @@ Omitting `providers` runs all eligible instances. With `--include-others`, a req
 
 Remove family prefixes and combine each provider's entries into one array. Use `asg status` to check the exact instance names. Configure another instance for each additional model. CLI, daemon and MCP server must agree on the new protocol.
 
-**Breaking change in v9.0.0.** The old commands, tools, request fields and Search lists are rejected. There is no compatibility mode.
+**Breaking change in v0.22.0.** The old commands, tools, request fields and Search lists are rejected. There is no compatibility mode.
 
 | Previous interface | Replacement |
 |---|---|
@@ -1312,7 +1316,7 @@ enabled = true
 
 ### Fetch LLM configuration migration
 
-If upgrading from a release before v4.0.0, migrate any `global_default_llm` or direct Fetch invocation settings using the examples below.
+If upgrading from a release before v0.13.0, migrate any `global_default_llm` or direct Fetch invocation settings using the examples below.
 
 First [move your custom LLM definitions](#provider-configuration-migration) and retain their ordered credentials. Create an enabled `processing` instance for each distinct **resolved** model and complete set of options. Copy the full values after any historical inheritance. Each pool entry now contains only `provider` and `instance`. Fields are never inherited from another instance.
 
@@ -1545,7 +1549,7 @@ before that process deadline begins. Additional calls and any subsequent OA
 enrichment are separate work, so total workflow duration can exceed a single
 process budget. Provider HTTP timeouts and retry policies also remain in effect.
 
-Version 2.0 removed the 600-second CLI response deadline for non-Agent requests.
+Version 0.8.0 removed the 600-second CLI response deadline for non-Agent requests.
 All business CLI commands now wait for the daemon without a default deadline.
 If your automation needs a time limit, set one in the caller or job runner.
 An unresponsive but connected daemon can leave a client waiting until interrupted
@@ -1934,7 +1938,7 @@ Security tooling for this project is provided by [Snyk](https://snyk.io/).
 
 ## Releases
 
-The project follows Semantic Versioning for tagged releases and records user-visible changes in [CHANGELOG.md](CHANGELOG.md). GitHub Release `v0.1.0` was the initial public release. CI builds and attests tagged releases and publishes the same distributions to GitHub Releases and PyPI. Maintainers should follow [RELEASING.md](RELEASING.md).
+During [0.x development](docs/public-interface.md#versioning), features and breaking changes increment the minor version. Fixes increment the patch version. The project records user-visible changes in [CHANGELOG.md](CHANGELOG.md). GitHub Release `v0.1.0` was the initial public release. CI builds and attests tagged releases and publishes the same distributions to GitHub Releases and PyPI. Maintainers should follow [RELEASING.md](RELEASING.md).
 
 ## License
 

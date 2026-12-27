@@ -2,76 +2,76 @@
 
 All notable changes to this project are documented in this file.
 
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Starting with 1.0.0, breaking changes to documented public interfaces require a major release.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). During 0.x, use a minor release for features and breaking changes and a patch release for fixes.
 
-The first public release is `v0.1.0`.
+The first public release is `v0.1.0`. The [historical mapping](docs/designs/architectures/20261227-release-history-migration.md#11-版本对照和清理边界) covers 31 versions through `12.0.0 → 0.28.0`. These entries keep their original dates. Links to the original commits show the configuration and commands used at the time. Check [GitHub Releases](https://github.com/Dingxingdi/agent-search-gateway/releases) for actual reissue dates and verify availability on [PyPI](https://pypi.org/project/agent-search-gateway/#history) before installing.
 
 ## [Unreleased]
 
-## [12.0.0] - 2026-12-25
+## [0.28.0] - 2026-12-25
 
 ### Changed
 
-- **Breaking change.** [Migrate provider configuration and clients together](README.md#provider-configuration-migration). Native endpoint arrays and named LLM and Agent instances replace interface tables. Search selects an `instance` instead of accepting `interface` or `model` overrides. Questions retain their original whitespace. Explicit entries can avoid additional paid calls.
+- **Breaking change.** [Migrate provider configuration and clients together](https://github.com/Dingxingdi/agent-search-gateway/blob/19d01878b82f01f9b7b0af30f4222c50a4719970/README.md#provider-configuration-migration). Native endpoint arrays and named LLM and Agent instances replace interface tables. Search selects an `instance` instead of accepting `interface` or `model` overrides. Questions retain their original whitespace. Explicit entries can avoid additional paid calls.
 - Fetch order, options and processing pools now refer to instances. Status exposes enabled public instances, including configured model names. Review aliases and models before granting access. The daemon does not rewrite existing configuration.
 
-## [11.2.0] - 2026-12-24
+## [0.27.0] - 2026-12-24
 
 ### Added
 
-- Both MCP transports now offer [`status()`](docs/public-interface.md#mcp-server) for the daemon's enabled public interfaces. Restart the upgraded MCP server and refresh the tool list once. Later daemon restarts need only a new status call.
+- Both MCP transports now offer [`status()`](https://github.com/Dingxingdi/agent-search-gateway/blob/c2816c43c52850c43a48d93569d34ab3aa38071c/docs/public-interface.md#mcp-server) for the daemon's enabled public interfaces. Restart the upgraded MCP server and refresh the tool list once. Later daemon restarts need only a new status call.
 
 ### Changed
 
-- [`asg status` and `agent-search-gateway status`](README.md#gateway-status) retain the first line and exit codes and now print the provider list or its availability after a successful connection. Update whole-output checks for multiple lines and use non-sensitive aliases visible to trusted callers.
-- [dblp publication search](README.md#migrating-dblp-to-v1) defaults to the v1 API. Existing installations keep explicit endpoints. Edit the URL, choose the identified or anonymous limits and restart the daemon. Paper record links stay unchanged.
-- [Decodo Search](README.md#zenrows-and-decodo) combines distinct outline snippets on updated responses. Legacy results still use the description. Longer snippets can increase downstream token use. The optional Search limit and main-content Fetch examples leave default requests unchanged.
+- [`asg status` and `agent-search-gateway status`](https://github.com/Dingxingdi/agent-search-gateway/blob/c2816c43c52850c43a48d93569d34ab3aa38071c/README.md#gateway-status) retain the first line and exit codes and now print the provider list or its availability after a successful connection. Update whole-output checks for multiple lines and use non-sensitive aliases visible to trusted callers.
+- [dblp publication search](https://github.com/Dingxingdi/agent-search-gateway/blob/c2816c43c52850c43a48d93569d34ab3aa38071c/README.md#migrating-dblp-to-v1) defaults to the v1 API. Existing installations keep explicit endpoints. Edit the URL, choose the identified or anonymous limits and restart the daemon. Paper record links stay unchanged.
+- [Decodo Search](https://github.com/Dingxingdi/agent-search-gateway/blob/c2816c43c52850c43a48d93569d34ab3aa38071c/README.md#zenrows-and-decodo) combines distinct outline snippets on updated responses. Legacy results still use the description. Longer snippets can increase downstream token use. The optional Search limit and main-content Fetch examples leave default requests unchanged.
 
-## [11.1.0] - 2026-12-23
+## [0.26.0] - 2026-12-23
 
 ### Added
 
-- Try [DeepSeek Search and Fetch through Vercel AI Gateway](README.md#deepseek-search-and-fetch) by changing a credential’s endpoint and key reference. Native DeepSeek remains the default.
+- Try [DeepSeek Search and Fetch through Vercel AI Gateway](https://github.com/Dingxingdi/agent-search-gateway/blob/d71f1c2e8f1e04312fce4a738e4a85db07aaeac5/README.md#deepseek-search-and-fetch) by changing a credential’s endpoint and key reference. Native DeepSeek remains the default.
 
-## [11.0.0] - 2026-12-22
+## [0.25.0] - 2026-12-22
 
 ### Changed
 
-- **Breaking change.** [Migrate existing provider tables and Search selectors](README.md#provider-configuration-migration). One `providers` table now holds all interfaces for each name. Omitting `interface` can add paid Search calls. One daemon shares HTTP limits and 429 cooldowns by actual key value, including across provider names. Anonymous services share by name, and open-webSearch shares by instance URL.
+- **Breaking change.** [Migrate existing provider tables and Search selectors](https://github.com/Dingxingdi/agent-search-gateway/blob/0382b698d5811ade61bd57ef7bd5fe571abb638c/README.md#provider-configuration-migration). One `providers` table now holds all interfaces for each name. Omitting `interface` can add paid Search calls. One daemon shares HTTP limits and 429 cooldowns by actual key value, including across provider names. Anonymous services share by name, and open-webSearch shares by instance URL.
 
 ### Added
 
 - Opt in to Academic Search and generated Fetch for custom LLMs and Antigravity. Generated Fetch adds a body source before the existing post-processing stages.
 
-## [10.1.0] - 2026-12-19
+## [0.24.0] - 2026-12-19
 
 ### Added
 
-- Opt in to [alphaXiv paper search and full-text Fetch](README.md#alphaxiv-paper-search-and-fetch) or [Epochal Live Web Search and Fetch](README.md#epochal-live-search-and-fetch). Both are disabled in the example. Existing configurations need no changes.
+- Opt in to [alphaXiv paper search and full-text Fetch](https://github.com/Dingxingdi/agent-search-gateway/blob/485c8664699a3ed80475c63848c950d56a3c4c7a/README.md#alphaxiv-paper-search-and-fetch) or [Epochal Live Web Search and Fetch](https://github.com/Dingxingdi/agent-search-gateway/blob/485c8664699a3ed80475c63848c950d56a3c4c7a/README.md#epochal-live-search-and-fetch). Both are disabled in the example. Existing configurations need no changes.
 
-## [10.0.0] - 2026-12-19
-
-### Changed
-
-- **Breaking change.** Omitted provider options now leave result sizes, access modes and parsing to suppliers. Costs can increase. [Review and pin the v9 request values you need](README.md#migrating-provider-request-options), run `asg doctor` and restart the matching daemon, MCP server and clients.
-
-## [9.0.0] - 2026-12-17
+## [0.23.0] - 2026-12-19
 
 ### Changed
 
-- **Breaking interface change (#149).** Upgrade the CLI, daemon and MCP server together. Use `search` in place of the four search commands and `fetch` in place of `url-fetch`. Unfiltered searches can reach more sources and increase costs. Use `--providers` to limit calls or `include_others` to retain eligible defaults. Read the `type` field on every row in `search-<request_id>.jsonl`. Replace `search_llm` and `search_agent` lists with one Search default per alias, preserve `fetch_llm` and configure Linkup depth. Follow the [unified search migration](README.md#unified-search-migration) before restarting matching clients and daemon.
+- **Breaking change.** Omitted provider options now leave result sizes, access modes and parsing to suppliers. Costs can increase. [Review and pin the v0.22.0 request values you need](https://github.com/Dingxingdi/agent-search-gateway/blob/a630a16e9be01e4a7bf9555f03fec8d9165b825a/README.md#migrating-provider-request-options), run `asg doctor` and restart the matching daemon, MCP server and clients.
 
-## [8.0.0] - 2026-12-16
+## [0.22.0] - 2026-12-17
 
 ### Changed
 
-- **Breaking configuration change (#131).** Move 11 Parallel, Firecrawl, open-webSearch and arXiv settings to operation-specific `extra_body` tables. Old locations fail even on disabled providers. Follow the [migration table](README.md#provider-options-migration), run `asg doctor` and restart with matching versions. Use the v8.0.0 [configuration template](https://github.com/Dingxingdi/agent-search-gateway/blob/v8.0.0/config.example.toml) for new installations.
+- **Breaking interface change (#149).** Upgrade the CLI, daemon and MCP server together. Use `search` in place of the four search commands and `fetch` in place of `url-fetch`. Unfiltered searches can reach more sources and increase costs. Use `--providers` to limit calls or `include_others` to retain eligible defaults. Read the `type` field on every row in `search-<request_id>.jsonl`. Replace `search_llm` and `search_agent` lists with one Search default per alias, preserve `fetch_llm` and configure Linkup depth. Follow the [unified search migration](https://github.com/Dingxingdi/agent-search-gateway/blob/877ccce425d7f61ee2383a4d27b8e2d221415680/README.md#unified-search-migration) before restarting matching clients and daemon.
+
+## [0.21.0] - 2026-12-16
+
+### Changed
+
+- **Breaking configuration change (#131).** Move 11 Parallel, Firecrawl, open-webSearch and arXiv settings to operation-specific `extra_body` tables. Old locations fail even on disabled providers. Follow the [migration table](https://github.com/Dingxingdi/agent-search-gateway/blob/6fae8bd258fe3b0691f16e299c82c1c1f4b5c553/README.md#provider-options-migration), run `asg doctor` and restart with matching versions. For a new v0.21.0 installation, use the template from its verified release.
 
 ### Added
 
-- Set native provider defaults in TOML and override them with CLI `--options` or MCP `options` for keyword, paper and LLM search and URL fetch. Overrides preserve provider selection and cache reuse. See [provider options](README.md#provider-options).
+- Set native provider defaults in TOML and override them with CLI `--options` or MCP `options` for keyword, paper and LLM search and URL fetch. Overrides preserve provider selection and cache reuse. See [provider options](https://github.com/Dingxingdi/agent-search-gateway/blob/6fae8bd258fe3b0691f16e299c82c1c1f4b5c553/README.md#provider-options).
 
-## [7.2.0] - 2026-12-15
+## [0.20.0] - 2026-12-15
 
 ### Added
 
@@ -83,13 +83,13 @@ The first public release is `v0.1.0`.
 - Reuse positive and negative DOI resolutions in a shared 10,000-entry daemon-lifetime LRU cache and enrich distinct incomplete DOIs concurrently. Cached results refresh on eviction or daemon restart; there is no TTL (#51).
 - Update the Bright Data example API origin to `https://ub.api.brightdata.com`. Existing installations must update the configured credential's `api_url` and restart the daemon to migrate.
 
-## [7.1.0] - 2026-12-14
+## [0.19.0] - 2026-12-14
 
 ### Added
 
 - Add opt-in DeepSeek keyword search and Markdown URL fetch through its official standalone APIs, with independent Search/Fetch enable flags and existing credential pooling.
 
-## [7.0.0] - 2026-12-13
+## [0.18.0] - 2026-12-13
 
 ### Added
 
@@ -99,13 +99,13 @@ The first public release is `v0.1.0`.
 
 - **Breaking change to `doctor`.** Remove its Gateway socket status line; use `status` separately for Gateway liveness. Preserve configuration/environment validation, directory writability/creatability probes and conditional per-member open-webSearch health checks. Stale or invalid Gateway socket entries no longer fail doctor when the parent directory is valid (#40).
 
-## [6.0.1] - 2026-12-11
+## [0.17.1] - 2026-12-11
 
 ### Changed
 
 - Rename the internal shared HTTP executor from `HttpJsonExecutor` to `HttpExecutor` to reflect its existing JSON and text support, preserving public interfaces and request behavior (#136).
 
-## [6.0.0] - 2026-12-11
+## [0.17.0] - 2026-12-11
 
 ### Added
 
@@ -116,44 +116,44 @@ The first public release is `v0.1.0`.
 - ZenRows Fetch uses adaptive mode with native Markdown output.
 - **Breaking Decodo provider migration.** Search and Fetch now use the Web Data API at `https://data.decodo.com` with Bearer authentication. Existing configurations must use the new origin and a Web Data API key; legacy endpoints and Basic tokens are no longer supported.
 
-## [5.1.0] - 2026-12-08
+## [0.16.0] - 2026-12-08
 
 ### Added
 
 - Apify’s official Web Search and Web Fetch Actors can be enabled independently for keyword search and Markdown URL fetch.
 
-## [5.0.0] - 2026-12-06
+## [0.15.0] - 2026-12-06
 
 ### Changed
 
 - **Breaking change to URL Fetch.** CLI `url-fetch` and MCP `url_fetch` now accept valid HTTP(S) URLs without prior Search, including after a daemon restart. A request that previously returned `url_not_admitted` can now contact configured providers and consume Fetch and LLM quota. Clients that require prior Search must check the URL against their search results before calling Fetch.
 
-## [4.1.0] - 2026-12-05
+## [0.14.0] - 2026-12-05
 
 ### Added
 
 - Search and all four Fetch stages can use OpenAI Responses, Anthropic Messages and Gemini Interactions alongside Chat Completions. Each invocation selects its model and native options, including optional provider-hosted search tools. Anthropic Messages requires an explicit positive `max_tokens`.
 
-## [4.0.0] - 2026-12-04
+## [0.13.0] - 2026-12-04
 
 ### Changed
 
-- **Breaking LLM configuration change.** Remove `global_default_llm` and direct Fetch invocation fields. Fetch now uses ordered public and per-stage `providers` arrays with independent `round_robin`/`fill_first` strategies, readiness-based stage priority and invocation failover after existing credential retries/fallback. Each LLM Fetch/Search invocation requires explicit provider/model; optional extra_body defaults to an empty table without inheritance or merging. Existing LLM provider/credential definitions and Search fan-out remain unchanged. Follow the [Fetch LLM configuration migration guide](README.md#fetch-llm-configuration-migration) to choose a real public fallback or preserve four fixed stage invocations without one. Old and mixed schemas are rejected; user configuration is never rewritten automatically.
+- **Breaking LLM configuration change.** Remove `global_default_llm` and direct Fetch invocation fields. Fetch now uses ordered public and per-stage `providers` arrays with independent `round_robin`/`fill_first` strategies, readiness-based stage priority and invocation failover after existing credential retries/fallback. Each LLM Fetch/Search invocation requires explicit provider/model; optional extra_body defaults to an empty table without inheritance or merging. Existing LLM provider/credential definitions and Search fan-out remain unchanged. Follow the [Fetch LLM configuration migration guide](https://github.com/Dingxingdi/agent-search-gateway/blob/909a797178cc12af4a4c6dd1fa1012db5e715984/README.md#fetch-llm-configuration-migration) to choose a real public fallback or preserve four fixed stage invocations without one. Old and mixed schemas are rejected; user configuration is never rewritten automatically.
 
-## [3.3.0] - 2026-11-29
+## [0.12.0] - 2026-11-29
 
 ### Added
 
 - Nimble, Context.dev and Valyu support opt-in keyword search and URL fetch. Academic Valyu can be enabled separately for paper search.
 - The package installs `asg` as a short name for the `agent-search-gateway` CLI.
 
-## [3.2.0] - 2026-11-28
+## [0.11.0] - 2026-11-28
 
 ### Added
 
 - Added the opt-in LangSearch REST provider for keyword searches. It returns links, titles and snippets.
 
-## [3.1.0] - 2026-11-27
+## [0.10.0] - 2026-11-27
 
 ### Added
 
@@ -163,7 +163,7 @@ The first public release is `v0.1.0`.
 
 - Include the optional MCP dependencies in release verification and documentation builds.
 
-## [3.0.0] - 2026-11-26
+## [0.9.0] - 2026-11-26
 
 ### Changed
 
@@ -179,7 +179,7 @@ The first public release is `v0.1.0`.
 - Discard natural search body fields that cannot be encoded as UTF-8 while preserving usable metadata and any valid body field from the same result, so later Fetch can proceed.
 - Return `LLM_STAGE_FAILED` consistently when an LLM credential's rate wait times out, including during physical HTTP retries.
 
-## [2.0.0] - 2026-11-24
+## [0.8.0] - 2026-11-24
 
 ### Changed
 
@@ -188,7 +188,7 @@ The first public release is `v0.1.0`.
 - arXiv queries combine title/abstract fields with OR and terms with AND, preserve quoted phrases, and support bounded result and sorting options. Unrepresentable literal queries fail only that provider without rewriting the user's meaning.
 - HTTP Web, academic, OA and LLM providers support per-provider `use_proxy`, defaulting to environment proxies; direct mode retains TLS verification and configured CA sources. The Zhihu example uses direct mode.
 
-## [1.2.0] - 2026-11-24
+## [0.7.0] - 2026-11-24
 
 ### Added
 
@@ -199,13 +199,13 @@ The first public release is `v0.1.0`.
 
 - Clarify Zhihu rate limits. Zhihu has no published uniform fixed QPS, so the gateway leaves the request window and minimum interval unset by default.
 
-## [1.1.0] - 2026-11-24
+## [0.6.0] - 2026-11-24
 
 ### Added
 
 - Use [You.com's keyless free MCP Search and Extract endpoint](docs/youcom-free-mcp.md) through the existing `youcom` provider by replacing its configuration table and omitting `api_key_env`. The default keyed REST configuration remains available; free MCP failures follow existing provider fallback behavior without switching to paid You.com REST.
 
-## [1.0.0] - 2026-11-20
+## [0.5.0] - 2026-11-20
 
 ### Added
 
@@ -216,7 +216,7 @@ The first public release is `v0.1.0`.
 
 - **Breaking configuration change for enabled OpenAlex.** Add `api_key_env` to the existing table, set it to the name of a daemon environment variable such as `OPENALEX_API_KEY`, supply the credential, and restart. To skip OpenAlex, disable it. The gateway sends Bearer credentials with no anonymous fallback. Contact email remains optional.
 - Log records include UTC timestamps with milliseconds. Opt-in DEBUG tracing adds one bounded, redacted request/response preview per HTTP send or Agent spawn attempt, including retries and failed calls. Previews can contain private text. Ordinary runs emit no body previews.
-- Apply semantic-versioning compatibility guarantees to the documented public interfaces from 1.0.0. Internal Python modules and the local socket protocol remain implementation details.
+- The original 1.0.0 release introduced a compatibility commitment for documented public interfaces. See the [current 0.x policy](docs/public-interface.md#versioning) for subsequent changes. Internal Python modules and the local socket protocol remain implementation details.
 
 ### Security
 

@@ -1,10 +1,10 @@
 # Public interface and compatibility policy
 
-`agent-search-gateway` retains its alpha development status. Starting with `1.0.0`, the project commits to compatibility for its documented user-facing interfaces.
+`agent-search-gateway` is in alpha. During 0.x development, a [minor version](#versioning) can change a documented interface. Check the release notes before upgrading.
 
 ## Supported user-facing interfaces
 
-This policy covers v12.0.0, which introduces named provider instances. For earlier releases, see the [v11.2.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.2.0/docs/public-interface.md), [v11.1.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.1.0/docs/public-interface.md), [v11.0.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.0.0/docs/public-interface.md), [v10.1.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v10.1.0/docs/public-interface.md), or [v9.0.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/v9.0.0/docs/public-interface.md).
+Named provider instances first appeared in v0.28.0. These links use the [historical mapping](designs/architectures/20261227-release-history-migration.md#11-版本对照和清理边界) and open the original source policies under their old numbers. See the [v0.27.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/c2816c43c52850c43a48d93569d34ab3aa38071c/docs/public-interface.md), [v0.26.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/d71f1c2e8f1e04312fce4a738e4a85db07aaeac5/docs/public-interface.md), [v0.25.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/0382b698d5811ade61bd57ef7bd5fe571abb638c/docs/public-interface.md), [v0.24.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/485c8664699a3ed80475c63848c950d56a3c4c7a/docs/public-interface.md), or [v0.22.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/877ccce425d7f61ee2383a4d27b8e2d221415680/docs/public-interface.md).
 
 - the `agent-search-gateway` executable and the commands documented in the README and `--help` output;
 - the optional `agent-search-gateway-mcp` command, documented tool arguments and MCP text/error contracts;
@@ -37,7 +37,7 @@ The gateway follows provider declaration order and then request array order. JSO
 
 Enabled Linkup `search` requires `extra_body.depth` (for example `"standard"`). Enabled alphaXiv `discover_papers` requires `extra_body.difficulty`. Each enabled LLM instance needs a nonblank `model` and accepts protocol-specific `extra_body`. Antigravity accepts an optional configured model and no native options. Request-level `interface` and `model` selectors are rejected. Add a separate instance and restart to offer another model.
 
-**Breaking migration in v9.0.0.** The previous family-specific CLI and MCP operations, old Fetch names, `query`, `prompt`, `scope`, flat Search `provider` and `model`, Search `options` and the `search_llm` and `search_agent` tables are rejected. See [all replacements and deployment steps](../README.md#unified-search-migration).
+**Breaking migration in v0.22.0.** The previous family-specific CLI and MCP operations, old Fetch names, `query`, `prompt`, `scope`, flat Search `provider` and `model`, Search `options` and the `search_llm` and `search_agent` tables are rejected. See [all replacements and deployment steps](../README.md#unified-search-migration).
 
 Search waits for every scheduled invocation. One successful batch, even an empty one, suffices. Search publishes one `search-<request_id>.jsonl` file. An empty success is a zero-byte file. Every row has a `type`. Native and generated Web calls produce `web` rows containing only `type`, `url` and `abstract`. A generated record does not establish that retrieval occurred. Native and generated academic results supply `paper` rows, aggregated together after discovery and emitted last. Suppress a Web row only for a duplicate normalized Web URL or an exact normalized paper landing URL match. Keep admitted body candidates for Fetch, including those from suppressed rows. See [exact row examples](../README.md#fetch-and-results).
 
@@ -276,9 +276,9 @@ Unknown tools and schema violations (including extra fields and wrong types) pro
 
 ### Provider options
 
-**Breaking request change in v10.0.0.** Optional Web, academic and OA fields absent from configuration and the call are omitted upstream. Review [how to restore v9 requests](../README.md#migrating-provider-request-options) and [supplier defaults and costs](provider-rate-limits.md#native-request-options-and-costs). Upgrades preserve explicit values and never rewrite the installed file.
+**Breaking request change in v0.23.0.** Optional Web, academic and OA fields absent from configuration and the call are omitted upstream. Review [how to restore v0.22.0 requests](../README.md#migrating-provider-request-options) and [supplier defaults and costs](provider-rate-limits.md#native-request-options-and-costs). Upgrades preserve explicit values and never rewrite the installed file.
 
-**Breaking TOML change in v8.0.0.** Use the documentation and sample for your installed version. Migrate the [11 removed settings](../README.md#provider-options-migration) in Parallel, Firecrawl, open-webSearch and arXiv by hand, including disabled providers. Use matching versions of the CLI, daemon, MCP server and sample. Run `asg doctor` after editing and restart the daemon and MCP server.
+**Breaking TOML change in v0.21.0.** Use the documentation and sample for your installed version. Migrate the [11 removed settings](../README.md#provider-options-migration) in Parallel, Firecrawl, open-webSearch and arXiv by hand, including disabled providers. Use matching versions of the CLI, daemon, MCP server and sample. Run `asg doctor` after editing and restart the daemon and MCP server.
 
 Use an entry’s `extra_body` for native Search fields. Fetch accepts a single CLI `--options` JSON object or MCP `options` object. See the [runnable examples](../README.md#provider-options).
 
@@ -515,7 +515,7 @@ These endpoints accept synchronous, single-turn calls and return terminal text t
 
 ### Fetch LLM pools and Search invocations
 
-**v4.0.0 introduces a breaking configuration change.** Fetch
+**v0.13.0 introduces a breaking configuration change.** Fetch
 uses ordered `fetch_llm.providers` and `fetch_llm.<stage>.providers` arrays, for
 `judge`, `safety`, `content_clean` and `focus_summary`. Each entry refers to a custom LLM in `providers` and shares its ordered credential pool.
 Each pool entry contains only `provider` and `instance`. It must point to an enabled LLM `processing` instance. Bind its model and optional `extra_body` there. All settings and credential references are validated at startup.
@@ -584,7 +584,7 @@ longer than one process budget; there is no fixed Gateway deadline for the whole
 Agent workflow.
 
 Both business CLI commands (`search` and `fetch`) wait for the daemon response without a default
-deadline. Version 2.0 removed the 600-second default for non-Agent CLI requests.
+deadline. Version 0.8.0 removed the 600-second default for non-Agent CLI requests.
 Automation that relied on that limit must set a deadline in its caller or job runner.
 Interrupting or disconnecting the CLI ends the client wait. The daemon can continue
 the request and write results.
@@ -742,11 +742,9 @@ Consumers can automate the gateway through its CLI or the documented MCP tools.
 
 ## Versioning
 
-Tagged releases follow Semantic Versioning for the supported public interfaces.
+During 0.x development, features and breaking changes increment the minor version. Reset the patch number to zero for each new minor version. Backward-compatible fixes increment the patch version. Call out every breaking change in the release notes and include migration steps.
 
-- Patch releases contain backward-compatible fixes.
-- Minor releases add backward-compatible functionality.
-- Breaking changes require a major release and must be called out in its release notes.
+The [historical mapping](designs/architectures/20261227-release-history-migration.md#11-版本对照和清理边界) preserves the behavior of each original release. A future stable 1.0.0 requires a separate decision.
 
 Security fixes may remove unsafe behavior without a full deprecation cycle.
 

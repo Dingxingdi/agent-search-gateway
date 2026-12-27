@@ -853,7 +853,7 @@ def test_alphaxiv_and_epochal_quota_and_usage_guidance() -> None:
         ):
             assert term in guide, (path, term)
     changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    added = changelog.partition("## [10.1.0]")[2].split("\n## ")[0]
+    added = changelog.partition("## [0.24.0]")[2].split("\n## ")[0]
     assert "alphaXiv" in added and "Epochal" in added and "disabled" in added
 
 
@@ -1541,7 +1541,7 @@ def test_readme_documents_request_scoped_instance_selection() -> None:
 def test_request_selectors_are_documented_in_public_policy_and_changelog() -> None:
     public = (_ROOT / "docs/public-interface.md").read_text(encoding="utf-8")
     changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    release = changelog.split("## [9.0.0]", 1)[1].split("\n## ", 1)[0]
+    release = changelog.split("## [0.22.0]", 1)[1].split("\n## ", 1)[0]
     assert "breaking" in release.lower()
     for term in ("--providers", "include_others", "search_llm", "search_agent", "fetch_llm"):
         assert term in public and term in release
@@ -1740,7 +1740,7 @@ def _check_provider_option_migration(readme: str) -> None:
         ("providers.arxiv", "sort_order", "query.extra_body.sortOrder"),
     ]
     changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    release = changelog.split("## [8.0.0]", 1)[1].split("\n## ", 1)[0]
+    release = changelog.split("## [0.21.0]", 1)[1].split("\n## ", 1)[0]
     assert "breaking" in release.lower() and "README.md#provider-options-migration" in release
 
 

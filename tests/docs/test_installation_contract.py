@@ -60,7 +60,7 @@ def test_site_and_release_guides_link_to_tested_installation() -> None:
     assert "git clone --branch v12.0.0 " in site
     assert "/blob/v12.0.0/README.md" in site
     assert "/blob/v12.0.0/config.example.toml" in site
-    assert site.index("The v11.2.0 CLI rejects this syntax") < site.index("&quot;deep&quot;")
+    assert site.index("The v0.27.0 CLI rejects this syntax") < site.index("&quot;deep&quot;")
     assert "agent-search-gateway#version-matched-configuration" in site
     assert "agent-search-gateway#installation" in site
     for path in ("README.md", "docs/site/index.html"):
@@ -73,6 +73,89 @@ def test_site_and_release_guides_link_to_tested_installation() -> None:
     assert "../../RELEASING.md#after-publishing" in settings
 
 
+def test_zero_series_release_surfaces_share_the_mapping() -> None:
+    spec = "docs/designs/architectures/20261227-release-history-migration.md"
+    table = (_ROOT / spec).read_text(encoding="utf-8")
+    rows = re.findall(r"^\| `v([\d.]+)` \| `v([\d.]+)` \| `([a-f0-9]{40})`", table, re.M)
+    mapped = {old: target for old, target, _ in rows}
+    assert len(mapped) == 31 and mapped["12.0.0"] == "0.28.0"
+    changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert changelog.count("## [Unreleased]") == 1
+    headings = re.findall(r"^## \[([\d.]+)\] - \d{4}-\d{2}-\d{2}$", changelog, re.MULTILINE)
+    assert headings[-31:] == [target for _, target, _ in reversed(rows)]
+    assert "## [0.28.0] - 2026-12-25" in changelog
+    migrations = {
+        "8.0.0": "provider-options-migration",
+        "9.0.0": "unified-search-migration",
+        "10.0.0": "migrating-provider-request-options",
+        "11.0.0": "provider-configuration-migration",
+        "12.0.0": "provider-configuration-migration",
+    }
+    for old, target, commit in rows:
+        if old in migrations:
+            note = changelog.partition(f"## [{target}]")[2].split("\n## ", 1)[0]
+            assert f"/blob/{commit}/README.md#{migrations[old]}" in note
+    assert "12.0.0 → 0.28.0" in changelog and spec in changelog
+    assert "original dates" in changelog and "reissue" in changelog
+
+    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    site = (_ROOT / "docs/site/index.html").read_text(encoding="utf-8")
+    policy = (_ROOT / "docs/public-interface.md").read_text(encoding="utf-8")
+    for document in (readme, site):
+        assert "12.0.0 → 0.28.0" in document and spec in document
+        assert "github.com/Dingxingdi/agent-search-gateway/releases" in document
+        assert "pypi.org/project/agent-search-gateway/" in document
+    for document in (readme, site, policy):
+        for old in ("8.0.0", "9.0.0", "10.0.0", "11.2.0", "12.0.0"):
+            assert f"v{mapped[old]}" in document
+        for old in ("8.0.0", "9.0.0", "10.1.0", "11.2.0"):
+            assert f"/blob/v{old}/" not in document
+    upgrade = _section(readme, "### Upgrade or uninstall")
+    assert "higher" in upgrade and "configuration" in upgrade
+    for extra in ("", "[mcp]"):
+        assert f"uv tool install --force 'agent-search-gateway{extra}==" in upgrade
+    assert f"Provider options require v{mapped['8.0.0']}" in readme
+    assert f"v{mapped['10.1.0']}" in readme and f"v{mapped['10.1.0']}" in policy
+
+    versions = _section(policy, "## Versioning")
+    releasing = (_ROOT / "RELEASING.md").read_text(encoding="utf-8")
+    for document in (versions, releasing):
+        assert "0.x" in document and "features and breaking changes" in document
+        assert "minor version" in document and "patch version" in document
+        assert "require a major release" not in document and "use a major version" not in document
+    assert "Do not force-move or reuse a published release tag" in releasing
+    assert "docs/maintainers/20261227-release-and-instance-rollout.md" in releasing
+    assert "final.json" in releasing and "release:<CONTROL_SHA>" in releasing
+
+
+def test_migration_runbook_registers_evidence_before_each_check() -> None:
+    runbook = (_ROOT / "docs/maintainers/20261227-release-and-instance-rollout.md").read_text(
+        encoding="utf-8"
+    )
+    steps = [
+        'restore-check --root "$D" --drill',
+        "$M/history.json",
+        "$M/history/$TAG/checkout",
+        'history-check --root "$M" --tag "$TAG"',
+        "$M/target/$TAG/publication.json",
+        'accept --root "$M" --tag "$TAG"',
+        "`gate.json`",
+        'gate --root "$M"',
+        "issue_tags(",
+        "review_recovery(",
+        'pypi-review --root "$M" --version "$VERSION"',
+        "--owner-status absent",
+        'final --root "$M"',
+        "$M/final.json",
+        "$M/release-review.json",
+        'release --root "$M"',
+        "$M/release.json",
+    ]
+    for step in steps:
+        _, found, runbook = runbook.partition(step)
+        assert found, f"Missing or out-of-order migration step: {step}"
+
+
 def test_site_options_example_builds_a_canonical_request() -> None:
     import html
     import shlex
@@ -82,7 +165,7 @@ def test_site_options_example_builds_a_canonical_request() -> None:
 
     site = (_ROOT / "docs/site/index.html").read_text(encoding="utf-8")
     section = site.split('<section id="provider-options">', 1)[1].split("</section>", 1)[0]
-    assert "v10.0.0" in section and "unreleased" not in section.lower()
+    assert "v0.23.0" in section and "unreleased" not in section.lower()
     assert "README.md#unified-search-migration" in section
     assert "asg doctor" in section and "11 settings" in section
     heading = "Provider options migration"
@@ -488,7 +571,7 @@ def test_diagnostics_document_migration_from_doctor_socket_output(path: str) -> 
 
 def test_changelog_records_status_and_breaking_doctor_migration() -> None:
     changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    release = changelog.partition("## [7.0.0]")[2].partition("\n## ")[0]
+    release = changelog.partition("## [0.18.0]")[2].partition("\n## ")[0]
     added = _prose(release, "### Added")
     changed = _prose(release, "### Changed")
 
