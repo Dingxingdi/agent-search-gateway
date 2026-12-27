@@ -247,6 +247,48 @@ async def test_mixed_probe_cannot_substitute_a_sibling_path(
         await mixed.run_probe(mixed_env, "openai", transport=httpx.MockTransport(reject))
 
 
+async def test_mixed_probe_rejects_error_beside_valid_chat_choices(
+    mixed_env: dict[str, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        payload = llm_text_response(request, "PRIVATE_REPLY").json()
+        payload["error"] = (
+            {"message": "PRIVATE_ERROR"} if request.url.path == "/v1/chat/completions" else None
+        )
+        return httpx.Response(200, json=payload)
+
+    with pytest.raises(ValueError, match="missing successful"):
+        await mixed.run_probe(mixed_env, "openai", transport=httpx.MockTransport(respond))
+    assert capsys.readouterr().out.splitlines() == [
+        "member=1 path=responses status=200 shape=output attempt=1 parsed=True",
+        "member=1 path=chat_completions status=200 shape=choices attempt=1 parsed=False",
+    ]
+
+
+async def test_mixed_probe_accepts_a_clean_credential_retry(
+    mixed_env: dict[str, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = Path(mixed_env["ASG_LIVE_MIXED_CONFIG"])
+    source = path.read_text(encoding="utf-8")
+    path.write_text("[retry]\nmax_attempts = 1\n" + source, encoding="utf-8")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if (
+            request.url.path == "/v1/chat/completions"
+            and request.headers["authorization"] == "Bearer first"
+        ):
+            return httpx.Response(200, json={"error": {"message": "PRIVATE_ERROR"}})
+        payload = llm_text_response(request, "PRIVATE_REPLY").json()
+        return httpx.Response(200, json={**payload, "error": None})
+
+    await mixed.run_probe(mixed_env, "openai", transport=httpx.MockTransport(respond))
+    assert capsys.readouterr().out.splitlines() == [
+        "member=1 path=responses status=200 shape=output attempt=1 parsed=True",
+        "member=1 path=chat_completions status=200 shape=other attempt=1 parsed=False",
+        "member=2 path=chat_completions status=200 shape=choices attempt=2 parsed=True",
+    ]
+
+
 async def test_mixed_probe_requires_a_parsed_reply_from_both_instances(
     mixed_env: dict[str, str], capsys: pytest.CaptureFixture[str]
 ) -> None:

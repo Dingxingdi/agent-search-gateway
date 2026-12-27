@@ -54,6 +54,7 @@ class Attempt:
     stage: str
     member: int = 1
     status: int | None = None
+    has_error: bool = False
 
 
 @dataclass
@@ -72,10 +73,11 @@ class Trace:
     def result(self) -> str:
         if not self.status_matches:
             return "status_mismatch"
+        latest = {(call.phase, call.stage): call for call in self.attempts}
         successes = {
-            (call.phase, call.stage)
-            for call in self.attempts
-            if call.status is not None and 200 <= call.status < 300
+            key
+            for key, call in latest.items()
+            if call.status is not None and 200 <= call.status < 300 and not call.has_error
         }
         if ("search", "search") not in successes:
             return "missing_search"
@@ -200,7 +202,15 @@ class _Observer:
 
     async def response(self, response: httpx.Response) -> None:
         # One explicit Search and one Fetch source, with sequential processing.
-        self.trace.attempts[-1].status = response.status_code
+        call = self.trace.attempts[-1]
+        call.status = response.status_code
+        if response.is_success:
+            await response.aread()
+            try:
+                payload = response.json()
+            except (ValueError, RecursionError):
+                return  # Leave decoding failures and retries to the adapter.
+            call.has_error = isinstance(payload, dict) and bool(payload.get("error"))
 
 
 async def _workflow(paths: RuntimePaths, runtime: Runtime, observer: _Observer) -> str:

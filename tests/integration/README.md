@@ -107,7 +107,9 @@ complete judge, content cleaning and safety. The same URL with no focus
 must return identical cached content in the ready state without more sends.
 
 Report only the JSON summary. It lists attempts by phase, stage, member number
-and HTTP status, cache states, elapsed time and cleanup. Missing credentials,
+and HTTP status, cache states, elapsed time and cleanup. For each 2xx response,
+`has_error` flags a nonempty top-level `error` without recording the message.
+Only the last attempt of a stage can verify it. Missing credentials,
 no suitable cold result, business rejection, dependency errors and missing
 stage evidence leave the workflow unverified. Only a verified `live` run
 counts. Offline unit cases use simulated HTTP responses.
@@ -164,6 +166,8 @@ WEB_SEARCH_RUN_INTEGRATION=1 uv run --locked --extra mcp pytest -q -rPs \
 
 Record the member number, path category, HTTP status, envelope field, attempt
 number and parse result for each send. Both instances must return parsed text.
+A nonempty top-level `error` disqualifies the response even alongside valid
+text. A missing or null `error` is allowed in both probes.
 Report skips separately. Omit configuration values, headers, URLs and payloads.
 This verifies protocol routing. It does not exercise a Fetch workflow.
 

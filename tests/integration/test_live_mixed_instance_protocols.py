@@ -29,6 +29,7 @@ class _Attempt:
     path: str
     status: int | None = None
     shape: str = "none"
+    has_error: bool = False
 
 
 async def run_probe(
@@ -75,6 +76,7 @@ async def run_probe(
         except (ValueError, RecursionError):
             attempt.shape = "invalid_json"
             return
+        attempt.has_error = isinstance(payload, dict) and bool(payload.get("error"))
         shape = _SHAPES[attempt.path]
         attempt.shape = (
             shape if isinstance(payload, dict) and isinstance(payload.get(shape), list) else "other"
@@ -99,6 +101,7 @@ async def run_probe(
                     and attempts
                     and attempts[-1].status is not None
                     and 200 <= attempts[-1].status < 300
+                    and not attempts[-1].has_error
                     and attempts[-1].shape == _SHAPES[row.endpoint]
                 )
                 if not parsed:

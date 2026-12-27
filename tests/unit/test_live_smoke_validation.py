@@ -407,6 +407,11 @@ def test_workflow_probe_rejects_synthetic_processing_evidence() -> None:
         for stage in ("judge", "content_clean", "safety")
     )
     assert trace.result() == "verified"
+    trace.attempts.append(workflow.Attempt("cold", "safety", status=200, has_error=True))
+    assert trace.result() == "missing_processing"
+    trace.attempts.append(workflow.Attempt("cold", "safety", member=2, status=200))
+    assert trace.result() == "verified"
+    del trace.attempts[-2:]
     trace.status_matches = False
     assert trace.result() == "status_mismatch"
     trace.status_matches = True
@@ -571,7 +576,7 @@ async def test_workflow_runs_cold_public_hit_through_daemon(
     assert report["before"] == "need_fetch" and report["cold"] == report["warm"] == "ready"
     assert report["same_body"] and report["cleanup"]
     assert report["attempts"] == [
-        {"phase": phase, "stage": stage, "member": 1, "status": 200}
+        {"phase": phase, "stage": stage, "member": 1, "status": 200, "has_error": False}
         for phase, stage in [
             ("search", "search"),
             ("cold", "extract"),
@@ -580,6 +585,47 @@ async def test_workflow_runs_cold_public_hit_through_daemon(
             ("cold", "safety"),
         ]
     ]
+
+
+@pytest.mark.parametrize(
+    ("failed_stage", "category"),
+    [
+        ("judge", "missing_processing"),
+        ("content_clean", "missing_processing"),
+        ("safety", "missing_processing"),
+        ("search", "missing_search"),
+        ("extract", "missing_extract"),
+    ],
+)
+async def test_workflow_rejects_error_beside_valid_stage_data(
+    failed_stage: str, category: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = "https://docs.python.org/3/library/colorsys.html"
+    replies = iter(
+        [("judge", '{"ok":true}'), ("content_clean", "PRIVATE_ARTICLE"), ("safety", '{"ok":true}')]
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        stage = request.url.path.removeprefix("/")
+        payload: dict[str, object]
+        if stage == "search":
+            payload = {"results": [{"url": target, "content": "PRIVATE_RESULT"}]}
+        elif stage == "extract":
+            payload = {"results": [{"url": target, "raw_content": "PRIVATE_RAW"}]}
+        else:
+            stage, reply = next(replies)
+            payload = llm_text_response(request, reply).json()
+        payload["error"] = {"message": "PRIVATE_ERROR"} if stage == failed_stage else None
+        return httpx.Response(200, json=payload)
+
+    with pytest.raises(pytest.fail.Exception, match=category):
+        await workflow.run_probe(_workflow_env(), transport=httpx.MockTransport(respond))
+    captured = capsys.readouterr()
+    assert "PRIVATE" not in captured.out + captured.err
+    report = json.loads(captured.out)
+    assert report["same_body"] and report["cleanup"]
+    assert report["request_count"] == 5
+    assert [call["stage"] for call in report["attempts"] if call["has_error"]] == [failed_stage]
 
 
 @pytest.mark.parametrize(
