@@ -95,6 +95,14 @@ def wire_body(
     return {**body, **options}
 
 
+def wire_bytes(
+    endpoint: str, model: str, messages: Sequence[ChatMessage], **options: object
+) -> bytes:
+    """Encode the independent reference envelope, including JSON escaping and UTF-8."""
+    body = wire_body(endpoint, model, [dict(message) for message in messages], **options)
+    return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+
+
 @dataclass(frozen=True)
 class WireCall:
     member: str

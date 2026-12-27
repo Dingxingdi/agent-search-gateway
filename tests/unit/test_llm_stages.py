@@ -1,20 +1,25 @@
 import asyncio
+import json
 import logging
 import time
 from collections.abc import Sequence
+from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 import pytest
 
 from agent_search_gateway.contracts.execution import ChatMessage, LLMInvocation
 from agent_search_gateway.contracts.results import StageDecision
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.fetch.processing import ProcessingScheduler
-from agent_search_gateway.llm.prompts import focus_summary_messages
+from agent_search_gateway.llm.prompts import focus_summary_messages, judge_messages
 from agent_search_gateway.llm.stages import LLMStages, llm_search_markdown
 from tests.support.fakes import FakeLLMClient
+from tests.support.http import llm_text_response
 from tests.support.llm_stages import make_llm_stages, pooled_test_llm, processing_pool
 from tests.support.logging import structured_test_logger
+from tests.support.mixed_llm import mixed_instance, mixed_runtime, mixed_toml, wire_bytes
 
 
 def test_paper_search_prompt_uses_ordered_paper_fields() -> None:
@@ -513,3 +518,38 @@ async def test_exhausted_judge_reports_one_summary_for_the_representative_failur
     ):
         assert field in summary
     assert "SENTINEL" not in stream.getvalue() + str(caught.value)
+
+
+async def test_processing_public_candidate_refits_original_body(tmp_path: Path) -> None:
+    body = '中文🙂"\\\n' * 20
+    messages = judge_messages(body)
+    chat = wire_bytes("chat_completions", "processor", messages)
+    fallback = wire_bytes("interactions", "backup", messages, temperature=0.25)
+    limit = len(fallback)
+    assert len(chat) > limit
+    toml = (
+        mixed_toml(processing="chat_completions")
+        + mixed_instance("backup", "processing", "interactions", options="temperature = 0.25")
+        + f"""
+[[fetch_llm.providers]]
+provider = "mixed"
+instance = "backup"
+[input_limits]
+llm_request_body_bytes = {limit}
+"""
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        # Valid protocol replies. Only the first candidate fails stage validation.
+        ok = "false" if request.url.path == "/v1/chat/completions" else True
+        return llm_text_response(request, json.dumps({"ok": ok}))
+
+    async with mixed_runtime(tmp_path, toml, respond) as (runtime, calls):
+        assert await runtime.fetch_orchestrator._stages.judge(body) == StageDecision(True)
+
+    first, second = calls
+    assert (first.member, first.path) == ("A", "/v1/chat/completions")
+    assert len(first.content) <= limit
+    assert first.content.count(b"[... truncated ...]") == 1
+    assert (second.member, second.path) == ("B", "/v1beta/interactions")
+    assert second.content == fallback
