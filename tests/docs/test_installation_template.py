@@ -41,7 +41,7 @@ class _Response(BytesIO):
         self.status = status
 
 
-def _project(version: str = "7.1.0", name: str = "agent-search-gateway") -> _Response:
+def _project(version: str = "0.19.0", name: str = "agent-search-gateway") -> _Response:
     return _Response(f'[project]\nname="{name}"\nversion="{version}"\n'.encode())
 
 
@@ -53,7 +53,7 @@ def destination(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.fixture(autouse=True)
 def cli(monkeypatch: pytest.MonkeyPatch) -> Mock:
-    command = Mock(return_value="agent-search-gateway 7.1.0\n")
+    command = Mock(return_value="agent-search-gateway 0.19.0\n")
     monkeypatch.setattr(subprocess, "check_output", command)
     return command
 
@@ -68,7 +68,7 @@ def download(monkeypatch: pytest.MonkeyPatch) -> Mock:
 @pytest.mark.parametrize(
     ("version", "tag"),
     [
-        ("12.0.0", "v12.0.0"),
+        ("0.28.0", "v0.28.0"),
         ("0.10.2rc0", "v0.10.2-rc.0"),
         ("12.0.0a14", "v12.0.0-pre.14"),
     ],
@@ -123,19 +123,19 @@ base_delay_seconds = 0.25
 max_delay_seconds = 2.0
 request_timeout_seconds = 180.0
 """
-    cli.return_value = "agent-search-gateway 11.2.0\n"
-    download.side_effect = [_project("11.2.0"), _Response(legacy, length=len(legacy))]
+    cli.return_value = "agent-search-gateway 0.27.0\n"
+    download.side_effect = [_project("0.27.0"), _Response(legacy, length=len(legacy))]
     with pytest.raises(ValueError, match="Obsolete provider interface"):
         _run()
     assert [call.args[0] for call in download.call_args_list] == [
-        f"{_RAW}/v11.2.0/pyproject.toml",
-        f"{_RAW}/v11.2.0/config.example.toml",
+        f"{_RAW}/v0.27.0/pyproject.toml",
+        f"{_RAW}/v0.27.0/config.example.toml",
     ]
     assert not destination.parent.exists() or not list(destination.parent.iterdir())
 
 
 def test_installer_rejects_legacy_provider_roots(destination: Path, download: Mock) -> None:
-    download.side_effect = [_project("7.1.0"), _Response(b"[web_providers.tavily]")]
+    download.side_effect = [_project("0.19.0"), _Response(b"[web_providers.tavily]")]
     with pytest.raises(ValueError, match="Obsolete provider settings"):
         _run()
     assert download.call_count == 2

@@ -17,7 +17,7 @@ def test_installation_sources_and_extras() -> None:
     installation = _section((_ROOT / "README.md").read_text(encoding="utf-8"), "## Installation")
     assert "after verified publication" in installation.lower()
     assert "agent-search-gateway==7.1.0" not in installation
-    git = "git+https://github.com/Dingxingdi/agent-search-gateway.git@v12.0.0"
+    git = "git+https://github.com/Dingxingdi/agent-search-gateway.git@v0.28.0"
     for extra in ("", "[mcp]"):
         name = f"agent-search-gateway{extra}"
         assert f"uv tool install '{name} @ {git}'" in installation
@@ -25,7 +25,7 @@ def test_installation_sources_and_extras() -> None:
         requirement = f"'{name}'" if extra else name
         assert f"uv tool install {requirement}`" in installation
     for suffix in ("-py3-none-any.whl", ".tar.gz"):
-        filename = f"agent_search_gateway-12.0.0{suffix}"
+        filename = f"agent_search_gateway-0.28.0{suffix}"
         assert f"uv tool install ./{filename}" in installation
         requirement = f"agent-search-gateway[mcp] @ file://$PWD/{filename}"
         assert f'uv tool install "{requirement}"' in installation
@@ -57,17 +57,17 @@ def test_source_aware_upgrade_and_removal() -> None:
 def test_site_and_release_guides_link_to_tested_installation() -> None:
     site = (_ROOT / "docs/site/index.html").read_text(encoding="utf-8")
     assert "/main/config.example.toml" not in site
-    assert "git clone --branch v12.0.0 " in site
-    assert "/blob/v12.0.0/README.md" in site
-    assert "/blob/v12.0.0/config.example.toml" in site
-    assert site.index("The v11.2.0 CLI rejects this syntax") < site.index("&quot;deep&quot;")
+    assert "git clone --branch v0.28.0 " in site
+    assert "/blob/v0.28.0/README.md" in site
+    assert "/blob/v0.28.0/config.example.toml" in site
+    assert site.index("The v0.27.0 CLI rejects this syntax") < site.index("&quot;deep&quot;")
     assert "agent-search-gateway#version-matched-configuration" in site
     assert "agent-search-gateway#installation" in site
     for path in ("README.md", "docs/site/index.html"):
         document = (_ROOT / path).read_text(encoding="utf-8")
         assert "uv tool install ." in document
         assert "uv tool install '.[mcp]'" in document
-        assert "PyPI" in document and "v12.0.0" in document
+        assert "PyPI" in document and "v0.28.0" in document
     assert "README.md#version-matched-configuration" in (_ROOT / "RELEASING.md").read_text()
     settings = (_ROOT / "docs/maintainers/repository-settings.md").read_text()
     assert "../../RELEASING.md#after-publishing" in settings
@@ -82,7 +82,7 @@ def test_site_options_example_builds_a_canonical_request() -> None:
 
     site = (_ROOT / "docs/site/index.html").read_text(encoding="utf-8")
     section = site.split('<section id="provider-options">', 1)[1].split("</section>", 1)[0]
-    assert "v10.0.0" in section and "unreleased" not in section.lower()
+    assert "v0.23.0" in section and "unreleased" not in section.lower()
     assert "README.md#unified-search-migration" in section
     assert "asg doctor" in section and "11 settings" in section
     heading = "Provider options migration"
@@ -488,7 +488,7 @@ def test_diagnostics_document_migration_from_doctor_socket_output(path: str) -> 
 
 def test_changelog_records_status_and_breaking_doctor_migration() -> None:
     changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    release = changelog.partition("## [7.0.0]")[2].partition("\n## ")[0]
+    release = changelog.partition("## [0.18.0]")[2].partition("\n## ")[0]
     added = _prose(release, "### Added")
     changed = _prose(release, "### Changed")
 

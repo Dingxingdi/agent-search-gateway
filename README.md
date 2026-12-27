@@ -1,28 +1,30 @@
 # agent-search-gateway
 
+> This archive maps the original v12.0.0 to v0.28.0. Dates and compatibility commitments refer to the original release series.
+
 [![CI](https://github.com/Dingxingdi/agent-search-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/Dingxingdi/agent-search-gateway/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 `agent-search-gateway` runs a local foreground daemon. Use `search` to combine Web retrieval, academic discovery and model-generated results. Use `fetch` to read a discovered or known HTTP(S) URL.
 
-**Breaking change in v12.0.0.** [Migrate provider declarations, Search selectors, Fetch options and Status consumers](#provider-configuration-migration) together. Instances using the same API key share limits within the daemon. Omitting `instance` can trigger additional paid Search calls.
+**Breaking change in v0.28.0.** [Migrate provider declarations, Search selectors, Fetch options and Status consumers](#provider-configuration-migration) together. Instances using the same API key share limits within the daemon. Omitting `instance` can trigger additional paid Search calls.
 
-**Breaking change in v10.0.0.** Omitted provider settings can change results and costs. [Review your request options](#migrating-provider-request-options) before upgrading the CLI, daemon and MCP server together. For v9.0.0 use its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v9.0.0/README.md).
+**Breaking change in v0.23.0.** Omitted provider settings can change results and costs. [Review your request options](#migrating-provider-request-options) before upgrading the CLI, daemon and MCP server together. For v0.22.0 use its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v0.22.0/README.md).
 
 The gateway keeps URL records and body state in daemon memory. Restarting the daemon clears that state. The daemon communicates over a local Unix-domain socket, so this version targets Unix-like environments. Persistent URL state, remote daemon access, and automatic repairs are unsupported. `doctor` checks pre-start configuration and dependency readiness; `status` checks the Gateway Unix socket independently and lists the public instances enabled in the running daemon.
 
 ## Installation
 
-Use Python 3.11 or newer on a Unix-like system with [uv](https://docs.astral.sh/uv/). Choose **one** command for your source and feature set. The official Git tag works independently of PyPI. Use PyPI as the recommended source **only after verified publication** of the release you want. Provider options require v8.0.0 or later. Before upgrading, review the [11 settings that moved](#provider-options-migration).
+Use Python 3.11 or newer on a Unix-like system with [uv](https://docs.astral.sh/uv/). Choose **one** command for your source and feature set. The official Git tag works independently of PyPI. Use PyPI as the recommended source **only after verified publication** of the release you want. Provider options require v0.21.0 or later. Before upgrading, review the [11 settings that moved](#provider-options-migration).
 
 ### Choose a source
 
 | Source | CLI | CLI with MCP |
 |---|---|---|
-| Official Git tag | `uv tool install 'agent-search-gateway @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v12.0.0'` | `uv tool install 'agent-search-gateway[mcp] @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v12.0.0'` |
+| Official Git tag | `uv tool install 'agent-search-gateway @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v0.28.0'` | `uv tool install 'agent-search-gateway[mcp] @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v0.28.0'` |
 | Existing checkout, from its root | `uv tool install .` | `uv tool install '.[mcp]'` |
-| GitHub Release wheel | `uv tool install ./agent_search_gateway-12.0.0-py3-none-any.whl` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-12.0.0-py3-none-any.whl"` |
-| GitHub Release source distribution | `uv tool install ./agent_search_gateway-12.0.0.tar.gz` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-12.0.0.tar.gz"` |
+| GitHub Release wheel | `uv tool install ./agent_search_gateway-0.28.0-py3-none-any.whl` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-0.28.0-py3-none-any.whl"` |
+| GitHub Release source distribution | `uv tool install ./agent_search_gateway-0.28.0.tar.gz` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-0.28.0.tar.gz"` |
 | PyPI latest stable, once published | `uv tool install agent-search-gateway` | `uv tool install 'agent-search-gateway[mcp]'` |
 | PyPI exact published version | `uv tool install 'agent-search-gateway==<published PEP 440 version>'` | `uv tool install 'agent-search-gateway[mcp]==<published PEP 440 version>'` |
 
@@ -34,9 +36,9 @@ The base install includes `agent-search-gateway-mcp`. You can run `agent-search-
 
 ### Version-matched configuration
 
-v12.0.0 introduces named provider instances. For a new installation, use the [v12.0.0 template](https://github.com/Dingxingdi/agent-search-gateway/blob/v12.0.0/config.example.toml). When upgrading, follow the [one-time provider instance migration](#provider-configuration-migration). If you still use v11.2.0 with interface tables, use its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.2.0/README.md) and [template](https://github.com/Dingxingdi/agent-search-gateway/blob/v11.2.0/config.example.toml). For v10.1.0, follow its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v10.1.0/README.md) and [tagged configuration template](https://github.com/Dingxingdi/agent-search-gateway/blob/v10.1.0/config.example.toml). For a development checkout, use its own [template](config.example.toml). The downloader below requires an official release that matches the installed version and ships an instance template.
+v0.28.0 introduces named provider instances. For a new installation, use the [v0.28.0 template](https://github.com/Dingxingdi/agent-search-gateway/blob/v0.28.0/config.example.toml). When upgrading, follow the [one-time provider instance migration](#provider-configuration-migration). If you still use v0.27.0 with interface tables, use its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v0.27.0/README.md) and [template](https://github.com/Dingxingdi/agent-search-gateway/blob/v0.27.0/config.example.toml). For v0.24.0, follow its [tagged guide](https://github.com/Dingxingdi/agent-search-gateway/blob/v0.24.0/README.md) and [tagged configuration template](https://github.com/Dingxingdi/agent-search-gateway/blob/v0.24.0/config.example.toml). For a development checkout, use its own [template](config.example.toml). The downloader below requires an official release that matches the installed version and ships an instance template.
 
-Upgrading to v10.0.0 changes which [provider request options](#migrating-provider-request-options) the gateway sends. For older files, also check the [v8 provider options migration](#provider-options-migration).
+Upgrading to v0.23.0 changes which [provider request options](#migrating-provider-request-options) the gateway sends. For older files, also check the [v8 provider options migration](#provider-options-migration).
 
 With the installed CLI on your PATH, run this once using Python 3.11 or newer. It preserves any existing `~/.config/agent-search-gateway-cli/config.toml`, including a dangling symlink. For a new file it checks the official tag's package name and version, then downloads and checks that tag's `config.example.toml`.
 
@@ -197,7 +199,7 @@ else:
 PY
 ```
 
-If the version is unsupported (including dev, post or local builds), a download fails or the filesystem lacks hard links, stop and check the error. Use a matching official release checkout to inspect the template. Never substitute `main`. A development checkout can share a version number with a release and contain different settings. The downloader uses the installed version’s tag and rejects older interface tables, including the v11.2.0 template.
+If the version is unsupported (including dev, post or local builds), a download fails or the filesystem lacks hard links, stop and check the error. Use a matching official release checkout to inspect the template. Never substitute `main`. A development checkout can share a version number with a release and contain different settings. The downloader uses the installed version’s tag and rejects older interface tables, including the v0.27.0 template.
 
 Adjust the enabled providers in your file. Only providers that require credentials use `api_key_env` in the default template. Providers with optional authentication may also set it. Export the environment variables named by each credential entry. The configuration stores environment-variable names only. Credential values remain in the daemon process environment.
 
@@ -1028,7 +1030,7 @@ Each native object allows 32 levels of objects and arrays, counting its root as 
 
 ### Provider options migration
 
-**Breaking change in v8.0.0.** Move the following 11 settings by hand in `~/.config/agent-search-gateway-cli/config.toml`. The replacement column names the endpoint followed by the field to set on its instance row. Keep your values and the exact casing. Remove each old key or subtable, even on disabled providers. The gateway rejects old locations, including files containing both spellings. Upgrades never rewrite the file.
+**Breaking change in v0.21.0.** Move the following 11 settings by hand in `~/.config/agent-search-gateway-cli/config.toml`. The replacement column names the endpoint followed by the field to set on its instance row. Keep your values and the exact casing. Remove each old key or subtable, even on disabled providers. The gateway rejects old locations, including files containing both spellings. Upgrades never rewrite the file.
 
 | Provider table | Removed path | Replacement path | If omitted in v8 and v9 |
 |---|---|---|---|
@@ -1048,7 +1050,7 @@ Use the replacement column as endpoint and field names. For example, put `extra_
 
 ## Migrating provider request options
 
-**Breaking change in v10.0.0.** The gateway now sends an optional Web, academic or open-access (OA) field only if you supply it. Review omitted settings before upgrading. A provider may return a different number of results, change how it retrieves content or charge more.
+**Breaking change in v0.23.0.** The gateway now sends an optional Web, academic or open-access (OA) field only if you supply it. Review omitted settings before upgrading. A provider may return a different number of results, change how it retrieves content or charge more.
 
 | Starting point | What to do |
 |---|---|
@@ -1270,7 +1272,7 @@ Omitting `providers` runs all eligible instances. With `--include-others`, a req
 
 Remove family prefixes and combine each provider's entries into one array. Use `asg status` to check the exact instance names. Configure another instance for each additional model. CLI, daemon and MCP server must agree on the new protocol.
 
-**Breaking change in v9.0.0.** The old commands, tools, request fields and Search lists are rejected. There is no compatibility mode.
+**Breaking change in v0.22.0.** The old commands, tools, request fields and Search lists are rejected. There is no compatibility mode.
 
 | Previous interface | Replacement |
 |---|---|
@@ -1312,7 +1314,7 @@ enabled = true
 
 ### Fetch LLM configuration migration
 
-If upgrading from a release before v4.0.0, migrate any `global_default_llm` or direct Fetch invocation settings using the examples below.
+If upgrading from a release before v0.13.0, migrate any `global_default_llm` or direct Fetch invocation settings using the examples below.
 
 First [move your custom LLM definitions](#provider-configuration-migration) and retain their ordered credentials. Create an enabled `processing` instance for each distinct **resolved** model and complete set of options. Copy the full values after any historical inheritance. Each pool entry now contains only `provider` and `instance`. Fields are never inherited from another instance.
 
@@ -1658,7 +1660,7 @@ api_url = "https://api.openalex.org"
 [providers.dblp]
 [[providers.dblp.search_publ]]
 enabled = true
-extra_body.app = "agent-search-gateway_12.0.0"
+extra_body.app = "agent-search-gateway_0.28.0"
 # extra_body.h = 10
 
 [[providers.dblp.credentials]]

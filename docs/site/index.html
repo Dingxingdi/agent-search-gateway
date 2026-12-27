@@ -135,6 +135,7 @@
   </style>
 </head>
 <body>
+  <p>This archive maps the original v12.0.0 to v0.28.0. Dates and compatibility commitments refer to the original release series.</p>
   <header>
     <div class="page">
       <span class="eyebrow">Version {{PROJECT_VERSION}} · alpha</span>
@@ -153,13 +154,13 @@
       Those modules are not a stable SDK.
     </div>
 
-    <h2>Install the v12.0.0 release</h2>
-    <p>v12.0.0 introduces named provider instances. See the
-      <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/v12.0.0/README.md">tagged guide</a>
-      and <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/v12.0.0/config.example.toml">configuration template</a>.</p>
+    <h2>Install the v0.28.0 release</h2>
+    <p>v0.28.0 introduces named provider instances. See the
+      <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/v0.28.0/README.md">tagged guide</a>
+      and <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/v0.28.0/config.example.toml">configuration template</a>.</p>
     <p>Use Python 3.11 or newer on a Unix-like system with uv. For a checkout, choose one
       install command below. The commented alternative includes the MCP server dependencies.</p>
-    <pre><code>git clone --branch v12.0.0 https://github.com/Dingxingdi/agent-search-gateway.git
+    <pre><code>git clone --branch v0.28.0 https://github.com/Dingxingdi/agent-search-gateway.git
 cd agent-search-gateway
 uv tool install .
 # For MCP, replace the last command with
@@ -170,19 +171,19 @@ uv tool install .
 
     <section id="provider-options">
       <h2>Provider options</h2>
-      <p>The example below requires v12.0.0 or later. The v11.2.0 CLI rejects this syntax.</p>
+      <p>The example below requires v0.28.0 or later. The v0.27.0 CLI rejects this syntax.</p>
       <p>Stop the old daemon and <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#provider-configuration-migration">migrate your configuration and clients together</a>.
         Run <code>asg doctor</code>, start the daemon and check <code>asg status</code> in another terminal.
         With the <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#named-instance-example">named instance example</a>,
         this selects Tavily’s deep search once. Omitting <code>instance</code> also selects fast and can add charges.</p>
       <pre><code>asg search --question &#39;Which studies evaluate retrieval?&#39; --providers &#39;{&quot;tavily&quot;:[{&quot;instance&quot;:&quot;deep&quot;,&quot;extra_body&quot;:{&quot;max_results&quot;:5}}]}&#39;</code></pre>
-      <p><strong>Migrating to v10.0.0.</strong> Omitted request fields can change results and costs.
+      <p><strong>Migrating to v0.23.0.</strong> Omitted request fields can change results and costs.
         <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#migrating-provider-request-options">Review provider settings and restore v9 values</a>
         before restarting the daemon and clients.</p>
-      <p>For v8.0.0, see the
-        <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/v8.0.0/README.md#provider-options">tagged guide</a>
+      <p>For v0.21.0, see the
+        <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/v0.21.0/README.md#provider-options">tagged guide</a>
         and the <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#provider-options-migration">11 settings that moved</a>.</p>
-      <p><strong>Migrating to v9.0.0.</strong> Upgrade the CLI, daemon and MCP server together.
+      <p><strong>Migrating to v0.22.0.</strong> Upgrade the CLI, daemon and MCP server together.
         Follow the <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#unified-search-migration">unified search migration</a>
         and run <code>asg doctor</code> before restarting. Search can reach every eligible source.</p>
     </section>
