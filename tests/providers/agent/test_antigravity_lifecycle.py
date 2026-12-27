@@ -447,7 +447,10 @@ async def test_cancellation_cleans_grandchildren_in_the_owned_process_group(
         f"""
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         grandchild = subprocess.Popen([sys.executable, "-c", {grandchild_code!r}])
-        Path({str(family)!r}).write_text(json.dumps([os.getpid(), grandchild.pid]))
+        target = Path({str(family)!r})
+        pending = target.with_suffix(".tmp")
+        pending.write_text(json.dumps([os.getpid(), grandchild.pid]))
+        pending.replace(target)
         time.sleep(60)
     """,
         name="child",
@@ -1344,6 +1347,40 @@ async def test_signal_errors_keep_cleanup_bounded_and_preserve_outcome(
         await asyncio.gather(task, return_exceptions=True)
         for process in processes:
             await asyncio.wait_for(process.wait(), 1)
+
+
+@pytest.mark.parametrize("partial", ["", '{"pid":'])
+async def test_wait_for_json_retries_incomplete_ready_file(tmp_path: Path, partial: str) -> None:
+    ready = tmp_path / "ready.json"
+    ready.write_text(partial)
+    asyncio.get_running_loop().call_soon(ready.write_text, '{"pid": 42}')
+    assert await wait_for_json(ready) == {"pid": 42}
+
+
+@pytest.mark.parametrize("missing", [False, True])
+async def test_wait_for_json_reports_persistent_error_at_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: bool
+) -> None:
+    import json
+
+    ready = tmp_path / "ready.json"
+    if not missing:
+        ready.write_text("{")
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    clock = ManualClock()
+    monkeypatch.setattr(loop, "time", lambda: real_time() + clock.now)
+    loop.call_soon(setattr, clock, "now", 3.1)
+    with pytest.raises(TimeoutError if missing else json.JSONDecodeError):
+        await wait_for_json(ready)
+    assert clock.now == 3.1
+
+
+async def test_wait_for_json_rejects_non_object(tmp_path: Path) -> None:
+    ready = tmp_path / "ready.json"
+    ready.write_text("[]")
+    with pytest.raises(AssertionError):
+        await wait_for_json(ready)
 
 
 @pytest.mark.parametrize("timeout_seconds", [3600, 7200])
