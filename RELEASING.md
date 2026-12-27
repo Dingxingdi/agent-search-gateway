@@ -1,5 +1,7 @@
 # Release process
 
+> This archive maps the original v6.0.0 to v0.17.0. Dates and compatibility commitments refer to the original release series. Publication is disabled in this historical tree.
+
 The project uses Semantic Versioning and publishes GitHub Releases containing a source distribution and wheel. PyPI publishing is intentionally not configured yet; it should be added only through PyPI Trusted Publishing, not a long-lived API token.
 
 ## Prepare a release
