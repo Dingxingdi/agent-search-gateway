@@ -864,7 +864,7 @@ name = "search_publ"
 interface = "academic"
 endpoint = "search_publ"
 enabled = true
-extra_body.app = "agent-search-gateway_12.0.0"
+extra_body.app = "agent-search-gateway_0.29.0"
 # extra_body.h = 10
 
 [[providers.dblp.credentials]]

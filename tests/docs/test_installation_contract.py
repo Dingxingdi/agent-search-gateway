@@ -80,6 +80,7 @@ def test_candidate_checks_installed_source_and_mode(
 
     install.reset_mock()
     check.reset_mock()
+    run.reset_mock()
     run.return_value = json.dumps({"url": origin.as_uri(), kind: {}})
     test(*args)
     extra = "[mcp]" if mode == "mcp" else ""
@@ -88,6 +89,7 @@ def test_candidate_checks_installed_source_and_mode(
     else:
         install.assert_called_once_with(f"agent-search-gateway{extra} @ {origin.as_uri()}")
     check.assert_called_once_with(installation_smoke.VERSION, mcp=mode == "mcp")
+    assert [call.args[0] for call in run.call_args_list] == [tool.python, tool.python]
     run.assert_called_with(
         tool.python,
         "-I",
@@ -97,6 +99,40 @@ def test_candidate_checks_installed_source_and_mode(
         "--bin-dir",
         tool.bin_dir,
     )
+
+
+def test_candidate_template_uses_checkout_without_querying_tags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import runpy
+    import subprocess
+    import urllib.request
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from unittest.mock import Mock
+
+    smoke = runpy.run_path(str(_ROOT / "tests/integration/test_installation_smoke.py"))
+    tool = installation_smoke.Installation(tmp_path, tmp_path / "uv")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cli = Mock(return_value=f"agent-search-gateway {installation_smoke.VERSION}\n")
+    monkeypatch.setattr(subprocess, "check_output", cli)
+    download = Mock(side_effect=AssertionError("candidate requested a remote tag"))
+    monkeypatch.setattr(urllib.request, "urlopen", download)
+
+    def local_probe(python: Path, isolated: str, flag: str, script: str) -> str:
+        assert (python, isolated, flag) == (tool.python, "-I", "-c")
+        with redirect_stdout(StringIO()) as output:
+            exec(script, {})
+        return output.getvalue()
+
+    run = Mock(side_effect=local_probe)
+    monkeypatch.setattr(type(tool), "run", run)
+    monkeypatch.setattr(type(tool), "install_candidate", Mock())
+    monkeypatch.setattr(type(tool), "uninstall", Mock())
+    smoke["test_candidate_template_install"](tool, (tmp_path / "candidate.whl", tmp_path / "sdist"))
+    run.assert_called_once()
+    cli.assert_called_once_with(["agent-search-gateway", "--version"], text=True)
+    download.assert_not_called()
 
 
 def test_official_installation_pins_use_migrated_commits() -> None:
@@ -273,7 +309,8 @@ def test_installation_sources_and_extras() -> None:
     installation = _section((_ROOT / "README.md").read_text(encoding="utf-8"), "## Installation")
     assert "after verified publication" in installation.lower()
     assert "agent-search-gateway==7.1.0" not in installation
-    git = "git+https://github.com/Dingxingdi/agent-search-gateway.git@v12.0.0"
+    version = installation_smoke.VERSION
+    git = f"git+https://github.com/Dingxingdi/agent-search-gateway.git@v{version}"
     for extra in ("", "[mcp]"):
         name = f"agent-search-gateway{extra}"
         assert f"uv tool install '{name} @ {git}'" in installation
@@ -281,7 +318,7 @@ def test_installation_sources_and_extras() -> None:
         requirement = f"'{name}'" if extra else name
         assert f"uv tool install {requirement}`" in installation
     for suffix in ("-py3-none-any.whl", ".tar.gz"):
-        filename = f"agent_search_gateway-12.0.0{suffix}"
+        filename = f"agent_search_gateway-{version}{suffix}"
         assert f"uv tool install ./{filename}" in installation
         requirement = f"agent-search-gateway[mcp] @ file://$PWD/{filename}"
         assert f'uv tool install "{requirement}"' in installation
@@ -333,14 +370,19 @@ def test_installation_routes_existing_users_to_safe_migration() -> None:
     release = (_ROOT / "RELEASING.md").read_text(encoding="utf-8")
     assert "providers.dblp.instances" in release and 'endpoint = "search_publ"' in release
     assert "providers.dblp.search_publ" not in release
+    assert 'interface = "academic"' in release and "does not publish" in release
+    assert "v0.29.0" in release and "Unreleased" in release and "uv.lock" in release
 
 
 def test_site_and_release_guides_link_to_tested_installation() -> None:
     site = (_ROOT / "docs/site/index.html").read_text(encoding="utf-8")
     assert "/main/config.example.toml" not in site
-    assert "git clone --branch v12.0.0 " in site
-    assert "/blob/v12.0.0/README.md" in site
-    assert "/blob/v12.0.0/config.example.toml" in site
+    version = installation_smoke.VERSION
+    assert f"git clone --branch v{version} " in site
+    assert "after verified publication" in site.lower()
+    assert "asg --version" in site
+    assert "README.md" in site and "config.example.toml" in site
+    assert "/blob/v12.0.0/" not in site and f"/blob/v{version}/" not in site
     assert site.index("The v0.27.0 CLI rejects this syntax") < site.index("&quot;deep&quot;")
     assert "agent-search-gateway#version-matched-configuration" in site
     assert "agent-search-gateway#installation" in site
@@ -348,7 +390,7 @@ def test_site_and_release_guides_link_to_tested_installation() -> None:
         document = (_ROOT / path).read_text(encoding="utf-8")
         assert "uv tool install ." in document
         assert "uv tool install '.[mcp]'" in document
-        assert "PyPI" in document and "v12.0.0" in document
+        assert "PyPI" in document and f"v{version}" in document
     assert "README.md#version-matched-configuration" in (_ROOT / "RELEASING.md").read_text()
     settings = (_ROOT / "docs/maintainers/repository-settings.md").read_text()
     assert "../../RELEASING.md#after-publishing" in settings

@@ -5,9 +5,11 @@
 
 `agent-search-gateway` runs a local foreground daemon. Use `search` to combine Web retrieval, academic discovery and model-generated results. Use `fetch` to read a discovered or known HTTP(S) URL.
 
+**Current source (v0.29.0).** Native, LLM and Agent providers now use `[[providers.<provider>.instances]]`. An omitted `enabled` turns an instance on. [Migrate your configuration and Status clients together](#provider-configuration-migration) before restarting. A merge updates this guide and Pages ahead of publication.
+
 **Version history.** The [31 historical versions](docs/designs/architectures/20261227-release-history-migration.md#11-版本对照和清理边界) end at `12.0.0 → 0.28.0`. That change only renumbers the original named-instance release. Check [GitHub Releases](https://github.com/Dingxingdi/agent-search-gateway/releases) and [PyPI](https://pypi.org/project/agent-search-gateway/#history) before using a tag, filename or pin. A version in this guide may still be awaiting publication. Already on a higher number? [Switch explicitly](#upgrade-or-uninstall).
 
-**Breaking change in v0.28.0.** [Migrate provider declarations, Search selectors, Fetch options and Status consumers](#provider-configuration-migration) together. Instances using the same API key share limits within the daemon. Omitting `instance` can trigger additional paid Search calls.
+**Breaking change in v0.28.0.** Use the [original migration guide for named instances](https://github.com/Dingxingdi/agent-search-gateway/blob/19d01878b82f01f9b7b0af30f4222c50a4719970/README.md#provider-configuration-migration) for that version’s endpoint arrays and Search selectors. Instances using the same API key share limits within the daemon. Omitting `instance` can trigger additional paid Search calls.
 
 **Breaking change in v0.23.0.** Omitted provider settings can change results and costs. [Review your request options](#migrating-provider-request-options) before upgrading the CLI, daemon and MCP server together. See the [archived guide for v0.22.0](https://github.com/Dingxingdi/agent-search-gateway/blob/877ccce425d7f61ee2383a4d27b8e2d221415680/README.md).
 
@@ -19,12 +21,14 @@ Use Python 3.11 or newer on a Unix-like system with [uv](https://docs.astral.sh/
 
 ### Choose a source
 
+Use the checkout row to try the current source. Use the `v0.29.0` tag and file examples **only after verified publication**. For another release, substitute its verified tag and filenames. Run `asg --version` after installing and use the guide and template for that version. An unpinned install can still select an older release.
+
 | Source | CLI | CLI with MCP |
 |---|---|---|
-| Official Git tag | `uv tool install 'agent-search-gateway @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v12.0.0'` | `uv tool install 'agent-search-gateway[mcp] @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v12.0.0'` |
+| Official Git tag | `uv tool install 'agent-search-gateway @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v0.29.0'` | `uv tool install 'agent-search-gateway[mcp] @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v0.29.0'` |
 | Existing checkout, from its root | `uv tool install .` | `uv tool install '.[mcp]'` |
-| GitHub Release wheel | `uv tool install ./agent_search_gateway-12.0.0-py3-none-any.whl` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-12.0.0-py3-none-any.whl"` |
-| GitHub Release source distribution | `uv tool install ./agent_search_gateway-12.0.0.tar.gz` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-12.0.0.tar.gz"` |
+| GitHub Release wheel | `uv tool install ./agent_search_gateway-0.29.0-py3-none-any.whl` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-0.29.0-py3-none-any.whl"` |
+| GitHub Release source distribution | `uv tool install ./agent_search_gateway-0.29.0.tar.gz` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-0.29.0.tar.gz"` |
 | PyPI latest stable, once published | `uv tool install agent-search-gateway` | `uv tool install 'agent-search-gateway[mcp]'` |
 | PyPI exact published version | `uv tool install 'agent-search-gateway==<published PEP 440 version>'` | `uv tool install 'agent-search-gateway[mcp]==<published PEP 440 version>'` |
 
@@ -40,11 +44,11 @@ The base install includes `agent-search-gateway-mcp`. You can run `agent-search-
 
 Named provider instances first appeared in v0.28.0. That version still uses Native endpoint arrays and provider-level LLM protocols. Use its [original migration guide](https://github.com/Dingxingdi/agent-search-gateway/blob/19d01878b82f01f9b7b0af30f4222c50a4719970/README.md#provider-configuration-migration). For interface tables, see the [v0.27.0 guide](https://github.com/Dingxingdi/agent-search-gateway/blob/c2816c43c52850c43a48d93569d34ab3aa38071c/README.md). For the earlier layout, see the [v0.24.0 guide](https://github.com/Dingxingdi/agent-search-gateway/blob/485c8664699a3ed80475c63848c950d56a3c4c7a/README.md). These archived guides use the original numbering.
 
-Get `config.example.toml` from the exact release you installed. For a development checkout, use its own [template](config.example.toml). The downloader below requires a matching official release with the new per-instance format. It rejects the v0.28.0 template even when the version matches.
+For an installed release, check `asg --version` and get `README.md` and `config.example.toml` from that exact tag. For a development checkout, use the [template](config.example.toml) at the same commit and skip the downloader. The downloader below requires a verified release with the per-instance format introduced in v0.29.0. It rejects the v0.28.0 template even when the version matches.
 
 Upgrading to v0.23.0 changes which [provider request options](#migrating-provider-request-options) the gateway sends. For older files, also check the [v0.21.0 provider options migration](#provider-options-migration).
 
-With the installed CLI on your PATH, run this once using Python 3.11 or newer. It skips the CLI check and download if `~/.config/agent-search-gateway-cli/config.toml` already exists, including a dangling symlink. For a new file it checks the official tag's package name and version, downloads the template and checks required sample rows and processing references. It publishes the complete file only if the path is still free. Use `doctor` for full validation after editing.
+With the installed CLI on your PATH, run this once using Python 3.11 or newer. It skips the CLI check and download if `~/.config/agent-search-gateway-cli/config.toml` already exists, including a dangling symlink. For a new file it checks the official tag's package name and version, downloads the template and verifies that its DBLP identifier matches the installed version. It also validates the required sample rows and processing references. It publishes the complete file only if the path is still free. Use `doctor` for full validation after editing.
 
 | Installed package version | Official Git tag |
 |---|---|
@@ -197,6 +201,12 @@ def template():
     if not isinstance(providers, dict):
         raise ValueError("Missing providers")
     enabled = check_instances(providers)
+    dblp = [
+        row for row in rows(providers.get("dblp"), "instances")
+        if row["endpoint"] == "search_publ" and row["interface"] == "academic"
+    ]
+    if len(dblp) != 1 or dblp[0].get("extra_body") != {"app": f"{cli}_{version}"}:
+        raise ValueError("Expected a matching DBLP release identifier")
     pool = config.get("fetch_llm")
     check_pool(pool, enabled)
     for stage in ("judge", "safety", "content_clean", "focus_summary"):
@@ -408,7 +418,7 @@ The results directory is created by the daemon as needed. The debug log is creat
 
 **Back up the working installation first.** Save the exact old package (including the MCP extra if used) together with a private copy of `~/.config/agent-search-gateway-cli/config.toml`. Record `asg --version` and the source or commit. Use the [guide for your installed version](#version-matched-configuration) to inventory each provider in the order the old parser actually resolved its endpoints and rows. Record the effective name, interface, enabled state, protocol, endpoint, model and options. Keep the Fetch order and all public and stage processing references and strategies. Keep credentials in their existing order and record only environment-variable names, never their values.
 
-**Check every switch before restarting.** In v0.28.0 an omitted `enabled` meant `false`. In the new format it means `true`. An old Agent row with a name and interface can already look valid. The loader and `doctor` cannot identify it as old. Set `enabled = false` on every formerly inactive row, including Agent instances, to avoid unintended calls. Compare both enabled and disabled lists by interface, including internal `resolve` and `processing` instances that Status never shows.
+**Check every switch before restarting.** In v0.28.0 an omitted `enabled` meant `false`. In v0.29.0 it means `true`. An old Agent row with a name and interface can already look valid. The loader and `doctor` cannot identify it as old. Set `enabled = false` on every formerly inactive row, including Agent instances, to avoid unintended calls. Compare both enabled and disabled lists by interface, including internal `resolve` and `processing` instances that Status never shows.
 
 **Edit a private copy.** Create a temporary home in your shell and edit only the copy in it. Neither the daemon nor `doctor` rewrites your file. Even empty legacy roots and mixed layouts are rejected.
 
@@ -1979,7 +1989,7 @@ name = "search_publ"
 interface = "academic"
 endpoint = "search_publ"
 enabled = true
-extra_body.app = "agent-search-gateway_12.0.0"
+extra_body.app = "agent-search-gateway_0.29.0"
 # extra_body.h = 10
 
 [[providers.dblp.credentials]]

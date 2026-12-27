@@ -7,11 +7,12 @@ The release workflow targets GitHub Releases and PyPI with the same wheel and so
 ## Prepare a release
 
 1. Choose the version and update it in both `pyproject.toml` and `src/agent_search_gateway/__init__.py`. In `config.example.toml`, find the `[[providers.dblp.instances]]` row with `endpoint = "search_publ"` and `interface = "academic"`. Set its `extra_body.app` to `agent-search-gateway_` followed by that exact Python version, including any `rcN` or `aN` suffix. Copy the same identifier into the [academic example in README.md](README.md#academic-configuration). Keep the [anonymous example](README.md#migrating-dblp-to-v1) free of `app` and verify its separate interval and rate windows.
-2. Move the relevant `CHANGELOG.md` entries from `Unreleased` into a dated release section.
-3. Refresh the lockfile if dependencies or dependency metadata changed:
+2. Keep `Unreleased` in `CHANGELOG.md` and give the release its own section. For v0.29.0, keep the notes undated and use GitHub Releases for the actual publication date. The reviewed merge commit must stay unchanged through the transition.
+3. Synchronize the project entry in `uv.lock` even when only the version changes. For a version-only update, verify that dependency versions and hashes stay unchanged.
 
    ```bash
    uv lock
+   uv lock --check
    ```
 
 4. Run the complete local gate:

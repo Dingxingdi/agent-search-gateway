@@ -137,7 +137,7 @@
 <body>
   <header>
     <div class="page">
-      <span class="eyebrow">Version {{PROJECT_VERSION}} · alpha</span>
+      <span class="eyebrow">Source version {{PROJECT_VERSION}} · alpha</span>
       <h1>agent-search-gateway</h1>
       <p>
         A local foreground daemon and thin CLI for aggregated web and academic search,
@@ -160,16 +160,21 @@
       <a href="https://pypi.org/project/agent-search-gateway/#history">PyPI</a>
       before using a version from this page. If your installed version sorts higher,
       <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#upgrade-or-uninstall">save your configuration and switch explicitly</a>.</p>
-    <p>For the v12.0.0 checkout shown below, use its
-      <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/v12.0.0/README.md">tagged guide</a>
-      and <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/v12.0.0/config.example.toml">configuration template</a>.</p>
-    <p>Use Python 3.11 or newer on a Unix-like system with uv. For a checkout, choose one
-      install command below. The commented alternative includes the MCP server dependencies.</p>
-    <pre><code>git clone --branch v12.0.0 https://github.com/Dingxingdi/agent-search-gateway.git
+    <p>These docs follow the default branch and can change before a release.
+      Use the v0.29.0 example only after verified publication. For another release,
+      substitute its exact tag. Use Python 3.11 or newer on a Unix-like system with uv.
+      Choose one install command. The commented alternative includes MCP dependencies.</p>
+    <pre><code>git clone --branch v0.29.0 https://github.com/Dingxingdi/agent-search-gateway.git
 cd agent-search-gateway
 uv tool install .
 # For MCP, replace the last command with
-# uv tool install '.[mcp]'</code></pre>
+# uv tool install '.[mcp]'
+asg --version</code></pre>
+    <p>Use <code>README.md</code> and <code>config.example.toml</code> from the tag matching
+      <code>asg --version</code>. For a source checkout use both files at the installed commit.
+      If you run v0.28.0, follow its
+      <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/19d01878b82f01f9b7b0af30f4222c50a4719970/README.md#provider-configuration-migration">original guide</a>
+      for Native endpoint arrays and provider-level LLM protocols.</p>
     <p>See the <a href="https://github.com/Dingxingdi/agent-search-gateway#installation">installation guide</a>
       for direct Git installs, GitHub Release files, and upgrades. Use PyPI only after verified
       publication of your chosen version.</p>
@@ -177,7 +182,7 @@ uv tool install .
     <section id="provider-options">
       <h2>Provider options</h2>
       <p>The Search selector below requires v0.28.0 or later. The v0.27.0 CLI rejects this syntax.
-        Use the configuration for your installed version. The current source examples replace
+        Use the configuration for your installed version. The v0.29.0 source examples replace
         v0.28.0 endpoint arrays with explicit instance rows.</p>
       <p>Before upgrading, save the old package and configuration together.
         An omitted <code>enabled</code> now turns an instance on. Check older Agent rows

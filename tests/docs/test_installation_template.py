@@ -11,10 +11,12 @@ from unittest.mock import Mock
 
 import pytest
 
+import agent_search_gateway
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.support.template_config import assert_fresh_template
 
 _ROOT = Path(__file__).parents[2]
+_VERSION = agent_search_gateway.__version__
 _TEMPLATE = (_ROOT / "config.example.toml").read_bytes()
 _RAW = "https://raw.githubusercontent.com/Dingxingdi/agent-search-gateway/refs/tags"
 
@@ -41,7 +43,7 @@ class _Response(BytesIO):
         self.status = status
 
 
-def _project(version: str = "7.1.0", name: str = "agent-search-gateway") -> _Response:
+def _project(version: str = _VERSION, name: str = "agent-search-gateway") -> _Response:
     return _Response(f'[project]\nname="{name}"\nversion="{version}"\n'.encode())
 
 
@@ -53,7 +55,7 @@ def destination(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.fixture(autouse=True)
 def cli(monkeypatch: pytest.MonkeyPatch) -> Mock:
-    command = Mock(return_value="agent-search-gateway 7.1.0\n")
+    command = Mock(return_value=f"agent-search-gateway {_VERSION}\n")
     monkeypatch.setattr(subprocess, "check_output", command)
     return command
 
@@ -68,16 +70,24 @@ def download(monkeypatch: pytest.MonkeyPatch) -> Mock:
 @pytest.mark.parametrize(
     ("version", "tag"),
     [
-        ("12.0.0", "v12.0.0"),
-        ("0.10.2rc0", "v0.10.2-rc.0"),
-        ("12.0.0a14", "v12.0.0-pre.14"),
+        ("0.29.0", "v0.29.0"),
+        ("0.29.0rc0", "v0.29.0-rc.0"),
+        ("0.29.0a14", "v0.29.0-pre.14"),
     ],
 )
 def test_installs_matching_candidate_template(
-    destination: Path, cli: Mock, download: Mock, version: str, tag: str
+    destination: Path,
+    cli: Mock,
+    download: Mock,
+    version: str,
+    tag: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cli.return_value = f"agent-search-gateway {version}\n"
-    download.side_effect = [_project(version), _Response(_TEMPLATE, length=len(_TEMPLATE))]
+    template = _TEMPLATE.replace(
+        f"agent-search-gateway_{_VERSION}".encode(), f"agent-search-gateway_{version}".encode()
+    )
+    download.side_effect = [_project(version), _Response(template, length=len(template))]
     _run()
     assert cli.call_args.args[0] == ["agent-search-gateway", "--version"]
     assert [call.args[0] for call in download.call_args_list] == [
@@ -85,8 +95,20 @@ def test_installs_matching_candidate_template(
         f"{_RAW}/{tag}/config.example.toml",
     ]
     assert list(destination.parent.iterdir()) == [destination]
-    assert destination.read_bytes() == _TEMPLATE
+    assert destination.read_bytes() == template
+    monkeypatch.setattr(agent_search_gateway, "__version__", version)
     assert_fresh_template(destination)
+
+
+def test_installer_rejects_wrong_dblp_release(destination: Path, download: Mock) -> None:
+    stale = _TEMPLATE.replace(
+        f"agent-search-gateway_{_VERSION}".encode(), b"agent-search-gateway_0.28.0"
+    )
+    assert stale != _TEMPLATE
+    download.side_effect = [_project(), _Response(stale)]
+    with pytest.raises(ValueError, match="DBLP"):
+        _run()
+    assert not os.path.lexists(destination)
 
 
 def test_installer_rejects_version_matched_pre_instance_template(
@@ -207,7 +229,7 @@ def test_installer_rejects_builtin_provider_type(
 
 
 def test_installer_rejects_legacy_provider_roots(destination: Path, download: Mock) -> None:
-    download.side_effect = [_project("7.1.0"), _Response(b"[web_providers.tavily]")]
+    download.side_effect = [_project(), _Response(b"[web_providers.tavily]")]
     with pytest.raises(ValueError, match="Obsolete provider settings"):
         _run()
     assert download.call_count == 2

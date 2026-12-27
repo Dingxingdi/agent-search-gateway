@@ -190,6 +190,55 @@ def test_stub_environment_distinguishes_keys_and_contacts_by_field() -> None:
     assert env["CONTACT"] == "docs@example.test"
 
 
+def test_unified_release_matches_dblp_and_migration_notice() -> None:
+    from scripts.release_migration.manifest import load_manifest
+
+    history = {row.target_tag: row for row in load_manifest()}
+    old = history["v0.28.0"]
+    assert old.source_tag == "v12.0.0" and old.mode == "rebuild"
+    assert old.source_commit == "19d01878b82f01f9b7b0af30f4222c50a4719970"
+    assert old.target_oid == "594865f21b39420f2d89e4dfd5f60cea80e4647b"
+    assert old.target_commit == "52be7f87d1c47037a23cd87bad8f079e9e23c153"
+
+    version = "0.29.0"
+    assert f"v{version}" not in history
+    project = tomllib.loads((_ROOT / "pyproject.toml").read_text("utf-8"))["project"]
+    assert project["version"] == version
+    assert agent_search_gateway.__version__ == version
+    lock = tomllib.loads((_ROOT / "uv.lock").read_text("utf-8"))
+    [package] = [item for item in lock["package"] if item["name"] == "agent-search-gateway"]
+    assert package["version"] == version
+
+    template = tomllib.loads((_ROOT / "config.example.toml").read_text("utf-8"))
+    [academic] = [
+        row
+        for row in template["providers"]["dblp"]["instances"]
+        if row["endpoint"] == "search_publ" and row["interface"] == "academic"
+    ]
+    identifier = f"agent-search-gateway_{version}"
+    assert academic["extra_body"]["app"] == identifier
+    readme = (_ROOT / "README.md").read_text("utf-8")
+    assert f'extra_body.app = "{identifier}"' in readme
+    assert f"@v{version}'" in readme
+    assert f"agent_search_gateway-{version}-py3-none-any.whl" in readme
+    assert f"agent_search_gateway-{version}.tar.gz" in readme
+
+    site = (_ROOT / "docs/site/index.html").read_text("utf-8")
+    assert "Source version {{PROJECT_VERSION}}" in site
+    for document in (readme, site):
+        assert f"v{version}" in document and "after verified publication" in document.lower()
+        assert f"/blob/{old.source_commit}/README.md#provider-configuration-migration" in document
+        assert "enabled = false" in document
+
+    policy = (_ROOT / "docs/public-interface.md").read_text("utf-8")
+    assert f"v{version}" in policy and f"/blob/{old.source_commit}/" in policy
+    changelog = (_ROOT / "CHANGELOG.md").read_text("utf-8")
+    assert f"\n## [{version}]\n" in changelog
+    notes = changelog.split(f"## [{version}]\n", 1)[1].split("\n## ", 1)[0]
+    assert "enabled = false" in notes and "Status" in notes and "rollback" in notes
+    assert "README.md#provider-configuration-migration" in notes
+
+
 def test_dblp_template_identifies_this_package() -> None:
     raw = tomllib.loads((_ROOT / "config.example.toml").read_text(encoding="utf-8"))
     dblp = raw.get("providers", {}).get("dblp", {})
@@ -209,14 +258,14 @@ def test_dblp_template_guard_requires_prerelease_suffix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
 ) -> None:
     source = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
-    current = "agent-search-gateway_" + agent_search_gateway.__version__
-    base = "agent-search-gateway_12.0.0"
-    monkeypatch.setattr(agent_search_gateway, "__version__", "12.0.0" + suffix)
+    version = agent_search_gateway.__version__
+    current = f"agent-search-gateway_{version}"
+    monkeypatch.setattr(agent_search_gateway, "__version__", version + suffix)
     copy = tmp_path / "config.toml"
-    copy.write_text(source.replace(current, base), encoding="utf-8")
+    copy.write_text(source, encoding="utf-8")
     with pytest.raises(AssertionError):
         assert_fresh_template(copy)
-    copy.write_text(source.replace(current, base + suffix), encoding="utf-8")
+    copy.write_text(source.replace(current, current + suffix), encoding="utf-8")
     assert_fresh_template(copy)
 
 

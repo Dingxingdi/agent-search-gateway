@@ -8,6 +8,16 @@ The first public release is `v0.1.0`. The [historical mapping](docs/designs/arch
 
 ## [Unreleased]
 
+## [0.29.0]
+
+See [GitHub Releases](https://github.com/Dingxingdi/agent-search-gateway/releases) for publication status and the release date.
+
+### Changed
+
+- **Breaking configuration change.** Native, LLM and Agent operations now share the `[[providers.<provider>.instances]]` format. Supply a name and interface for each row, an endpoint for Native and LLM rows, and a protocol for each LLM row. One LLM credential pool can serve several protocols when every member supports all enabled combinations.
+- **Check inactive instances before restarting.** Omitting `enabled` now turns an instance on and can trigger paid calls. Set `enabled = false` on every previously inactive row, including older Agent rows that can still pass validation. Follow the [manual migration and rollback guide](README.md#provider-configuration-migration) and run `asg doctor` on a copy.
+- **Upgrade the daemon, CLI and MCP server together.** Status now includes each public LLM instance’s protocol and endpoint. Mixed versions can make the inventory unavailable. Check `asg status` and MCP `status` after restarting. For rollback, restore the saved package and its original configuration together and restart the matching services.
+
 ## [0.28.0] - 2026-12-25
 
 ### Changed
