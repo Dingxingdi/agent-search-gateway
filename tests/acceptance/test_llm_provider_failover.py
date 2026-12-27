@@ -14,7 +14,7 @@ import pytest
 
 from agent_search_gateway.config import load_toml
 from agent_search_gateway.contracts.instances import InstanceKey
-from agent_search_gateway.contracts.requests import URLFetchRequest
+from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, URLFetchRequest
 from agent_search_gateway.contracts.results import ErrorResponse
 from agent_search_gateway.daemon.protocol import send_request
 from agent_search_gateway.daemon.server import ForegroundDaemon
@@ -25,6 +25,7 @@ from agent_search_gateway.llm.prompts import (
     fetch_content_messages,
     focus_summary_messages,
     judge_messages,
+    llm_search_messages,
     safety_messages,
 )
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
@@ -49,6 +50,8 @@ from tests.support.agent_cli import write_fake_cli
 from tests.support.agent_search import web_markdown
 from tests.support.controlled import ControlledProvider
 from tests.support.http import llm_text_response
+from tests.support.mixed_llm import ENDPOINTS as _ENDPOINTS
+from tests.support.mixed_llm import mixed_instance, mixed_runtime, mixed_toml
 from tests.support.unified_quotas import QuotaClock, quota_runtime
 from tests.support.unified_search import (
     LATE_LAST,
@@ -81,12 +84,82 @@ def paths(tmp_path: Path) -> RuntimePaths:
     return RuntimePaths(tmp_path / "config.toml", tmp_path / "daemon.sock", tmp_path / "results")
 
 
-_ENDPOINTS = {
-    "chat_completions": ("openai", "/v1/chat/completions", "authorization"),
-    "responses": ("openai", "/v1/responses", "authorization"),
-    "messages": ("anthropic", "/v1/messages", "x-api-key"),
-    "interactions": ("gemini", "/v1beta/interactions", "x-goog-api-key"),
-}
+@pytest.mark.parametrize("reverse_rows", [False, True])
+@pytest.mark.parametrize("reverse_calls", [False, True])
+async def test_one_alias_routes_four_pairs_with_one_rotation(
+    tmp_path: Path, reverse_rows: bool, reverse_calls: bool
+) -> None:
+    rows = tuple(reversed(_ENDPOINTS)) if reverse_rows else tuple(_ENDPOINTS)
+    endpoints = tuple(reversed(_ENDPOINTS)) if reverse_calls else tuple(_ENDPOINTS)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        reply = web_markdown(f"https://example.test/{model}", model + " result")
+        return llm_text_response(request, reply)
+
+    async with mixed_runtime(tmp_path, mixed_toml(rows), respond) as (runtime, calls):
+        for index, endpoint in enumerate(endpoints):
+            name = f"web-{endpoint}"
+            question = f"Find {endpoint}"
+            search = SearchRequest(question=question, providers={"mixed": (SearchEntry(name),)})
+            path = await runtime.search_orchestrator.search(search, request_id=f"{index:08d}")
+            assert json.loads(Path(path).read_text()) == {
+                "type": "web",
+                "url": f"https://example.test/{name}",
+                "abstract": name + " result",
+            }
+            assert len(calls) == index + 1
+            calls[-1].check(endpoint, name, llm_search_messages(question))
+    assert [call.member for call in calls] == ["A", "B", "A", "B"]
+
+
+@pytest.mark.parametrize(
+    ("sibling", "endpoint", "model", "options"),
+    [
+        ("web-chat_completions", "chat_completions", "web-chat_completions", {}),
+        ("web-messages", "messages", "web-messages", {}),
+        ("web-interactions", "interactions", "web-interactions", {}),
+        ("other-model", "responses", "other-model", {}),
+        ("other-default", "responses", "web-responses", {"temperature": 0.25}),
+    ],
+)
+async def test_interleaved_mixed_search_keeps_each_invocation_private(
+    tmp_path: Path, sibling: str, endpoint: str, model: str, options: dict[str, object]
+) -> None:
+    toml = (
+        mixed_toml()
+        + mixed_instance("other-model", "web", "responses")
+        + mixed_instance(
+            "other-default", "web", "responses", model="web-responses", options="temperature = 0.25"
+        )
+    )
+    gate = ControlledProvider()
+    labels = iter(("held", "sibling", "again"))
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        label = next(labels)
+        reply = llm_text_response(request, web_markdown(f"https://example.test/{label}", label))
+        return await gate.run(reply) if label == "held" else reply
+
+    async with mixed_runtime(tmp_path, toml, respond) as (runtime, calls), asyncio.timeout(3):
+
+        async def lookup(entry: SearchEntry, label: str, request_id: str) -> None:
+            query = SearchRequest(question=label, providers={"mixed": (entry,)})
+            path = await runtime.search_orchestrator.search(query, request_id=request_id)
+            assert json.loads(Path(path).read_text())["abstract"] == label
+
+        async with asyncio.TaskGroup() as group:
+            held = SearchEntry("web-responses", {"temperature": 0.75})
+            group.create_task(lookup(held, "held", "00000001"))
+            await gate.entered.wait()
+            await lookup(SearchEntry(sibling), "sibling", "00000002")
+            gate.release.set()
+        await lookup(SearchEntry("web-responses"), "again", "00000003")
+
+    first, second, third = calls
+    first.check("responses", "web-responses", llm_search_messages("held"), temperature=0.75)
+    second.check(endpoint, model, llm_search_messages("sibling"), **options)
+    third.check("responses", "web-responses", llm_search_messages("again"))
 
 
 def _alias(

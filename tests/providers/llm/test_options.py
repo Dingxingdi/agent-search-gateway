@@ -1,6 +1,7 @@
 import json
 import time
 from functools import partial
+from pathlib import Path
 
 import httpx
 import pytest
@@ -11,6 +12,7 @@ from agent_search_gateway.contracts.options import OptionError
 from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, parse_search_request
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ConfigFailure, ErrorCode, InputFailure, ProtocolFailure
+from agent_search_gateway.llm.prompts import llm_search_messages
 from agent_search_gateway.llm.stages import llm_search_markdown
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.http import HttpExecutor
@@ -26,7 +28,85 @@ from tests.support.fakes import FakeLLMClient
 from tests.support.instance_config import declare
 from tests.support.llm_stages import pooled_test_llm
 from tests.support.logging import structured_test_logger
+from tests.support.mixed_llm import mixed_runtime, mixed_toml
 from tests.support.native_config import resolve_with_postprocessor
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "override"),
+    [
+        ("chat_completions", {"model": "other"}),
+        ("chat_completions", {"messages": []}),
+        ("responses", {"store": True}),
+        ("responses", {"background": True}),
+        ("messages", {"max_tokens": 0}),
+        ("messages", {"max_tokens": True}),
+        ("interactions", {"store": True}),
+        ("interactions", {"previous_interaction_id": "prior"}),
+        ("interactions", {"continuation_token": "prior"}),
+    ],
+)
+async def test_mixed_search_enforces_selected_pair_before_sending(
+    tmp_path: Path, endpoint: str, override: dict[str, object]
+) -> None:
+    entry = SearchEntry(f"web-{endpoint}", override)
+    query = SearchRequest(question="find", providers={"mixed": (entry,)})
+    async with mixed_runtime(tmp_path, mixed_toml(), lambda _: httpx.Response(500)) as (
+        runtime,
+        calls,
+    ):
+        with pytest.raises(InputFailure) as caught:
+            await runtime.search_orchestrator.search(query, request_id="00000001")
+        assert caught.value.code is ErrorCode.BAD_REQUEST
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "payload", "category"),
+    [
+        ("chat_completions", {"choices": []}, "invalid_envelope"),
+        (
+            "responses",
+            {"status": "completed", "output": [{"type": "function_call"}]},
+            "provider_response",
+        ),
+        (
+            "messages",
+            {
+                "type": "message",
+                "role": "assistant",
+                "stop_reason": "max_tokens",
+                "content": [{"type": "text", "text": "partial"}],
+            },
+            "provider_response",
+        ),
+        (
+            "interactions",
+            {"status": "completed", "steps": [{"type": "function_call"}]},
+            "provider_response",
+        ),
+    ],
+)
+async def test_mixed_pair_classifies_its_own_unusable_response(
+    tmp_path: Path, endpoint: str, payload: dict[str, object], category: str
+) -> None:
+    name = f"web-{endpoint}"
+    search = SearchRequest(question="find", providers={"mixed": (SearchEntry(name),)})
+    messages = llm_search_messages("find")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    async with mixed_runtime(tmp_path, mixed_toml(), respond) as (runtime, calls):
+        [call] = prepare_plan(search, runtime.bindings.search_view).require_calls()
+        assert isinstance(call, LLMCall)
+        with pytest.raises(ProtocolFailure) as caught:
+            await call.client.complete_text(call.invocation, messages)
+        assert caught.value.code is ErrorCode.PROTOCOL_ERROR
+        assert caught.value.diagnostics["category"] == category
+    assert [attempt.member for attempt in calls] == ["A", "B"]
+    for attempt in calls:
+        attempt.check(endpoint, name, messages)
 
 
 @pytest.mark.parametrize(
