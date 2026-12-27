@@ -5,6 +5,11 @@ Search and Fetch remain independent capabilities of the same provider.
 
 ## Replace the existing You.com table
 
+Use the fragment from the same version as your daemon. When upgrading from
+an older format, [migrate the whole file on a copy](../README.md#provider-configuration-migration)
+first. In this format, omitting `enabled` activates a row. Review older Agent
+rows and set `enabled = false` on every instance you want to keep off.
+
 The [main example configuration](../config.example.toml) retains its original
 disabled REST configuration. To use only free MCP, replace the entire
 `[providers.youcom]` table, including all instances and every
@@ -42,7 +47,10 @@ request.
 
 Use the exact complete URL `https://api.you.com/mcp/free`. The adapter sends MCP
 tool calls to that endpoint without appending REST Search or Fetch paths.
-The `search` and `contents` instances share the same member. Select Search with `asg search --keywords retrieval --providers '{"youcom":[{"instance":"search"}]}'`. Use `asg status` to confirm these names after a restart.
+The `search` and `contents` instances share the same member. When replacing
+a customized table, preserve its instance names or update Search selectors,
+Fetch order and option keys that refer to them. With the names above, select
+Search with `asg search --keywords retrieval --providers '{"youcom":[{"instance":"search"}]}'`.
 
 With this sample, `you-search` receives the query without a `count` and
 `you-extract` receives only the target URL. Leave Fetch options empty for

@@ -6,7 +6,7 @@ The release workflow targets GitHub Releases and PyPI with the same wheel and so
 
 ## Prepare a release
 
-1. Choose the version and update it in both `pyproject.toml` and `src/agent_search_gateway/__init__.py`. Set `providers.dblp.search_publ[0].extra_body.app` in `config.example.toml` to `agent-search-gateway_` followed by that exact Python version, including any `rcN` or `aN` suffix. Copy the same identifier into the [academic example in README.md](README.md#academic-configuration).
+1. Choose the version and update it in both `pyproject.toml` and `src/agent_search_gateway/__init__.py`. In `config.example.toml`, find the `[[providers.dblp.instances]]` row with `endpoint = "search_publ"` and `interface = "academic"`. Set its `extra_body.app` to `agent-search-gateway_` followed by that exact Python version, including any `rcN` or `aN` suffix. Copy the same identifier into the [academic example in README.md](README.md#academic-configuration). Keep the [anonymous example](README.md#migrating-dblp-to-v1) free of `app` and verify its separate interval and rate windows.
 2. Move the relevant `CHANGELOG.md` entries from `Unreleased` into a dated release section.
 3. Refresh the lockfile if dependencies or dependency metadata changed:
 
@@ -27,7 +27,7 @@ The release workflow targets GitHub Releases and PyPI with the same wheel and so
    uv build
    ```
 
-   Verify the [manual migration](README.md#provider-configuration-migration) against a private copy, including both processing pool examples. Confirm the release template, CLI, daemon and optional MCP server agree on the instances shown by `asg status`. Keep the previous package and its matching configuration together for rollback.
+   Verify the [manual migration](README.md#provider-configuration-migration) against a private copy, including both processing pool examples. Compare enabled and disabled rows with the previous version, including Agent rows with no switch and internal `processing` and `resolve` rows. Run the candidate's doctor on the copy. Confirm the matching CLI and MCP server report the daemon's enabled public rows, including LLM protocol, endpoint and model. Keep the previous package and its matching configuration together for rollback.
 
 5. Merge the release preparation pull request and verify that the required `verify` check passes on `main`.
 

@@ -331,9 +331,9 @@ Keep secrets in the credential system. Option values reach the provider and can 
 
 ### HTTP provider configuration
 
-Declare each provider once. Use one `[[providers.<name>.instances]]` row per operation. Every row needs a nonblank `name` and `interface`, even when disabled. Names are case-sensitive and unique within a provider. Omitted `enabled` means `true`. Before restarting, set `enabled = false` on previously disabled instances, including old Agent rows already carrying a name and interface. See [provider configuration migration](../README.md#provider-configuration-migration).
+Declare each provider once. Give each operation or set of defaults its own `[[providers.<name>.instances]]` row. Every row needs a nonblank `name` and `interface`, even when disabled. Names are case-sensitive and unique within a provider across all interfaces and endpoints. Only TOML booleans are valid for `enabled`. Omitted `enabled` means `true`. Before restarting, set `enabled = false` on previously disabled instances, including old Agent rows already carrying a name and interface. See [provider configuration migration and rollback](../README.md#provider-configuration-migration).
 
-Native rows require a registered `endpoint` and a supported interface. LLM rows require both `protocol` and `endpoint`. Agent rows accept an optional model and reject `protocol`, `endpoint` and `extra_body`. The array determines declaration order. Old endpoint arrays, provider-level `protocol` and `api_endpoint` are rejected.
+Native rows require a registered `endpoint` with a supported interface (`web`, `academic`, `fetch` or internal `resolve`). They reject `protocol` and `model`. LLM rows require both `protocol` and `endpoint` for `web`, `academic`, `fetch` or internal `processing`. Agent rows support only `web`, `academic` and `fetch`. They accept an optional model and reject `protocol`, `endpoint` and `extra_body`. The array determines declaration order. Old endpoint arrays, provider-level `protocol` and `api_endpoint` are rejected.
 
 **Breaking configuration change:** every enabled or referenced HTTP Web, academic, OA and LLM provider requires a nonempty ordered `credentials` array, declared with `[[providers.<name>.credentials]]`. Put existing endpoint fields, environment-variable authentication references and optional limits in each member. Endpoint names remain `api_url` or the provider's existing dedicated fields; TinyFish retains both `search_api_url` and `fetch_api_url`. Provider tables retain `use_proxy` and shared options. Each instance carries its own defaults. Configure Search defaults separately from Fetch invocations. Write provider fields before its first credentials table and use full paths for subsequent business subtables.
 
@@ -536,6 +536,8 @@ Under `[input_limits]`, the defaults are `llm_request_body_bytes = 131072` for t
 ### LLM endpoint configuration
 
 For each custom LLM, set `type = "llm"` under `[providers.<name>]`. Set both `protocol` and `endpoint` on each instance. All credentials must support all enabled pairs and models in the pool. Each credential's `api_key_env` names the daemon environment variable containing its key. The gateway appends the fixed path to the credential's `api_url`. Use a base URL without the endpoint suffix.
+
+[Different protocols can share one pool](../README.md#mixed-protocols-in-one-pool). All instances share the provider’s credential order and selection strategy. Each member’s limits apply across those instances. There is no per-instance credential filter or model discovery. Split incompatible connections across LLM providers and update the affected references. Credentials using the same key still share quota.
 
 | `protocol` / `endpoint` | Example base URL | Fixed path | Request headers |
 |---|---|---|---|

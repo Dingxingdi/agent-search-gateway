@@ -176,10 +176,16 @@ uv tool install .
 
     <section id="provider-options">
       <h2>Provider options</h2>
-      <p>The example below requires v0.28.0 or later. The v0.27.0 CLI rejects this syntax.</p>
-      <p>Stop the old daemon and <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#provider-configuration-migration">migrate your configuration and clients together</a>.
-        Run <code>asg doctor</code>, start the daemon and check <code>asg status</code> in another terminal.
-        With the <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#named-instance-example">named instance example</a>,
+      <p>The Search selector below requires v0.28.0 or later. The v0.27.0 CLI rejects this syntax.
+        Use the configuration for your installed version. The current source examples replace
+        v0.28.0 endpoint arrays with explicit instance rows.</p>
+      <p>Before upgrading, save the old package and configuration together.
+        An omitted <code>enabled</code> now turns an instance on. Check older Agent rows
+        and set <code>enabled = false</code> on every inactive row.
+        Follow the <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#provider-configuration-migration">manual migration and rollback steps</a>.
+        Run <code>asg doctor</code> on a copy before switching the daemon, CLI and MCP server together.
+        Check <code>asg status</code> and MCP status after restarting.</p>
+      <p>With the <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#named-instance-example">named instance example</a>,
         this selects Tavily’s deep search once. Omitting <code>instance</code> also selects fast and can add charges.</p>
       <pre><code>asg search --question &#39;Which studies evaluate retrieval?&#39; --providers &#39;{&quot;tavily&quot;:[{&quot;instance&quot;:&quot;deep&quot;,&quot;extra_body&quot;:{&quot;max_results&quot;:5}}]}&#39;</code></pre>
       <p><strong>Migrating to v0.23.0.</strong> Omitted request fields can change results and costs.

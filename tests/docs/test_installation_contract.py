@@ -147,6 +147,31 @@ def test_source_aware_upgrade_and_removal() -> None:
     assert guide.index("agent-search-gateway stop") < guide.index("uv tool uninstall")
 
 
+def test_installation_routes_existing_users_to_safe_migration() -> None:
+    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    install = _section(readme, "### Version-matched configuration")
+    assert "v0.28.0" in install and "endpoint arrays" in install
+    assert "/blob/19d01878b82f01f9b7b0af30f4222c50a4719970/README.md#" in install
+    assert "#provider-configuration-migration" in install.split("```bash", 1)[0]
+    assert "omitted `enabled`" in install and "`enabled = false`" in install
+    migration = _section(readme, "### Provider configuration migration")
+    assert migration.index("Back up") < migration.index("asg doctor") < migration.index("asg start")
+    rollback = migration.partition("Roll back")[2]
+    assert "saved package" in rollback and "original configuration" in rollback
+    assert "MCP" in rollback and "CLI" in rollback
+    for path in ("docs/public-interface.md", "docs/site/index.html", "docs/youcom-free-mcp.md"):
+        document = (_ROOT / path).read_text(encoding="utf-8")
+        assert "README.md#provider-configuration-migration" in document, path
+        assert "enabled = false" in document and "Agent" in document, path
+    policy = (_ROOT / "docs/public-interface.md").read_text(encoding="utf-8")
+    assert "README.md#mixed-protocols-in-one-pool" in policy
+    rates = (_ROOT / "docs/provider-rate-limits.md").read_text(encoding="utf-8")
+    assert "omitting `interface` in the configuration selects one default" not in rates
+    release = (_ROOT / "RELEASING.md").read_text(encoding="utf-8")
+    assert "providers.dblp.instances" in release and 'endpoint = "search_publ"' in release
+    assert "providers.dblp.search_publ" not in release
+
+
 def test_site_and_release_guides_link_to_tested_installation() -> None:
     site = (_ROOT / "docs/site/index.html").read_text(encoding="utf-8")
     assert "/main/config.example.toml" not in site

@@ -134,6 +134,46 @@ request_timeout_seconds = 180.0
     assert not destination.parent.exists() or not list(destination.parent.iterdir())
 
 
+def test_installer_rejects_previous_instance_template(
+    destination: Path, cli: Mock, download: Mock
+) -> None:
+    legacy = (_ROOT / "tests/fixtures/instance_config/legacy.toml").read_bytes()
+    cli.return_value = "agent-search-gateway 0.28.0\n"
+    download.side_effect = [_project("0.28.0"), _Response(legacy)]
+    with pytest.raises(ValueError, match="Obsolete endpoint array"):
+        _run()
+    assert not os.path.lexists(destination)
+    assert download.call_args.args[0] == f"{_RAW}/v0.28.0/config.example.toml"
+
+
+def test_installer_accepts_omitted_enabled_flags(destination: Path, download: Mock) -> None:
+    candidate = _TEMPLATE.replace(b"\nenabled = true\n", b"\n")
+    assert candidate != _TEMPLATE
+    download.side_effect = [_project(), _Response(candidate)]
+    _run()
+    assert destination.read_bytes() == candidate
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        '[[providers.antigravity.instances]]\ninterface = "processing"',
+        '[[providers.tavily.instances]]\ninterface = "processing"\nendpoint = "search"',
+        '[providers.relay]\ntype = "llm"\n[[providers.relay.instances]]\n'
+        'interface = "processing"\nprotocol = "anthropic"\nendpoint = "responses"',
+    ],
+    ids=["agent", "native", "llm"],
+)
+def test_installer_rejects_invalid_disabled_combinations(
+    destination: Path, download: Mock, declaration: str
+) -> None:
+    candidate = _TEMPLATE + f'\n{declaration}\nname = "stage"\nenabled = false\n'.encode()
+    download.side_effect = [_project(), _Response(candidate)]
+    with pytest.raises(ValueError):
+        _run()
+    assert not os.path.lexists(destination)
+
+
 def test_installer_rejects_legacy_provider_roots(destination: Path, download: Mock) -> None:
     download.side_effect = [_project("7.1.0"), _Response(b"[web_providers.tavily]")]
     with pytest.raises(ValueError, match="Obsolete provider settings"):
@@ -172,18 +212,19 @@ def test_unsupported_versions_never_guess_a_tag(
 def test_existing_config_skips_cli_and_download(
     destination: Path, cli: Mock, download: Mock, symlink: bool
 ) -> None:
+    original = (_ROOT / "tests/fixtures/instance_config/legacy.toml").read_bytes()
     destination.parent.mkdir(parents=True)
     if symlink:
         destination.symlink_to("absent")
     else:
-        destination.write_bytes(b"custom")
+        destination.write_bytes(original)
     _run()
     cli.assert_not_called()
     download.assert_not_called()
     if symlink:
         assert destination.readlink() == Path("absent") and not destination.exists()
     else:
-        assert destination.read_bytes() == b"custom"
+        assert destination.read_bytes() == original
 
 
 @pytest.mark.parametrize(

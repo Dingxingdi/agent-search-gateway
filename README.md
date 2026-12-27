@@ -36,11 +36,15 @@ The base install includes `agent-search-gateway-mcp`. You can run `agent-search-
 
 ### Version-matched configuration
 
-Named provider instances first appeared in v0.28.0. See the [original migration guide](https://github.com/Dingxingdi/agent-search-gateway/blob/19d01878b82f01f9b7b0af30f4222c50a4719970/README.md#provider-configuration-migration). For interface tables, see the [v0.27.0 guide](https://github.com/Dingxingdi/agent-search-gateway/blob/c2816c43c52850c43a48d93569d34ab3aa38071c/README.md). For the earlier layout, see the [v0.24.0 guide](https://github.com/Dingxingdi/agent-search-gateway/blob/485c8664699a3ed80475c63848c950d56a3c4c7a/README.md). These archived guides use the original numbering. Get `config.example.toml` from the exact release you installed. For a development checkout, use its own [template](config.example.toml). The downloader below requires an official release that matches the installed version and ships an instance template.
+**Existing installation?** Follow the [manual migration and rollback steps](#provider-configuration-migration) before replacing your package or restarting the daemon. In the new format an omitted `enabled` turns an instance on. Set `enabled = false` on every previously inactive row, especially old Agent rows that already have a name and interface.
+
+Named provider instances first appeared in v0.28.0. That version still uses Native endpoint arrays and provider-level LLM protocols. Use its [original migration guide](https://github.com/Dingxingdi/agent-search-gateway/blob/19d01878b82f01f9b7b0af30f4222c50a4719970/README.md#provider-configuration-migration). For interface tables, see the [v0.27.0 guide](https://github.com/Dingxingdi/agent-search-gateway/blob/c2816c43c52850c43a48d93569d34ab3aa38071c/README.md). For the earlier layout, see the [v0.24.0 guide](https://github.com/Dingxingdi/agent-search-gateway/blob/485c8664699a3ed80475c63848c950d56a3c4c7a/README.md). These archived guides use the original numbering.
+
+Get `config.example.toml` from the exact release you installed. For a development checkout, use its own [template](config.example.toml). The downloader below requires a matching official release with the new per-instance format. It rejects the v0.28.0 template even when the version matches.
 
 Upgrading to v0.23.0 changes which [provider request options](#migrating-provider-request-options) the gateway sends. For older files, also check the [v0.21.0 provider options migration](#provider-options-migration).
 
-With the installed CLI on your PATH, run this once using Python 3.11 or newer. It preserves any existing `~/.config/agent-search-gateway-cli/config.toml`, including a dangling symlink. For a new file it checks the official tag's package name and version, then downloads and checks that tag's `config.example.toml`.
+With the installed CLI on your PATH, run this once using Python 3.11 or newer. It skips the CLI check and download if `~/.config/agent-search-gateway-cli/config.toml` already exists, including a dangling symlink. For a new file it checks the official tag's package name and version, downloads the template and checks required sample rows and processing references. It publishes the complete file only if the path is still free. Use `doctor` for full validation after editing.
 
 | Installed package version | Official Git tag |
 |---|---|
@@ -82,6 +86,11 @@ def nonblank(value):
 
 
 def check_instances(providers):
+    public = ("web", "academic", "fetch")
+    pairs = (
+        ("openai", "chat_completions"), ("openai", "responses"),
+        ("anthropic", "messages"), ("gemini", "interactions"),
+    )
     for alias, provider in providers.items():
         if not isinstance(provider, dict):
             raise ValueError("Invalid provider")
@@ -102,14 +111,17 @@ def check_instances(providers):
             if type(active) is not bool or "api_endpoint" in row:
                 raise ValueError("Invalid instance settings")
             if alias == "antigravity":
-                if {"protocol", "endpoint", "extra_body"}.intersection(row):
+                if role not in public or {"protocol", "endpoint", "extra_body"}.intersection(row):
                     raise ValueError("Invalid Agent instance")
             elif not nonblank(row.get("endpoint")):
                 raise ValueError("Missing instance endpoint")
             elif provider.get("type") == "llm":
-                if not nonblank(row.get("protocol")) or (active and not nonblank(row.get("model"))):
+                pair = (row.get("protocol"), row["endpoint"])
+                if role not in (*public, "processing") or pair not in pairs:
+                    raise ValueError("Invalid LLM combination")
+                if (active or "model" in row) and not nonblank(row.get("model")):
                     raise ValueError("Incomplete LLM instance")
-            elif {"protocol", "model"}.intersection(row):
+            elif role not in (*public, "resolve") or {"protocol", "model"}.intersection(row):
                 raise ValueError("Invalid Native instance")
     for name in ("tavily", "openai_main"):
         for member in rows(providers.get(name), "credentials"):
@@ -250,7 +262,7 @@ agent-search-gateway start --debug
 
 ### Upgrade or uninstall
 
-Stop the foreground daemon first with `agent-search-gateway stop` from another terminal and wait for the foreground process to exit. Stop any separate MCP server before changing its installation.
+For an upgrade, [back up and validate a copy](#provider-configuration-migration) before switching. Stop the foreground daemon with `agent-search-gateway stop` from another terminal and wait for the foreground process to exit. Stop any separate MCP server before changing its installation.
 
 An old installation such as `12.0.0` sorts higher than every `0.x` release. An ordinary upgrade can leave it installed. Save your package, configuration and results together. After verifying the target on PyPI, replace the placeholder with its exact version and run `uv tool install --force 'agent-search-gateway==<published PEP 440 version>'` or `uv tool install --force 'agent-search-gateway[mcp]==<published PEP 440 version>'`. Check `agent-search-gateway --version` and follow that release’s migration guide before restarting. Keep the old configuration for rollback.
 
@@ -303,11 +315,11 @@ Enabled public instances:
 Read-only snapshot. Restart after configuration changes. This list does not indicate health or remaining quota.
 ```
 
-Status lists enabled public instances in declaration order. Copy the exact provider and instance names for Search. The type, interface, native endpoint name and configured model describe the instance. Fetch priority comes from configuration. Internal processing and OA resolution, credentials, URLs and options stay private. Choose non-sensitive aliases and model names because callers in the same trust domain can see them. A model name does not guarantee current access.
+Status lists enabled `web`, `academic` and `fetch` instances in declaration order. Copy the exact provider and instance names for Search. Each provider has a type and each instance has an interface. Native rows add `endpoint`. LLM rows add `protocol`, `endpoint` and `model`. Agent rows add only a configured model, if present. These fields describe the binding. Only names are selectors. Fetch priority comes from configuration. Internal processing and OA resolution, disabled instances, credentials, URLs and options stay private. Choose non-sensitive aliases and model names because callers in the same trust domain can see them. A model name does not guarantee current access.
 
 - A valid empty list adds `Enabled public instances: (none)` after the running line.
 - A missing socket produces only `[info] daemon not running`.
-- An older peer, invalid reply, exchange timeout or confirmed shutdown after connection adds `[info] provider list unavailable` after the running line. The CLI still exits 0. The enabled instances are unknown.
+- An older peer, invalid reply, exchange timeout or confirmed shutdown after connection adds `[info] provider list unavailable` after the running line. The CLI still exits 0 and advises checking versions and Agent switches. The enabled instances are unknown. MCP reports a tool error. A single incompatible LLM row invalidates the whole list in either upgrade direction. Follow the [migration steps](#provider-configuration-migration) to align the CLI, daemon and MCP server.
 
 For a valid invocation, only `LIVE` exits 0. Every other classified state exits 1. The informational `[info]` prefix for `MISSING` still exits 1. All classified outcomes write to stdout and leave stderr empty. Unexpected internal exceptions produce only `[fail] status internal error` followed by a newline to stderr and exit code 1, without a normal status line or traceback. Cancellation and interruption propagate. Ordinary argparse usage errors for invalid syntax retain exit code 2.
 
@@ -388,7 +400,19 @@ The results directory is created by the daemon as needed. The debug log is creat
 
 ### Provider configuration migration
 
-**Breaking change.** Stop the old daemon with `asg stop` before upgrading. Keep a private copy of `~/.config/agent-search-gateway-cli/config.toml` and the matching package version. Work on a copy. Neither the daemon nor `doctor` rewrites your file. Even empty legacy roots and mixed layouts are rejected.
+**Back up the working installation first.** Save the exact old package (including the MCP extra if used) together with a private copy of `~/.config/agent-search-gateway-cli/config.toml`. Record `asg --version` and the source or commit. Use the [guide for your installed version](#version-matched-configuration) to inventory each provider in the order the old parser actually resolved its endpoints and rows. Record the effective name, interface, enabled state, protocol, endpoint, model and options. Keep the Fetch order and all public and stage processing references and strategies. Keep credentials in their existing order and record only environment-variable names, never their values.
+
+**Check every switch before restarting.** In v0.28.0 an omitted `enabled` meant `false`. In the new format it means `true`. An old Agent row with a name and interface can already look valid. The loader and `doctor` cannot identify it as old. Set `enabled = false` on every formerly inactive row, including Agent instances, to avoid unintended calls. Compare both enabled and disabled lists by interface, including internal `resolve` and `processing` instances that Status never shows.
+
+**Edit a private copy.** Create a temporary home in your shell and edit only the copy in it. Neither the daemon nor `doctor` rewrites your file. Even empty legacy roots and mixed layouts are rejected.
+
+```bash
+review_home=$(mktemp -d) &&
+  mkdir -p "$review_home/.config/agent-search-gateway-cli" &&
+  cp "$HOME/.config/agent-search-gateway-cli/config.toml" "$review_home/.config/agent-search-gateway-cli/config.toml"
+```
+
+Write each instance’s previous effective `name` and `interface` explicitly. Preserve provider order and flatten the old endpoint groups in their original processing order so both Search expansion and Fetch priority stay stable. Names must be nonblank and unique across the provider, including disabled rows. References match case exactly. Keep zones, regions, contact references and limits. Enable at most one OA resolver.
 
 | Before migration | Change to make |
 |---|---|
@@ -401,13 +425,19 @@ The results directory is created by the daemon as needed. The debug log is creat
 | Flat Fetch options | Move fields into `options.<provider>.extra_body` or `options.<provider>.instances.<name>.extra_body`. |
 | `fetch_llm` pool models and parameters | Move them to enabled `processing` instances. Reference each by provider and instance. See [both migrations](#fetch-llm-configuration-migration). |
 | Search `interface` or `model` entries and family prefixes | Select by `instance` under the exact provider name. The gateway now preserves the original question, including leading and trailing whitespace. Keywords are still trimmed individually. |
-| Status consumers expecting arrays | Read each provider's `type` and `instances`. Keep all aliases and configured models safe to disclose. See the [public contract](docs/public-interface.md#named-instance-example). |
+| Status consumers | Read each provider's `type` and `instances`. Expect `protocol` and `endpoint` alongside each public LLM row's `interface` and `model`. Keep aliases and models safe to disclose. See the [public contract](docs/public-interface.md#named-instance-example). |
 
-**Check every switch before restarting.** Omitting `enabled` now means `true`. Set `enabled = false` on each formerly inactive row, including Agent rows that already have a name and interface. The loader cannot distinguish those rows from new declarations.
+**Validate before switching.** Use a separate installation of the target version with its CLI on PATH. Check `asg --version` and supply the environment variables referenced by the copy. In the same shell, run the following check after editing. It can probe enabled open-webSearch health endpoints. It cannot detect unintended activation, confirm model access or verify the live home’s permissions.
 
-Write each instance’s previous effective `name` and `interface` explicitly. Preserve provider order and flatten the old endpoint groups in their original processing order so both Search expansion and Fetch priority stay stable. Names must be nonblank and unique across the provider, including disabled rows. References match case exactly. Review credentials, zones, regions, contact information and limits when combining services. Enable at most one OA resolver.
+```bash
+HOME="$review_home" asg doctor
+```
 
-Install the matching package, CLI and optional MCP server together. Put the hand-edited configuration in place and run `asg doctor`. Resolve errors before starting `asg start` in the foreground. In another terminal, run `asg status`. Restart MCP, refresh client tool lists and check the expected calls before sending paid requests. If verification fails, stop the new daemon and restore **both** the previous package and its matching configuration. Run the previous version's doctor, start and status checks.
+Resolve failures on the copy and repeat the inventory comparison. Check the [named example](#named-instance-example) for a previously implicit Agent switch and the [processing examples](#fetch-llm-configuration-migration) for older pool layouts. If your v0.28.0 pools already use `provider` and `instance`, keep those pairs intact. Confirm each still names an enabled processing row.
+
+**Switch versions together.** Stop the old daemon with its own `asg stop`, wait for it to exit and stop the MCP server. Upgrade the daemon, CLI and MCP server together, then put the reviewed file at the normal path. In the normal home, verify `asg --version` and run `asg doctor`. Once it passes, run `asg start` in the foreground. Run `asg status` in a second terminal, restart MCP, refresh the tool list and call MCP `status`. Compare both public lists before sending paid requests. A running daemon with an unavailable list can indicate mismatched versions.
+
+**Roll back as a unit.** Stop the new daemon and MCP server. Reinstall the saved package with the same extras, restore its original configuration and switch the CLI and MCP launch commands back to that installation. Verify the old version, run its doctor, start the daemon and check both Status results again. Keep the failed copy separate for diagnosis.
 
 ### Named instance example
 
@@ -488,6 +518,12 @@ interface = "web"
 name = "general"
 enabled = true
 
+# Previously missing enabled, which kept this Agent off.
+[[providers.antigravity.instances]]
+name = "standby"
+interface = "web"
+enabled = false
+
 [fetch]
 order = [
   { provider = "tavily", instance = "basic" },
@@ -531,6 +567,59 @@ Set `type = "llm"` on each custom provider and choose a `protocol` and `endpoint
 The active LLM example uses Chat Completions. To enable another endpoint, uncomment its alias, credential and Search invocation in [config.example.toml](config.example.toml). Select a model available to your account. For post-processing, declare a processing instance and reference it in the shared Fetch pool or a stage pool. To generate a body, enable a separate `fetch` instance. Each invocation supplies its own native options in `extra_body`. For Anthropic Messages, set a positive integer `max_tokens` on every invocation, for example `extra_body = { max_tokens = 8192 }`.
 
 The commented examples show optional provider-hosted search tools. Keep the `tools` field to request one when the model supports it, or omit it for plain generation. Responses, Messages and Interactions use synchronous, single-turn calls and require a completed text result. Streaming, background polling, conversation continuation and client-executed tools are unsupported. Responses and Interactions always send `store = false`.
+
+#### Mixed protocols in one pool
+
+This complete example uses two Linkup endpoints. `standard` and `deep` share Search but have different depths. Only `standard` is active for Search until you change the switch. The `page` instance reads URLs. The LLM provider `relay` uses OpenAI Responses for Web Search and Anthropic Messages for internal processing. Replace the example relay URL and model IDs with ones your relay supports. Supply both named environment variables.
+
+```toml
+[providers.linkup]
+credentials = [{api_url = "https://api.linkup.so", api_key_env = "LINKUP_API_KEY"}]
+
+[[providers.linkup.instances]]
+name = "standard"
+interface = "web"
+endpoint = "search"
+extra_body.depth = "standard"
+
+[[providers.linkup.instances]]
+name = "deep"
+interface = "web"
+endpoint = "search"
+extra_body.depth = "deep"
+enabled = false
+
+[[providers.linkup.instances]]
+name = "page"
+interface = "fetch"
+endpoint = "fetch"
+
+[providers.relay]
+type = "llm"
+credentials = [{api_url = "https://relay.example.org", api_key_env = "RELAY_KEY"}]
+
+[[providers.relay.instances]]
+name = "research"
+interface = "web"
+protocol = "openai"
+endpoint = "responses"
+model = "research-model"
+
+[[providers.relay.instances]]
+name = "review"
+interface = "processing"
+protocol = "anthropic"
+endpoint = "messages"
+model = "review-model"
+extra_body.max_tokens = 8192
+
+[fetch_llm]
+providers = [{provider = "relay", instance = "review"}]
+```
+
+Any eligible member can serve either instance. Verify that every member supports both paths, authentication headers, models and options. The gateway does no capability discovery or routing by credential. If support differs, split the LLM provider into separate aliases with compatible credentials and update the processing references. Limits still apply across aliases that use the same key.
+
+To run Linkup once, use `asg search --keywords retrieval --providers '{"linkup":[{"instance":"standard"}]}'`. After enabling `deep`, omitting `instance` can trigger two paid searches. For Fetch, the [named example](#named-instance-example) shows how an instance override wins over a provider override and configured defaults without changing priority.
 
 ### Credential pools, provider limits and input sizes
 
@@ -1512,7 +1601,9 @@ enabled = true
 
 If upgrading from a release before v0.13.0, migrate any `global_default_llm` or direct Fetch invocation settings using the examples below.
 
-First [move your custom LLM definitions](#provider-configuration-migration) and retain their ordered credentials. Create an enabled `processing` instance for each distinct **resolved** model and complete set of options. Copy the full values after any historical inheritance. Each pool entry now contains only `provider` and `instance`. Fields are never inherited from another instance.
+If you already use processing instances, preserve each case-sensitive `(provider, instance)` reference, its pool and strategy. Copy the provider's former `protocol` and `api_endpoint` onto each related LLM row as `protocol` and `endpoint`, including disabled rows. Remove the old provider-level fields.
+
+For earlier configurations, first [move your custom LLM definitions](#provider-configuration-migration) and retain their ordered credentials. Create an enabled `processing` instance for each distinct **resolved** protocol, endpoint, model and complete set of options. Copy the full values after any historical inheritance. Each pool entry now contains only `provider` and `instance`. Fields are never inherited from another instance.
 
 Fetch has an ordered public array, `[[fetch_llm.providers]]`, and four independent ordered stage arrays: `[[fetch_llm.judge.providers]]`, `[[fetch_llm.safety.providers]]`, `[[fetch_llm.content_clean.providers]]` and `[[fetch_llm.focus_summary.providers]]`. Selection first considers currently ready stage candidates, then ready unshadowed public candidates. If stage candidates are temporarily limited while a public candidate is ready, the public candidate runs immediately; the scheduler waits only when all remaining candidates are temporarily unavailable. Either pool may be omitted or empty, but each of the four stages must have at least one effective candidate.
 
@@ -1709,7 +1800,7 @@ The provider name is fixed at `antigravity`. Its shared process limits cover Web
 | `min_interval_seconds` | Optional positive number, no default limit | Minimum time between CLI spawns |
 | `timeout_seconds` | Number, `300` | Representable finite positive number; no Gateway-imposed upper bound |
 | `pass_env` | Array of strings, `[]` | Additional environment-variable names, never values |
-| `instances` | Array of tables | Supply a unique `name` and an `interface`. Choose `web`, `academic` or `fetch` and set `enabled = true` for each desired instance. |
+| `instances` | Array of tables | Supply a unique `name` and an `interface`. Choose `web`, `academic` or `fetch`. Omitted `enabled` means true. To keep an instance off, set `enabled = false`. |
 | `model` on an instance | Optional string | A nonblank model slug, otherwise omit for the Harness default |
 
 Each of the four `fetch_llm` stages (judge, safety, content_clean, focus_summary)

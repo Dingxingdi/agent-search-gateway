@@ -28,6 +28,7 @@ from agent_search_gateway.contracts.requests import (
     parse_fetch_request,
     parse_search_request,
 )
+from agent_search_gateway.doctor.checks import run_doctor
 from agent_search_gateway.errors import ConfigFailure
 from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.providers.native.pooled import PooledAcademicProvider, PooledWebProvider
@@ -422,7 +423,6 @@ def test_template_rejects_native_option_in_credentials() -> None:
 async def test_example_config_resolves_each_credential_with_stub_secrets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enable_templates: bool
 ) -> None:
-    from agent_search_gateway.doctor.checks import run_doctor
 
     raw = load_toml(_ROOT / "config.example.toml")
     registry = builtin_definitions()
@@ -578,7 +578,87 @@ def test_template_judge_example_uses_only_its_processing_instance() -> None:
     assert judge.model == "gpt-4o" and judge.defaults == {"temperature": 0}
 
 
-def test_documented_fetch_pool_migrations_resolve_with_synthetic_credentials() -> None:
+async def test_migration_warns_before_restart_and_preserves_processing_keys(tmp_path: Path) -> None:
+    from tests.support.instance_config import EXAMPLE_ENV
+
+    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    guide = readme.split("### Provider configuration migration\n")[1].split("\n### ", 1)[0]
+    before_start, start, _ = guide.partition("`asg start`")
+    assert start
+    assert "omitted `enabled` meant `false`" in before_start
+    assert "old Agent row" in before_start and "cannot identify it" in before_start
+    assert "`enabled = false`" in before_start
+    assert "`resolve`" in before_start and "`processing`" in before_start
+    assert 'HOME="$review_home" asg doctor' in before_start
+
+    fixtures = _ROOT / "tests/fixtures/instance_config"
+    expected = json.loads((fixtures / "expected.json").read_text(encoding="utf-8"))
+    paths = RuntimePaths.from_home(tmp_path)
+    paths.config_file.parent.mkdir(parents=True)
+    original = (fixtures / "legacy.toml").read_bytes()
+    paths.config_file.write_bytes(original)
+    assert (await run_doctor(paths, environ=EXAMPLE_ENV)).exit_code == 1
+    assert paths.config_file.read_bytes() == original
+
+    named = readme.split("### Named instance example\n")[1].split("\n### ", 1)[0]
+    (fragment,) = re.findall(r"^```toml\n(.*?)^```", named, re.M | re.S)
+    # Supply the same ordered credentials as the old installation.
+    migrated = tomllib.loads(fragment)
+    legacy = tomllib.loads(original.decode())
+    for name, provider in legacy["providers"].items():
+        if "credentials" in provider:
+            migrated["providers"][name]["credentials"] = provider["credentials"]
+    resolved = resolve_instances(migrated, builtin_definitions(), EXAMPLE_ENV)
+    assert [
+        [p.name, row.key.instance, row.interface, row.enabled]
+        for p in resolved.providers
+        for row in p.instances
+    ] == [[p, name, role, enabled] for p, _, name, role, enabled, *_ in expected["rows"]]
+    pool = resolved.fetch_llm.public_pool
+    assert [[key.provider, key.instance] for key in pool.keys] == expected["processing_pools"][
+        "public_pool"
+    ]["keys"]
+    assert migrated["fetch_llm"] == legacy["fetch_llm"]
+    assert migrated["fetch"] == legacy["fetch"]
+    paths.config_file.write_bytes((fixtures / "unified.toml").read_bytes())
+    assert (await run_doctor(paths, environ=EXAMPLE_ENV)).exit_code == 0
+
+
+async def test_mixed_protocol_migration_example(tmp_path: Path) -> None:
+
+    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    section = readme.partition("#### Mixed protocols in one pool\n")[2].split("\n### ", 1)[0]
+    assert "split the LLM provider" in section and "every member" in section
+    (example,) = re.findall(r"^```toml\n(.*?)^```", section, re.M | re.S)
+    paths = RuntimePaths.from_home(tmp_path)
+    paths.config_file.parent.mkdir(parents=True)
+    paths.config_file.write_text(example, encoding="utf-8")
+    raw = load_toml(paths.config_file)
+    env = _stub_environment(raw)
+    config = resolve_instances(raw, builtin_definitions(), env)
+    assert [
+        (row.key.instance, row.endpoint, row.enabled, row.defaults)
+        for row in _configured(config, "linkup").instances
+    ] == [
+        ("standard", "search", True, {"depth": "standard"}),
+        ("deep", "search", False, {"depth": "deep"}),
+        ("page", "fetch", True, {}),
+    ]
+    relay = _configured(config, "relay")
+    assert [(row.interface, row.protocol, row.endpoint) for row in relay.instances] == [
+        ("web", "openai", "responses"),
+        ("processing", "anthropic", "messages"),
+    ]
+    assert config.fetch_llm.public_pool.keys == (InstanceKey("relay", "review"),)
+    assert (await run_doctor(paths, environ=env)).exit_code == 0
+
+
+async def test_documented_fetch_pool_migrations_resolve_with_synthetic_credentials(
+    tmp_path: Path,
+) -> None:
+
+    paths = RuntimePaths.from_home(tmp_path)
+    paths.config_file.parent.mkdir(parents=True)
     readme = (_ROOT / "README.md").read_text(encoding="utf-8")
     migration_heading = "### Fetch LLM configuration migration"
     assert migration_heading in readme
@@ -607,8 +687,11 @@ def test_documented_fetch_pool_migrations_resolve_with_synthetic_credentials() -
         section = migration.split(heading, 1)[1].split("\n#### ", 1)[0]
         blocks = re.findall(r"^```toml\n(.*?)^```", section, flags=re.MULTILINE | re.DOTALL)
         assert len(blocks) == 1, f"Expected one complete TOML block under {heading}"
+        paths.config_file.write_text(blocks[0], encoding="utf-8")
         raw = tomllib.loads(blocks[0])
-        config = resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
+        env = _stub_environment(raw)
+        config = resolve_instances(raw, builtin_definitions(), env)
+        assert (await run_doctor(paths, environ=env)).exit_code == 0
         llm = config.fetch_llm
         assert {provider.name for provider in config.providers} == {"openai_main", "openai_review"}
         assert all(p.kind == "llm" and p.credentials for p in config.providers)
@@ -649,7 +732,6 @@ def test_documented_fetch_pool_migrations_resolve_with_synthetic_credentials() -
 
 
 async def test_doctor_points_to_fetch_migration_and_preserves_the_old_file(tmp_path: Path) -> None:
-    from agent_search_gateway.doctor.checks import run_doctor
     from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 
     paths = RuntimePaths.from_home(tmp_path)
@@ -671,7 +753,6 @@ async def test_doctor_points_to_fetch_migration_and_preserves_the_old_file(tmp_p
 
 
 async def test_free_fragment_doctor_and_shared_anonymous_limits(tmp_path: Path) -> None:
-    from agent_search_gateway.doctor.checks import run_doctor
     from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 
     paths = RuntimePaths.from_home(tmp_path)
@@ -2465,6 +2546,7 @@ def test_baiduqianfan_example_can_enable_search_with_its_configured_key() -> Non
 async def test_documented_youcom_mcp_example_builds_without_credentials(
     tmp_path: Path, source: str, existing_key: bool
 ) -> None:
+
     source_path = _ROOT / source
     assert source_path.is_file(), f"Missing free MCP configuration example: {source}"
     text = source_path.read_text(encoding="utf-8")
@@ -2503,7 +2585,9 @@ async def test_documented_youcom_mcp_example_builds_without_credentials(
     template = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
     start = template.index("[providers.youcom]\n")
     end = template.index("\n[providers.", start + 1)
-    path = tmp_path / "config.toml"
+    paths = RuntimePaths.from_home(tmp_path)
+    path = paths.config_file
+    path.parent.mkdir(parents=True)
     path.write_text(template[:start] + blocks[0] + template[end:], encoding="utf-8")
     data = load_toml(path)
     environment = _stub_environment(data)
@@ -2512,6 +2596,7 @@ async def test_documented_youcom_mcp_example_builds_without_credentials(
     else:
         environment.pop("YDC_API_KEY", None)
     resolved = resolve_instances(data, builtin_definitions(), environment)
+    assert (await run_doctor(paths, environ=environment)).exit_code == 0
     configured = _configured(resolved, "youcom")
     assert configured.name == "youcom"
     [credential] = configured.credentials
