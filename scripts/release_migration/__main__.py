@@ -10,7 +10,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import history
+from . import history, preparation
 from .ledger import Ledger, read_live
 from .manifest import load_manifest
 from .snapshot import Remote, restore_check, snapshot
@@ -56,6 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     for name, help_text in (
         ("snapshot", "read and seal the original releases"),
         ("restore-check", "verify a source archive or frozen drill offline"),
+        ("archive-run", "verify and archive one successful preparation (read-only remote)"),
         ("history-check", "review one registered historical checkout"),
         ("freeze", "seal the complete local rehearsal"),
     ):
@@ -63,8 +64,10 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--root", required=True, type=Path)
         if name == "restore-check":
             command.add_argument("--drill", action="store_true")
-        if name == "history-check":
+        if name in {"archive-run", "history-check"}:
             command.add_argument("--tag", required=True)
+        if name == "archive-run":
+            command.add_argument("--run", required=True)
     args = parser.parse_args(argv)
     if args.command == "resume":
         return _resume(args.root)
@@ -85,6 +88,10 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result))
             return 0
         rows = load_manifest()
+        if args.command == "archive-run":
+            digest = preparation.archive_run(args.root, rows, args.tag, args.run)
+            print(json.dumps({"tag": args.tag, "run": args.run, "manifest_sha256": digest}))
+            return 0
         if args.command == "restore-check" and args.drill:
             repo = history.restore_drill(args.root, rows)
             print(json.dumps({"phase": "drill", "repository": str(repo), "rows": len(rows)}))

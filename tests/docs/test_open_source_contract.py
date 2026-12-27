@@ -155,6 +155,10 @@ def test_release_job_privileges_and_success_dependencies() -> None:
     jobs = release_jobs()
     scopes = {
         "route": {"contents: read"},
+        "history-build": {"contents: read"},
+        "history-prepare": {"contents: read", "attestations: read", "actions: read"},
+        "history-provenance": {"attestations: write", "contents: read", "id-token: write"},
+        "history-receipt": set(),
         "build": {"contents: read"},
         "provenance": {"attestations: write", "contents: read", "id-token: write"},
         "publish": {"contents: write"},
@@ -162,12 +166,17 @@ def test_release_job_privileges_and_success_dependencies() -> None:
     }
     assert jobs.keys() == scopes.keys()
     for name, job in jobs.items():
-        permissions = job.split("    permissions:\n")[1]
-        permissions = re.split(r"^    \S", permissions, maxsplit=1, flags=re.MULTILINE)[0]
-        assert {line.partition("#")[0].strip() for line in permissions.splitlines()} == scopes[name]
+        if scopes[name]:
+            permissions = job.split("    permissions:\n")[1]
+            permissions = re.split(r"^    \S", permissions, maxsplit=1, flags=re.MULTILINE)[0]
+            assert {line.partition("#")[0].strip() for line in permissions.splitlines()} == scopes[
+                name
+            ]
+        else:
+            assert "    permissions: {}\n" in job
         assert "continue-on-error" not in job and "always()" not in job
         assert ("environment:" in job) == (name == "pypi-publish")
-        if name not in ("route", "build"):
+        if name in ("publish", "pypi-publish", "provenance"):
             needs = "build" if name == "provenance" else "[build, provenance]"
             assert f"    needs: {needs}\n" in job
             assert ACTION_REFERENCE.findall(job)[0] == (
@@ -450,7 +459,7 @@ def release_repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
         if row["mode"] == "rebuild":
             row["target_oid"] = f"{100 + index:040x}"
             row["target_commit"] = f"{200 + index:040x}"
-        if row["target_tag"] not in ("v0.1.0", "v0.5.0"):
+        if row["mode"] == "rebuild" and row["target_tag"] != "v0.5.0":
             continue
         for side in ("source", "target"):
             tag = row[f"{side}_tag"]
@@ -583,3 +592,65 @@ def test_history_rejects_replaced_tag_even_at_same_commit(
     _git(repo, "tag", "-f", "-a", moved, "-m", "replacement", commit)
     target = "v0.1.0" if moved == "v0.1.0" else "v0.5.0"
     assert run_release_event(repo, tmp_path / "output", target, OPERATION="prepare-history") is None
+
+
+@pytest.mark.parametrize(
+    "tag", ["v0.1.0", "v0.2.0", "v0.2.1", "v0.2.2", "v0.3.0", "v0.4.0", "v0.5.0"]
+)
+def test_history_prepare_cannot_publish_or_rebuild_retained_files(
+    tmp_path: Path, release_repo: Path, tag: str
+) -> None:
+    event = run_release_event(release_repo, tmp_path / "out", tag, OPERATION="prepare-history")
+    assert event and event["operation"] == "prepare-history"
+    jobs = release_jobs()
+    assert "history-prepare" in jobs, "no isolated historical verification job"
+    rebuild = tag == "v0.5.0"
+    assert (event["mode"] == "rebuild") == rebuild
+    build, prepare = jobs["history-build"], jobs["history-prepare"]
+    assert "    needs: route\n" in build
+    assert (
+        "    if: needs.route.outputs.operation == 'prepare-history' && "
+        "needs.route.outputs.mode == 'rebuild'\n" in build
+    )
+    assert "    needs: [route, history-build]\n" in prepare
+    condition = " ".join(prepare.partition("    if: >-")[2].partition("    runs-on:")[0].split())
+    assert condition == (
+        "!cancelled() && needs.route.result == 'success' && "
+        "needs.route.outputs.operation == 'prepare-history' && "
+        "((needs.route.outputs.mode == 'retain' && needs.history-build.result == 'skipped') || "
+        "(needs.route.outputs.mode == 'rebuild' && needs.history-build.result == 'success'))"
+    )
+    for job in (build, prepare):
+        assert "ref: ${{ needs.route.outputs.control_sha }}" in job
+        assert "ref: ${{ needs.route.outputs.target_commit }}" in job
+        assert job.count("persist-credentials: false") == 2
+        assert "path: source" in job and "path: control" in job
+        assert "working-directory: control" in job
+        assert "GH_TOKEN" not in build and "outputs:" not in build
+    assert "if: needs.route.outputs.mode == 'rebuild'" in prepare
+    assert "needs.history-build.outputs" not in prepare
+    assert prepare.count("actions/upload-artifact@") == 2
+    assert prepare.count("retention-days: 30") == 2
+    assert "history-pair-${{ github.run_id }}" in prepare
+    assert "history-manifest-${{ github.run_id }}" in prepare
+    running = [prepare, jobs["history-receipt"]]
+    if rebuild:
+        running.extend([build, jobs["history-provenance"]])
+    assert sum(j.count("scripts.release_migration.preparation build") for j in running) == int(
+        rebuild
+    )
+    assert sum(j.count("actions/attest-build-provenance@") for j in running) == int(rebuild)
+    assert "    if: needs.route.outputs.operation == 'normal'\n" in jobs["build"]
+    for job in ("publish", "pypi-publish"):
+        assert "    needs: [build, provenance]\n" in jobs[job]
+        assert "    if:" not in re.split("    steps:", jobs[job])[0]
+    proof = jobs["history-provenance"]
+    assert "needs: [route, history-prepare]" in proof
+    assert "if: needs.route.outputs.mode == 'rebuild'" in proof
+    assert "artifact-ids: ${{ needs.history-prepare.outputs.artifact_id }}" in proof
+    assert "actions/checkout@" not in proof and "scripts/" not in proof
+    assert proof.index(f"{VERIFIER} preflight") < proof.index("actions/attest-build-provenance@")
+    assert 'subject-path: "dist/*"' in proof
+    assert "needs: history-prepare" in jobs["history-receipt"]
+    assert "needs.history-prepare.outputs.manifest_id" in jobs["history-receipt"]
+    assert "needs.history-prepare.outputs.manifest_sha256" in jobs["history-receipt"]

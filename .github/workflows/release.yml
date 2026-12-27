@@ -660,6 +660,158 @@ jobs:
           set -eu
           python3 -m scripts.release_migration.manifest >> "$GITHUB_OUTPUT"
 
+  history-build:
+    name: Test and build the historical target
+    needs: route
+    if: needs.route.outputs.operation == 'prepare-history' && needs.route.outputs.mode == 'rebuild'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      TAG_NAME: ${{ inputs.tag_name }}
+      WEB_SEARCH_RUN_INTEGRATION: "0"
+      ASG_RUN_INSTALLATION_SMOKE: "0"
+    steps:
+      - name: Check out the reviewed controls
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.route.outputs.control_sha }}
+          persist-credentials: false
+          fetch-depth: 0
+          path: control
+      - name: Check out the exact historical target
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.route.outputs.target_commit }}
+          persist-credentials: false
+          fetch-depth: 0
+          path: source
+      - name: Install uv and Python for the historical checks
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: "0.12.1"
+          python-version: "3.12"
+          enable-cache: false
+      - name: Check the frozen diff, run the contemporary tests and build once
+        working-directory: control
+        run: python3 -m scripts.release_migration.preparation build
+      - name: Transfer untrusted candidates without job outputs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: history-input-${{ github.run_id }}
+          path: source/dist/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+  history-prepare:
+    name: Verify historical distributions
+    needs: [route, history-build]
+    if: >-
+      !cancelled() && needs.route.result == 'success' &&
+      needs.route.outputs.operation == 'prepare-history' &&
+      ((needs.route.outputs.mode == 'retain' && needs.history-build.result == 'skipped') ||
+      (needs.route.outputs.mode == 'rebuild' && needs.history-build.result == 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      attestations: read
+      actions: read
+    outputs:
+      artifact_id: ${{ steps.pair.outputs.artifact-id }}
+      manifest_id: ${{ steps.manifest.outputs.artifact-id }}
+      manifest_sha256: ${{ steps.seal.outputs.sha256 }}
+      hashes: ${{ steps.seal.outputs.hashes }}
+    env:
+      TAG_NAME: ${{ inputs.tag_name }}
+    steps:
+      - name: Check out the reviewed controls
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.route.outputs.control_sha }}
+          persist-credentials: false
+          fetch-depth: 0
+          path: control
+      - name: Check out the exact historical target
+        if: needs.route.outputs.mode == 'rebuild'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.route.outputs.target_commit }}
+          persist-credentials: false
+          fetch-depth: 0
+          path: source
+      - name: Verify original signed assets or inspect the raw candidate pair
+        working-directory: control
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m scripts.release_migration.preparation verify
+      - name: Archive only the two checked distributions
+        id: pair
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: history-pair-${{ github.run_id }}
+          path: control/dist/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Bind the immutable artifact to the checked distributions
+        id: seal
+        working-directory: control
+        env:
+          PAIR_ID: ${{ steps.pair.outputs.artifact-id }}
+          PAIR_DIGEST: ${{ steps.pair.outputs.artifact-digest }}
+        run: python3 -m scripts.release_migration.preparation seal >> "$GITHUB_OUTPUT"
+      - name: Archive the independent preparation manifest
+        id: manifest
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: history-manifest-${{ github.run_id }}
+          path: control/manifest.json
+          if-no-files-found: error
+          retention-days: 30
+
+  # The run's jobs API records this receipt independently of the replaceable artifact names.
+  history-receipt:
+    name: History receipt ${{ inputs.tag_name }} ${{ needs.history-prepare.outputs.manifest_id }} ${{ needs.history-prepare.outputs.manifest_sha256 }}
+    needs: history-prepare
+    if: ${{ !cancelled() && needs.history-prepare.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Record the preparation receipt
+        run: echo 'Check the receipt and attestations before dispatching publication.'
+
+  history-provenance:
+    name: Attest the verified historical build
+    needs: [route, history-prepare]
+    if: needs.route.outputs.mode == 'rebuild'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - name: Download the exact checked pair
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.history-prepare.outputs.artifact_id }}
+          merge-multiple: true
+          path: dist/
+      - name: Verify only the reviewed hashes before signing
+        env:
+          TAG_NAME: ${{ inputs.tag_name }}
+          EXPECTED_MANIFEST: ${{ needs.history-prepare.outputs.hashes }}
+        run: |
+          python3 -I -c "$PYPI_VERIFIER_SOURCE" preflight --tag "$TAG_NAME" --directory dist \
+            --expected-version "${TAG_NAME#v}" --repository "$GITHUB_REPOSITORY" --manifest "$EXPECTED_MANIFEST"
+      - name: Attest the historical distributions from the recorded main workflow
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/*"
+
   build:
     needs: route
     if: needs.route.outputs.operation == 'normal'

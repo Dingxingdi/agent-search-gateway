@@ -7,11 +7,11 @@ import os
 import re
 import subprocess
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from scripts.verify_pypi_distributions import package_version
+from scripts.verify_pypi_distributions import _digest, package_version
 from scripts.verify_release_version import expected_package_version
 
 TARGETS = Path(__file__).with_name("targets.json")
@@ -134,6 +134,55 @@ def bind_targets(rows: tuple[Row, ...], identities: dict[str, tuple[str, str]]) 
     result = tuple(bound)
     _check_objects(result, frozen=True)
     return result
+
+
+def reviewed_target(rows: tuple[Row, ...], tag: str) -> Row:
+    (row,) = [row for row in rows if row.target_tag == tag]
+    if not row.target_oid or not row.target_commit:
+        raise ValueError("unsealed migration target")
+    return row
+
+
+def positive_id(value: str) -> int:
+    if not re.fullmatch("[1-9][0-9]*", value):
+        raise ValueError("invalid GitHub ID")
+    return int(value)
+
+
+def preparation_manifest(
+    row: Row,
+    run: str,
+    control: str,
+    files: list[dict[str, Any]],
+    origin: dict[str, Any],
+    artifact_id: str,
+    artifact_digest: str,
+) -> dict[str, Any]:
+    """The dispatch SHA identifies the workflow, not the historical package source."""
+    positive_id(run)
+    if not re.fullmatch("[a-f0-9]{40}", control) or control in (
+        row.target_commit,
+        row.source_commit,
+    ):
+        raise ValueError("invalid control commit")
+    original = row.mode == "retain"
+    builder = origin["run_id"] if original else run
+    positive_id(builder)
+    return {
+        "operation": "prepare-history",
+        "prepare_run_id": run,
+        "row": asdict(row),
+        "version": package_version(row.target_tag),
+        "control_sha": control,
+        "build_commit": row.target_commit,
+        "workflow_sha": row.source_commit if original else control,
+        "build_run_id": builder,
+        "proof_run_id": builder,
+        "original": origin if original else None,
+        "artifact_id": positive_id(artifact_id),
+        "artifact_sha256": _digest(artifact_digest),
+        "dist": files,
+    }
 
 
 def _git(*args: str) -> str:

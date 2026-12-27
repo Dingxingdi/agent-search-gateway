@@ -35,6 +35,21 @@ For the 31 historical targets, follow the [migration runbook](docs/maintainers/2
 
 Use `release.yml` on protected `main` with the exact target `tag_name`. First select `operation=prepare-history`. After verifying and archiving that run, select `operation=publish-history` with its `prepare_run_id` and `manifest_sha256`. Each request checks both tag objects and peeled commits against the [reviewed mapping](scripts/release_migration/targets.json). A missing or mismatched reference blocks the run. Historical requests and `v0.29.0` are closed by default. Follow the runbook for separate authorization and recovery.
 
+### Prepare and archive a historical release
+
+Preparation has no GitHub Release or PyPI upload step. For retained tags the verifier downloads the original GitHub assets and checks their signed provenance against the release workflow at the original tag and commit. For rebuilt tags a read-only runner checks the frozen source diff, runs that version's tests and builds once. A fresh runner checks the pair against the reviewed target. Only a rebuilt pair goes to the separate attestation job. The manifest identifies both the historical build commit and the workflow commit on `main`.
+
+From the approved control checkout, use the registered private migration directory and the exact successful preparation run ID from [step C](docs/maintainers/20261227-release-and-instance-rollout.md#c--每个目标只投递已封存的字节).
+
+```bash
+python -m scripts.release_migration archive-run --root "$M" --tag "$TAG" --run "$RUN_ID"
+sha256sum "$M/target/$TAG/manifest.json"
+```
+
+This command only reads remote services. It checks the workflow, run, job receipt, immutable artifact IDs, signed provenance and both distributions. It saves the original manifest bytes, proofs and `dist/` under `$M/target/$TAG/` and reads them back before reporting the digest. Match it to the receipt and the local SHA-256 before requesting a separate publication approval. Keep the private copy after Actions artifacts expire. Repeating the command verifies the existing archive without replacing it. If verified bytes are unavailable, stop and follow the recovery procedure in step C.
+
+### Publish a regular release
+
 For a regular release, set `TAG` to the approved version tag, then create and push only that annotated tag.
 
 ```bash
