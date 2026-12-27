@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import fcntl
 import hashlib
 import json
@@ -18,9 +19,9 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from scripts import verify_release_version as versions
-from scripts.verify_pypi_distributions import NAME, _filenames, inspect_distributions
+from scripts.verify_pypi_distributions import NAME, _filenames, _json_object, inspect_distributions
 
-from .ledger import REPOSITORY, Intent, Ledger, fingerprint, github, project
+from .ledger import REPOSITORY, Intent, Ledger, fingerprint, github, project, pypi_releases
 from .manifest import Row
 
 Refs = dict[str, tuple[str, str]]
@@ -195,15 +196,7 @@ class Remote:
         return releases
 
     def index(self) -> dict[str, list[Record]]:
-        url = f"https://pypi.org/pypi/{NAME}/json"
-        with urllib.request.urlopen(url, timeout=30) as response:
-            result = json.load(response)
-            if response.status != 200 or response.url != url or result["info"]["name"] != NAME:
-                raise ValueError("invalid PyPI project")
-        entries = result["releases"]
-        if not isinstance(entries, dict) or not entries:
-            raise ValueError("invalid PyPI index")
-        return entries
+        return pypi_releases()
 
     def proof(self, digest: str) -> list[Record]:
         data = project(github(f"attestations/sha256:{digest}"), "attestations")
@@ -247,7 +240,7 @@ class Remote:
             return bytes(response.read(entry["size"] + 1))
 
 
-def _files(directory: Path, version: str) -> list[Record]:
+def _files(directory: Path, version: str, *, allow_partial: bool = False) -> list[Record]:
     # Reject a path swap between reading archive contents and recording their sizes.
     def identity() -> dict[str, tuple[int, int, int, int]]:
         result = {}
@@ -258,7 +251,9 @@ def _files(directory: Path, version: str) -> list[Record]:
 
     try:
         before = identity()
-        hashes = inspect_distributions(directory, expected_version=version)
+        hashes = inspect_distributions(
+            directory, expected_version=version, allow_partial=allow_partial
+        )
         if before != identity():
             raise ValueError("changed distributions")
     except OSError:
@@ -274,6 +269,38 @@ def _files(directory: Path, version: str) -> list[Record]:
         }
         for name, digest in hashes.items()
     ]
+
+
+def _has_subject(bundles: object, file: Record) -> bool:
+    """Check the sealed GitHub bundle's subject. Signature verification is a separate gate."""
+    if not isinstance(bundles, list):
+        return False
+    for bundle in bundles:
+        try:
+            envelope = bundle["dsseEnvelope"]
+            statement = _json_object(base64.b64decode(envelope["payload"], validate=True))
+            material = bundle["verificationMaterial"]
+            certificate = (
+                material["certificate"]
+                if "certificate" in material
+                else material["x509CertificateChain"]["certificates"][0]
+            )
+            subjects = statement["subject"]
+            if (
+                envelope["payloadType"] == "application/vnd.in-toto+json"
+                and base64.b64decode(certificate["rawBytes"], validate=True)
+                and any(base64.b64decode(s["sig"], validate=True) for s in envelope["signatures"])
+                and isinstance(subjects, list)
+                and any(
+                    subject["name"] == file["filename"]
+                    and subject["digest"]["sha256"] == file["sha256"]
+                    for subject in subjects
+                )
+            ):
+                return True
+        except (IndexError, KeyError, TypeError, ValueError):
+            continue
+    return False
 
 
 def retained_pair(
@@ -293,6 +320,7 @@ def retained_pair(
         or release != original["release"]
         or provenance.keys() != {file["sha256"] for file in files}
         or provenance != original["provenance"]
+        or any(not _has_subject(provenance[f["sha256"]], f) for f in files)
     ):
         raise ValueError(f"{row.target_tag}: changed retained distributions")
     return files
@@ -320,7 +348,14 @@ def rebuilt_pair(directory: Path, row: Row, *, repo: Path) -> list[Record]:
     return _files(directory, row.target_tag[1:])
 
 
-def _download(remote: Remote, directory: Path, version: str, entries: list[Record]) -> list[Record]:
+def _download(
+    remote: Remote,
+    directory: Path,
+    version: str,
+    entries: list[Record],
+    *,
+    allow_partial: bool = False,
+) -> list[Record]:
     directory.mkdir(mode=0o700, parents=True)
     pypi = directory.name == "pypi"
     expected = {}
@@ -346,7 +381,7 @@ def _download(remote: Remote, directory: Path, version: str, entries: list[Recor
         expected[name] = (size, digest)
         with (directory / name).open("xb") as handle:
             handle.write(data)
-    files = _files(directory, version)
+    files = _files(directory, version, allow_partial=allow_partial)
     if {f["filename"]: (f["size"], f["sha256"]) for f in files} != expected:
         raise ValueError("changed distributions after download")
     return files
@@ -447,6 +482,7 @@ def _observe_targets(
     releases: dict[str, Record],
     index: dict[str, list[Record]],
     records: dict[str, Record],
+    require_complete: set[str],
 ) -> None:
     observed = root / "observed"
     if observed.is_symlink():
@@ -457,20 +493,39 @@ def _observe_targets(
         tag = row.target_tag
         version = tag[1:]
         path = run / tag
+        partial = tag not in require_complete
         files = []
+        pypi = []
         if row.mode == "retain":
             files = records[tag]["dist"]
         elif tag in releases:
             if tag not in refs:
                 raise ValueError(f"{tag}: target missing remote ref")
             release = releases[tag]
-            files = _download(remote, path / "dist", version, release["assets"])
+            if release["assets"] or not partial:
+                files = _download(
+                    remote, path / "dist", version, release["assets"], allow_partial=partial
+                )
+            else:
+                path.mkdir(mode=0o700)
             _save(path / "release.json", {"release": release, "dist": files})
         if version in index:
-            pypi = _download(remote, path / "pypi", version, index[version])
+            pypi = _download(remote, path / "pypi", version, index[version], allow_partial=partial)
             _save(path / "pypi.json", pypi)
-            if files and files != pypi:
-                raise ValueError(f"{tag}: target distributions disagree")
+        github_files = {f["filename"]: f for f in files}
+        pypi_files = {f["filename"]: f for f in pypi}
+        if any(github_files[k] != pypi_files[k] for k in github_files.keys() & pypi_files.keys()):
+            raise ValueError(f"{tag}: target distributions disagree")
+        if files or pypi:
+            path.mkdir(mode=0o700, exist_ok=True)
+            expected = set(_filenames(version))
+            _save(
+                path / "missing.json",
+                {
+                    "github": sorted(expected - github_files.keys()),
+                    "pypi": sorted(expected - pypi_files.keys()),
+                },
+            )
     _save(run / "refs.json", refs)
 
 
@@ -603,6 +658,7 @@ def _collect(
     }
     if set(refs) - allowed or set(index) - versions:
         raise ValueError("unknown remote objects")
+    require_complete: set[str] = set()
     for row in rows:
         tag, target = row.source_tag, row.target_tag
         if local.get("refs/tags/" + tag, row.source_oid) != row.source_oid:
@@ -633,6 +689,7 @@ def _collect(
                 or not accepted(row)
             ):
                 raise ValueError(f"{tag}: unverified cleanup")
+            require_complete.add(target)
             original_id = originals[tag]["release"]["id"]
             if tag not in releases and any(item["id"] == original_id for item in releases.values()):
                 raise ValueError(f"{tag}: changed original release identity")
@@ -657,7 +714,7 @@ def _collect(
             trees[tag],
             originals.get(tag),
         )
-    _observe_targets(root, rows, remote, refs, releases, index, collected)
+    _observe_targets(root, rows, remote, refs, releases, index, collected, require_complete)
     if not originals:
         hashes = {tag: fingerprint(record) for tag, record in collected.items()}
         sealed = {"bundle": _hash(bundle), "records": hashes}

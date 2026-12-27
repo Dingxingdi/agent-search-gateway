@@ -107,20 +107,26 @@ def _check_directory(path: Path) -> None:
         raise ValueError("unsafe distribution directory")
 
 
-def inspect_distributions(directory: Path, *, expected_version: str) -> dict[str, str]:
+def inspect_distributions(
+    directory: Path, *, expected_version: str, allow_partial: bool = False
+) -> dict[str, str]:
+    """Inspect a full pair except when archiving a partial remote observation."""
     wheel, sdist = _filenames(expected_version)
     stem = sdist.removesuffix(".tar.gz")
     try:
         _check_directory(directory)
-        if {p.name for p in directory.iterdir()} != {wheel, sdist}:
+        names = {p.name for p in directory.iterdir()}
+        if not names or not names <= {wheel, sdist} or (not allow_partial and len(names) != 2):
             raise ValueError("unexpected distributions")
-        if not all(stat.S_ISREG((directory / name).lstat().st_mode) for name in (wheel, sdist)):
+        if not all(stat.S_ISREG((directory / name).lstat().st_mode) for name in names):
             raise ValueError("non-regular distribution")
         manifest = {}
         for name, read_metadata, target in (
             (wheel, _wheel_metadata, f"{stem}.dist-info/METADATA"),
             (sdist, _sdist_metadata, f"{stem}/PKG-INFO"),
         ):
+            if name not in names:
+                continue
             # Never reopen a validated path to hash potentially different bytes.
             snapshot = (directory / name).read_bytes()
             headers = BytesHeaderParser().parsebytes(read_metadata(snapshot, target))
@@ -216,6 +222,7 @@ def parse_index_response(
             not isinstance(name, str)
             or name not in allowed
             or name in result
+            or entry.get("yanked") is not False
             or not isinstance(digests, dict)
         ):
             raise ValueError("invalid PyPI file identity")
@@ -284,22 +291,24 @@ def _response_body(reply: http.client.HTTPResponse) -> bytes:
     return body
 
 
-def fetch_index(version: str) -> dict[str, str] | None:
+def _pypi_response(path: str) -> tuple[int, str, bytes]:
     # One HTTPS request with default certificate verification. No redirect handling.
-    path = _index_path(version)
     try:
         with closing(http.client.HTTPSConnection("pypi.org", timeout=10)) as conn:
             conn.request("GET", path)
             with conn.getresponse() as reply:
                 (mime,) = reply.headers.get_all("Content-Type", [])
-                if "Link" in reply.headers:
-                    raise ValueError("unexpected PyPI pagination")
-                body = _response_body(reply)
-                return parse_index_response(
-                    reply.status, f"https://pypi.org{path}", mime, body, NAME, version
-                )
+                if "Link" in reply.headers or "Content-Range" in reply.headers:
+                    raise ValueError("unexpected partial PyPI response")
+                return reply.status, mime, _response_body(reply)
     except (http.client.HTTPException, OSError):
         raise ValueError("PyPI lookup failed") from None
+
+
+def fetch_index(version: str) -> dict[str, str] | None:
+    path = _index_path(version)
+    status, mime, body = _pypi_response(path)
+    return parse_index_response(status, f"https://pypi.org{path}", mime, body, NAME, version)
 
 
 def _github_get(

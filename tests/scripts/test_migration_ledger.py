@@ -1,14 +1,15 @@
-import io
 import json
 import os
 import subprocess
 import sys
-import urllib.request
+from email.message import Message
 from functools import partial
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
+from scripts import verify_pypi_distributions as verifier
 from scripts.release_migration import ledger as journal
 from scripts.release_migration.ledger import Access, Fact, Intent, Ledger
 
@@ -212,29 +213,86 @@ def test_live_release_recreation_and_run_are_bound_to_exact_ids(
     assert journal.read_live(action) == Fact("87", action.expected)
 
 
+def project_response(versions: object) -> Mock:
+    info = {"name": verifier.NAME, "version": "0.5.0"}
+    body = json.dumps({"info": info, "releases": versions}).encode()
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    headers["Content-Length"] = str(len(body))
+    reply = Mock(status=200, headers=headers, length=0, chunked=False)
+    reply.read.return_value = body
+    return reply
+
+
+FILE = {
+    "filename": "agent_search_gateway-0.5.0.tar.gz",
+    "size": 10,
+    "digests": {"sha256": BASELINE},
+    "yanked": False,
+}
+
+
 def test_live_pypi_rechecks_files_and_never_counts_yanked_as_absent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    record = {
-        "filename": "agent_search_gateway-0.5.0.tar.gz",
-        "size": 10,
-        "digests": {"sha256": BASELINE},
-        "yanked": False,
-    }
+    record = FILE.copy()
     versions = {"0.5.0": [record]}
 
-    def fetch(url: str, *, timeout: int) -> io.BytesIO:
-        assert url == "https://pypi.org/pypi/agent-search-gateway/json"
-        info = {"name": "agent-search-gateway"}
-        return io.BytesIO(json.dumps({"info": info, "releases": versions}).encode())
-
-    monkeypatch.setattr(urllib.request, "urlopen", fetch)
+    connect = Mock()
+    conn = connect.return_value
+    conn.getresponse.return_value.__enter__ = Mock(side_effect=lambda: project_response(versions))
+    conn.getresponse.return_value.__exit__ = Mock(return_value=False)
+    monkeypatch.setattr("http.client.HTTPSConnection", connect)
     digest = journal.fingerprint([[record["filename"], 10, BASELINE, False]])
     assert journal.read_live(UPLOAD) == Fact(UPLOAD.exact_id, digest)
+    connect.assert_called_once_with("pypi.org", timeout=10)
+    conn.request.assert_called_once_with("GET", "/pypi/agent-search-gateway/json")
     record["yanked"] = True
     assert journal.read_live(UPLOAD) not in {None, Fact("0.5.0", "absent"), Fact("0.5.0", digest)}
     versions.clear()
     assert journal.read_live(UPLOAD) is None
+
+
+@pytest.mark.parametrize(
+    "damage", ["partial", "redirect", "truncated", "range", "link", "empty", "missing", "stale"]
+)
+def test_incomplete_index_cannot_complete_deletion(
+    ledger: Ledger, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    old = Intent("cleanup", "pypi", "7.2.0", "v7.2.0", BASELINE, "absent")
+    ledger.issue(old, before, lambda: None, Access(owner=True))
+    reply = project_response({"0.5.0": [FILE]})
+    if damage == "partial":
+        reply.status = 206
+    elif damage == "redirect":
+        reply.status = 302
+        reply.headers["Location"] = "https://example.invalid/"
+    elif damage == "truncated":
+        reply.length = 10
+    elif damage == "range":
+        reply.headers["Content-Range"] = "bytes 0-50/100"
+    elif damage == "link":
+        reply.headers["Link"] = "next"
+    elif damage == "empty":
+        reply = project_response({"0.5.0": []})
+    elif damage == "missing":
+        reply = project_response({"0.5.0": [{}]})
+    connect = Mock()
+    conn = connect.return_value
+    conn.getresponse.return_value.__enter__ = Mock(side_effect=lambda: reply)
+    conn.getresponse.return_value.__exit__ = Mock(return_value=False)
+    monkeypatch.setattr("http.client.HTTPSConnection", connect)
+    monkeypatch.setattr(verifier, "fetch_index", lambda v: {} if damage == "stale" else None)
+
+    def read(item: Intent) -> Fact | None:
+        return before(item) if item.service == "rules" else journal.read_live(item)
+
+    assert ledger.resume(read, record=True)[1].state == "pending"
+    assert not ledger.verified(old)
+    reply = project_response({"0.5.0": [FILE]})
+    monkeypatch.setattr(verifier, "fetch_index", lambda v: None)
+    assert ledger.resume(read, record=True)[1].state == "verified"
+    assert ledger.verified(old)
 
 
 def test_modified_journal_cannot_supply_completion_without_intent(ledger: Ledger) -> None:
@@ -303,3 +361,320 @@ def test_ambiguous_request_error_never_leaks_or_automatically_replays(ledger: Le
     assert "signed-marker" not in ledger.path.read_text()
     assert ledger.issue(UPLOAD, before, send, Access(approved=True)).state == "pending"
     assert sent == ["upload"]
+
+
+WHEEL, SDIST = verifier._filenames("0.5.0")
+DIGESTS = {WHEEL: "a" * 64, SDIST: BASELINE}
+SIZES = {WHEEL: 12, SDIST: 10}
+TAG = "v0.5.0"
+OID, COMMIT = "1" * 40, "2" * 40
+ACCESS = Access(writer=True, approved=True)
+
+
+class Publishing:
+    """Local endpoints for a known release with independently observed upload progress."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.release = {
+            "id": 41,
+            "tag_name": TAG,
+            "name": TAG,
+            "body": "notes",
+            "draft": False,
+            "prerelease": False,
+            "published_at": "2026-01-01T00:00:00Z",
+        }
+        self.assets: list[dict[str, object]] = []
+        self.files: list[dict[str, object]] = []
+        self.commit = COMMIT
+        self.idle: bool | None = True
+        self.requests: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+        monkeypatch.setattr(journal, "github", self.get)
+        monkeypatch.setattr(journal, "rules_fingerprint", lambda: BASELINE)
+        monkeypatch.setattr(
+            verifier,
+            "fetch_index",
+            lambda version: (
+                {str(f["filename"]): DIGESTS[str(f["filename"])] for f in self.files}
+                if self.files
+                else None
+            ),
+        )
+        monkeypatch.setattr(journal, "pypi_releases", self.index)
+
+    def get(self, path: str, *, paginated: bool = False) -> object:
+        if path == "releases/41/assets?per_page=100" and paginated:
+            return self.assets
+        if paginated:
+            return [{**self.release, "assets": self.assets}]
+        if path == "git/matching-refs/tags/" + TAG:
+            return [{"ref": f"refs/tags/{TAG}", "object": {"type": "tag", "sha": OID}}]
+        if path == "git/tags/" + OID:
+            return {"tag": TAG, "sha": OID, "object": {"type": "commit", "sha": self.commit}}
+        assert path == ""
+        return {"full_name": journal.REPOSITORY, "permissions": {"push": True}}
+
+    def index(self) -> dict[str, list[dict[str, object]]]:
+        return {"0.5.0": self.files} if self.files else {}
+
+    def send(self, github: tuple[str, ...], pypi: tuple[str, ...]) -> None:
+        self.requests.append((github, pypi))
+        for name in github:
+            self.assets.append(
+                {
+                    "id": len(self.assets) + 1,
+                    "name": name,
+                    "size": SIZES[name],
+                    "digest": "sha256:" + DIGESTS[name],
+                    "state": "uploaded",
+                }
+            )
+        for name in pypi:
+            self.files.append(
+                {
+                    "filename": name,
+                    "size": SIZES[name],
+                    "digests": {"sha256": DIGESTS[name]},
+                    "yanked": False,
+                }
+            )
+
+
+def test_partial_delivery_rechecks_both_sides_before_supplementing(
+    ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = Publishing(monkeypatch)
+    delivery = journal.Delivery(
+        journal.fingerprint([OID, COMMIT]), journal.fingerprint(service.release), DIGESTS, SIZES
+    )
+    item = delivery.intent("target", TAG, "41")
+
+    def lost_response(github: tuple[str, ...], pypi: tuple[str, ...]) -> None:
+        assert set(github) == set(pypi) == {WHEEL, SDIST}
+        service.send((WHEEL,), (SDIST,))
+        raise TimeoutError
+
+    def idle(tag: str) -> bool | None:
+        assert tag == TAG
+        return service.idle
+
+    assert (
+        ledger.deliver(item, journal.read_live, lost_response, ACCESS, idle=idle).state == "pending"
+    )
+    assert len(service.requests) == 1
+    restart = Ledger(ledger.path.parent)
+    assert restart.resume(journal.read_live, record=True)[1].state == "pending"
+    assert len(service.requests) == 1
+
+    def supplement(github: tuple[str, ...], pypi: tuple[str, ...]) -> None:
+        audit = json.loads(ledger.path.read_text().splitlines()[-1])
+        assert audit["state"] == "supplement"
+        assert audit["assets"] == {WHEEL: 1}
+        assert audit["indexed"] == [SDIST]
+        service.send(github, pypi)
+
+    assert (
+        restart.deliver(item, journal.read_live, supplement, ACCESS, idle=idle).state == "verified"
+    )
+    assert restart.verified(item)
+    assert (
+        restart.deliver(item, journal.read_live, supplement, ACCESS, idle=idle).state == "verified"
+    )
+    assert service.requests == [((WHEEL,), (SDIST,)), ((SDIST,), (WHEEL,))]
+    assert service.assets[0]["id"] == 1
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "busy",
+        "unknown",
+        "timeout",
+        "readonly",
+        "unapproved",
+        "commit",
+        "id",
+        "notes",
+        "draft",
+        "asset-id",
+        "asset-digest",
+        "asset-size",
+        "unexpected",
+        "yanked",
+        "index-size",
+        "index-stale",
+        "pypi-gone",
+        "github-gone",
+    ],
+)
+def test_unsafe_supplement_never_writes(
+    ledger: Ledger, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    service = Publishing(monkeypatch)
+    plan = journal.Delivery(
+        journal.fingerprint([OID, COMMIT]), journal.fingerprint(service.release), DIGESTS, SIZES
+    )
+    item = plan.intent("target", TAG, "41")
+
+    def partial_upload(github: tuple[str, ...], pypi: tuple[str, ...]) -> None:
+        service.send((WHEEL,), (SDIST,))
+
+    def idle(tag: str) -> bool | None:
+        if damage == "timeout":
+            raise TimeoutError
+        return service.idle
+
+    first = ledger.deliver(item, journal.read_live, partial_upload, ACCESS, idle=lambda tag: True)
+    assert first.state == "pending"
+    access = ACCESS
+    if damage == "busy":
+        service.idle = False
+    elif damage == "unknown":
+        service.idle = None
+    elif damage == "readonly":
+        access = Access(approved=True)
+    elif damage == "unapproved":
+        access = Access(writer=True)
+    elif damage == "commit":
+        service.commit = "3" * 40
+    elif damage == "id":
+        service.release["id"] = 42
+    elif damage == "notes":
+        service.release["body"] = "different"
+    elif damage == "draft":
+        service.release["draft"] = True
+    elif damage == "asset-id":
+        service.assets[0]["id"] = 99
+    elif damage == "asset-digest":
+        service.assets[0]["digest"] = "sha256:" + BASELINE
+    elif damage == "asset-size":
+        service.assets[0]["size"] = 3
+    elif damage == "unexpected":
+        service.assets[0]["name"] = "new.txt"
+    elif damage == "yanked":
+        service.files[0]["yanked"] = True
+    elif damage == "index-size":
+        service.files[0]["size"] = 20
+    elif damage == "index-stale":
+        monkeypatch.setattr(verifier, "fetch_index", lambda version: None)
+    elif damage == "pypi-gone":
+        service.files.clear()
+    elif damage == "github-gone":
+        service.assets.clear()
+    status = ledger.deliver(item, journal.read_live, service.send, access, idle=idle)
+    assert status.state in ("pending", "conflict")
+    assert len(service.requests) == 1
+    assert not ledger.verified(item)
+    assert "supplement" not in ledger.path.read_text()
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_original_github_pair_is_preserved_when_only_pypi_is_missing(
+    ledger: Ledger, monkeypatch: pytest.MonkeyPatch, swap: bool
+) -> None:
+    service = Publishing(monkeypatch)
+    service.send((WHEEL, SDIST), (WHEEL,))
+    plan = journal.Delivery(
+        journal.fingerprint([OID, COMMIT]),
+        journal.fingerprint(service.release),
+        DIGESTS,
+        SIZES,
+        {WHEEL: 1, SDIST: 2},
+        [WHEEL],
+    )
+    item = plan.intent("target", TAG, "41")
+
+    def finish(github: tuple[str, ...], pypi: tuple[str, ...]) -> None:
+        service.send(github, pypi)
+        if swap:
+            service.assets[0]["id"] = 321
+
+    status = ledger.deliver(
+        item, journal.read_live, finish, Access(approved=True), idle=lambda tag: True
+    )
+    assert status.state == ("conflict" if swap else "verified")
+    assert ledger.verified(item) is not swap
+    assert service.requests[-1] == ((), (SDIST,))
+
+
+def test_cleanup_cannot_be_recast_as_a_supplement(
+    ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = Publishing(monkeypatch)
+    plan = journal.Delivery(
+        journal.fingerprint([OID, COMMIT]), journal.fingerprint(service.release), DIGESTS, SIZES
+    )
+    with pytest.raises(ValueError):
+        plan.intent("cleanup", TAG, "41")
+    item = plan.intent("target", TAG, "41")
+    with pytest.raises(ValueError):
+        ledger.issue(item, journal.read_live, lambda: service.send((), ()), ACCESS)
+    old = Intent("cleanup", "release", "41", TAG, BASELINE, "absent")
+    with pytest.raises(ValueError):
+        ledger.deliver(old, journal.read_live, service.send, ACCESS, idle=lambda tag: True)
+    assert not service.requests
+
+
+def test_run_finishing_during_reconciliation_cannot_trigger_a_duplicate(
+    ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = Publishing(monkeypatch)
+    plan = journal.Delivery(
+        journal.fingerprint([OID, COMMIT]), journal.fingerprint(service.release), DIGESTS, SIZES
+    )
+    item = plan.intent("target", TAG, "41")
+
+    def partial_send(github: tuple[str, ...], pypi: tuple[str, ...]) -> None:
+        service.send((WHEEL,), (SDIST,))
+        raise TimeoutError
+
+    def run_finished(tag: str) -> bool:
+        if len(service.assets) == 1:
+            service.send((SDIST,), (WHEEL,))
+        return True
+
+    ledger.deliver(item, journal.read_live, partial_send, ACCESS, idle=lambda tag: True)
+    result = ledger.deliver(item, journal.read_live, service.send, ACCESS, idle=run_finished)
+    assert len(service.requests) == 2
+    assert result.state == "verified"
+
+
+def test_truncated_github_inventory_blocks_delivery(
+    ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = Publishing(monkeypatch)
+    service.send((WHEEL,), ())
+    plan = journal.Delivery(
+        journal.fingerprint([OID, COMMIT]), journal.fingerprint(service.release), DIGESTS, SIZES
+    )
+    item = plan.intent("target", TAG, "41")
+
+    def stale(path: str, *, paginated: bool = False) -> object:
+        if path == "releases?per_page=100":
+            return [{**service.release, "assets": []}]
+        return service.get(path, paginated=paginated)
+
+    monkeypatch.setattr(journal, "github", stale)
+    result = ledger.deliver(item, journal.read_live, service.send, ACCESS, idle=lambda tag: True)
+    assert len(service.requests) == 1
+    assert result.state == "pending"
+
+
+def test_complete_delivery_only_rechecks_original_identities(
+    ledger: Ledger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = Publishing(monkeypatch)
+    service.send((WHEEL, SDIST), (SDIST, WHEEL))
+    plan = journal.Delivery(
+        journal.fingerprint([OID, COMMIT]),
+        journal.fingerprint(service.release),
+        DIGESTS,
+        SIZES,
+        {WHEEL: 1, SDIST: 2},
+        [SDIST, WHEEL],
+    )
+    item = plan.intent("target", TAG, "41")
+    status = ledger.deliver(item, journal.read_live, service.send, Access(), idle=lambda tag: True)
+    assert status.state == "verified"
+    assert len(service.requests) == 1
+    assert len(ledger.path.read_text().splitlines()) == 1

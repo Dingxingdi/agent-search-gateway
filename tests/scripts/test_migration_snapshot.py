@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import subprocess
 import tarfile
 import zipfile
@@ -273,9 +274,7 @@ def test_repeated_read_rejects_changed_release(tmp_path: Path) -> None:
     assert receipt.read_bytes() == before
 
 
-def test_existing_target_is_separate(tmp_path: Path) -> None:
-    from dataclasses import replace
-
+def deployed_target(tmp_path: Path) -> tuple[Path, Row, Service]:
     repo, remote, row = setup_source(tmp_path)
     git(remote, "commit", "--allow-empty", "-m", row.target_tag)
     git(remote, "tag", "-a", row.target_tag, "-m", row.target_tag)
@@ -284,8 +283,82 @@ def test_existing_target_is_separate(tmp_path: Path) -> None:
         target_oid=git(remote, "rev-parse", "refs/tags/" + row.target_tag),
         target_commit=git(remote, "rev-parse", "HEAD"),
     )
-    target = replace(row, source_tag=row.target_tag)
-    service = Service(remote, (row, target))
+    service = Service(remote, (row, replace(row, source_tag=row.target_tag)))
+    return repo, row, service
+
+
+@pytest.mark.parametrize(("github", "pypi"), [(0, None), (None, 1), (0, 1), (1, 1)])
+def test_partial_target_keeps_each_sides_verified_bytes(
+    tmp_path: Path, github: int | None, pypi: int | None
+) -> None:
+    repo, row, service = deployed_target(tmp_path)
+    version = row.target_tag[1:]
+    if github is not None:
+        service.metadata[1]["assets"].pop(github)
+    if pypi is not None:
+        service.pypi[version].pop(pypi)
+    snapshot(tmp_path, (row,), repo=repo, remote=service)
+    [observed] = (tmp_path / "observed").iterdir()
+    target = observed / row.target_tag
+    files = json.loads((target / "release.json").read_text())["dist"]
+    index = json.loads((target / "pypi.json").read_text())
+    missing_by_service = json.loads((target / "missing.json").read_text())
+    for folder, records, missing in (("dist", files, github), ("pypi", index, pypi)):
+        expected = set(packages(version))
+        recorded = {f["filename"] for f in records}
+        service_name = "github" if folder == "dist" else "pypi"
+        assert missing_by_service[service_name] == sorted(expected - recorded)
+        assert len(records) == (2 if missing is None else 1)
+        for record in records:
+            data = (target / folder / record["filename"]).read_bytes()
+            assert hashlib.sha256(data).hexdigest() == record["sha256"]
+    assert len(restore_check(tmp_path, (row,))[row.source_tag]["dist"]) == 2
+
+
+@pytest.mark.parametrize("empty", ["github", "pypi", "empty-release"])
+def test_single_remote_file_is_a_partial_observation(tmp_path: Path, empty: str) -> None:
+    repo, row, service = deployed_target(tmp_path)
+    version = row.target_tag[1:]
+    if empty == "pypi":
+        del service.pypi[version]
+        service.metadata[1]["assets"].pop()
+    else:
+        service.pypi[version].pop()
+        if empty == "github":
+            service.metadata.pop()
+        else:
+            service.metadata[1]["assets"].clear()
+    snapshot(tmp_path, (row,), repo=repo, remote=service)
+    [observed] = (tmp_path / "observed").iterdir()
+    target = observed / row.target_tag
+    missing = json.loads((target / "missing.json").read_text())
+    assert len(missing["github"]) == (1 if empty == "pypi" else 2)
+    assert len(missing["pypi"]) == (2 if empty == "pypi" else 1)
+    folder = "dist" if empty == "pypi" else "pypi"
+    [archive] = (target / folder).iterdir()
+    assert archive.read_bytes() == service.files[3]
+
+
+def test_partial_target_does_not_relax_original_pair(tmp_path: Path) -> None:
+    repo, row, service = deployed_target(tmp_path)
+    service.metadata[0]["assets"].pop()
+    with pytest.raises(ValueError, match="invalid local distributions"):
+        snapshot(tmp_path, (row,), repo=repo, remote=service)
+
+
+def test_partial_target_still_checks_archive_identity(tmp_path: Path) -> None:
+    repo, row, service = deployed_target(tmp_path)
+    assets = service.metadata[1]["assets"]
+    assets.pop()
+    data = service.files[1]
+    service.files[assets[0]["id"]] = data
+    assets[0].update(size=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest())
+    with pytest.raises(ValueError, match="invalid local distributions"):
+        snapshot(tmp_path, (row,), repo=repo, remote=service)
+
+
+def test_existing_target_is_separate(tmp_path: Path) -> None:
+    repo, row, service = deployed_target(tmp_path)
     source = snapshot(tmp_path, (row,), repo=repo, remote=service)
     assert not (source / row.target_tag).exists()
     observed = tmp_path / "observed"
@@ -296,19 +369,9 @@ def test_existing_target_is_separate(tmp_path: Path) -> None:
 
 
 def test_partial_cleanup_needs_original_intent_and_target(tmp_path: Path) -> None:
-    from dataclasses import replace
-
     from scripts.release_migration.ledger import Access, Fact, Intent, Ledger, fingerprint
 
-    repo, remote, row = setup_source(tmp_path)
-    git(remote, "commit", "--allow-empty", "-m", row.target_tag)
-    git(remote, "tag", "-a", row.target_tag, "-m", row.target_tag)
-    row = replace(
-        row,
-        target_oid=git(remote, "rev-parse", "refs/tags/" + row.target_tag),
-        target_commit=git(remote, "rev-parse", "HEAD"),
-    )
-    service = Service(remote, (row, replace(row, source_tag=row.target_tag)))
+    repo, row, service = deployed_target(tmp_path)
     source = snapshot(tmp_path, (row,), repo=repo, remote=service)
     original = (source / "index.json").read_bytes()
     release = service.metadata.pop(0)
@@ -331,6 +394,9 @@ def test_partial_cleanup_needs_original_intent_and_target(tmp_path: Path) -> Non
         tmp_path, (row,), repo=repo, remote=service, accepted=lambda candidate: candidate == row
     )
     assert (source / "index.json").read_bytes() == original
+    service.pypi[row.target_tag[1:]].pop()
+    with pytest.raises(ValueError, match="invalid local distributions"):
+        snapshot(tmp_path, (row,), repo=repo, remote=service, accepted=lambda _: True)
 
 
 def test_occupied_local_target(tmp_path: Path) -> None:

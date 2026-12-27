@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import io
 import json
@@ -102,14 +103,63 @@ TAG = f"v{VERSION}"
 RETAIN = Row(TAG, "a" * 40, "b" * 40, TAG, "a" * 40, "b" * 40, "retain", False)
 
 
+def attestation(digest: str, filename: str = WHEEL) -> snapshot.Record:
+    statement = {"subject": [{"name": filename, "digest": {"sha256": digest}}]}
+    return {
+        "verificationMaterial": {"certificate": {"rawBytes": "Y2VydA=="}},
+        "dsseEnvelope": {
+            "payloadType": "application/vnd.in-toto+json",
+            "payload": base64.b64encode(json.dumps(statement).encode()).decode(),
+            "signatures": [{"sig": "c2ln"}],
+        },
+    }
+
+
 def original_record(source: Path) -> snapshot.Record:
     files = snapshot._files(source, VERSION)
     return {
         "row": asdict(RETAIN),
         "dist": files,
         "release": {"id": 17, "tag_name": TAG},
-        "provenance": {file["sha256"]: [] for file in files},
+        "provenance": {f["sha256"]: [attestation(f["sha256"], f["filename"])] for f in files},
     }
+
+
+@pytest.mark.parametrize("invalid", [[], [{}], [attestation("a" * 64)]])
+def test_retained_pair_needs_proof_for_each_digest(source: Path, invalid: object) -> None:
+    original = original_record(source)
+    original["provenance"][original["dist"][1]["sha256"]] = invalid
+    with pytest.raises(ValueError, match="retained"):
+        snapshot.retained_pair(
+            source,
+            RETAIN,
+            original=original,
+            release=original["release"],
+            provenance=original["provenance"],
+        )
+
+
+@pytest.mark.parametrize("invalid", ["subject-name", "signature", "certificate", "payload-type"])
+def test_retained_provenance_needs_bound_signed_subject(source: Path, invalid: str) -> None:
+    original = original_record(source)
+    digest = original["dist"][1]["sha256"]
+    [bundle] = original["provenance"][digest]
+    if invalid == "subject-name":
+        original["provenance"][digest] = [attestation(digest, "wrong.tar.gz")]
+    elif invalid == "signature":
+        bundle["dsseEnvelope"]["signatures"] = [{"sig": "!"}]
+    elif invalid == "certificate":
+        bundle["verificationMaterial"] = {"certificate": {}}
+    elif invalid == "payload-type":
+        del bundle["dsseEnvelope"]["payloadType"]
+    with pytest.raises(ValueError, match="retained"):
+        snapshot.retained_pair(
+            source,
+            RETAIN,
+            original=original,
+            release=original["release"],
+            provenance=original["provenance"],
+        )
 
 
 @pytest.mark.parametrize("changed", ["id", "tag", "size", "source", "proof"])
@@ -408,11 +458,27 @@ def response(files: dict[str, str]) -> bytes:
         {
             "info": {"name": NAME, "version": VERSION},
             "urls": [
-                {"filename": name, "digests": {"sha256": digest}, "url": "http://invalid/secret"}
+                {
+                    "filename": name,
+                    "digests": {"sha256": digest},
+                    "url": "http://invalid/secret",
+                    "yanked": False,
+                }
                 for name, digest in files.items()
             ],
         }
     ).encode()
+
+
+@pytest.mark.parametrize("status", [True, None, 0, "false", "missing"])
+def test_pypi_rejects_yanked_or_unknown_file_status(status: object) -> None:
+    data = json.loads(response(EXPECTED))
+    if status == "missing":
+        del data["urls"][1]["yanked"]
+    else:
+        data["urls"][1]["yanked"] = status
+    with pytest.raises(ValueError, match="PyPI"):
+        verifier.parse_index_response(200, URL, JSON, json.dumps(data).encode(), NAME, VERSION)
 
 
 @pytest.mark.parametrize("files", [None, {}, {WHEEL: EXPECTED[WHEEL]}, EXPECTED])
@@ -538,6 +604,15 @@ def test_stage_rejects_changed_or_untrusted_inputs(
         verifier.stage_missing(source, dest, expected=expected, missing=missing)
     if damage == "existing":
         assert (dest / "secret").exists()
+
+
+def test_partial_exact_version_response_cannot_confirm_absence() -> None:
+    with patch("http.client.HTTPSConnection", autospec=True) as connect:
+        reply = json_reply({"message": "Not Found"}, 404)
+        reply.headers["Content-Range"] = "bytes 0-20/100"
+        connect.return_value.getresponse.return_value.__enter__.return_value = reply
+        with pytest.raises(ValueError):
+            verifier.fetch_index(VERSION)
 
 
 def test_fetch_uses_only_the_fixed_version_endpoint() -> None:
