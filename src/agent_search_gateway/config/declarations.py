@@ -65,6 +65,7 @@ class ResolvedInstance:
     _defaults: NativeOptions = field(repr=False)
     kind: ProviderKind = "native"
     model: str | None = field(default=None, repr=False)
+    protocol: str | None = None
 
     @property
     def invocation(self) -> LLMInvocation | AgentInvocation | None:
@@ -157,12 +158,14 @@ def _agent_provider(name: str, table: Mapping[str, object], label: str) -> Agent
     )
 
 
-def _llm_protocol_pair(table: Mapping[str, object], label: str) -> tuple[str, str]:
+def _llm_protocol_pair(
+    table: Mapping[str, object], label: str, *, endpoint_key: str = "endpoint"
+) -> tuple[str, str]:
     protocol = _required_string(table, "protocol", label)
-    endpoint = _required_string(table, "api_endpoint", label)
+    endpoint = _required_string(table, endpoint_key, label)
     if (protocol, endpoint) not in LLM_PROTOCOL_PAIRS:
         raise _config_error(
-            f"{label}.protocol / {label}.api_endpoint: unsupported LLM provider protocol/endpoint"
+            f"{label}.protocol / {label}.{endpoint_key}: unsupported LLM provider protocol/endpoint"
         )
     return protocol, endpoint
 
@@ -265,6 +268,9 @@ def parse_instance_tables(
         if kind == "native":
             instances = tuple(_native_instance(entry, catalog[name]) for entry in rows)
             providers.append(ProviderDeclaration(name, instances))
+        elif kind == "llm":
+            instances = tuple(_llm_instance(entry) for entry in rows)
+            providers.append(ProviderDeclaration(name, instances, kind="llm"))
         else:
             providers.append(_ProviderTable(name, kind, tuple(rows)))
     return tuple(providers)
@@ -350,6 +356,32 @@ def _llm_defaults(row: Mapping[str, object], path: str, pair: tuple[str, str]) -
     return defaults
 
 
+def _llm_instance(row: _InstanceRow) -> ResolvedInstance:
+    path = row.path
+    fields = row.fields
+    allowed = {"name", "interface", "enabled", "model", "protocol", "endpoint", "extra_body"}
+    _check_keys(fields, allowed, path)
+    interfaces = (*PUBLIC_INTERFACES, "processing")
+    if row.interface not in interfaces:
+        raise _config_error(f"{path}.interface must be one of {', '.join(interfaces)}")
+    pair = _llm_protocol_pair(fields, path)
+    model = _required_string(fields, "model", path) if "model" in fields else None
+    return ResolvedInstance(
+        key=row.key,
+        kind="llm",
+        protocol=pair[0],
+        endpoint=pair[1],
+        interface=cast(NativeInterface | Literal["processing"], row.interface),
+        order=row.order,
+        enabled=row.enabled,
+        path=path,
+        binding=LLMInvocation,
+        policy=llm_policy(*pair),
+        model=model,
+        _defaults=_llm_defaults(fields, path, pair),
+    )
+
+
 def _generated_declaration(
     name: str, table: Mapping[str, object], kind: Literal["llm", "agent"]
 ) -> ProviderDeclaration:
@@ -362,7 +394,7 @@ def _generated_declaration(
             _check_credential_field(field_name, label, label)
     settings = _provider_settings(kind)
     _check_keys(table, settings | {"instances"}, label)
-    pair = _llm_protocol_pair(table, label) if kind == "llm" else None
+    pair = _llm_protocol_pair(table, label, endpoint_key="api_endpoint") if kind == "llm" else None
     agent = _agent_provider(name, table, label) if kind == "agent" else None
     policy = llm_policy(*pair) if pair else None
     allowed = {"name", "interface", "enabled", "model"}

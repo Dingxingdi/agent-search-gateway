@@ -7,11 +7,105 @@ import pytest
 
 from agent_search_gateway import config
 from agent_search_gateway.config import ResolvedConfig, resolve_config
+from agent_search_gateway.config.declarations import ProviderDeclaration, parse_instance_tables
 from agent_search_gateway.config.references import ResolvedProcessingPool
 from agent_search_gateway.contracts.execution import AgentInvocation, LLMInvocation
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from tests.support.native_config import resolve_with_postprocessor
+
+
+def test_one_llm_provider_accepts_distinct_instance_pairs() -> None:
+    cases: list[tuple[str, str, str, str, dict[str, object], str]] = [
+        ("web", "openai", "responses", "r", {"store": False}, "instructions"),
+        ("processing", "openai", "chat_completions", "c", {"temperature": 0.2}, "messages"),
+        ("academic", "anthropic", "messages", "a", {"max_tokens": 32}, "system"),
+        ("fetch", "gemini", "interactions", "g", {"stream": False}, "system_instruction"),
+    ]
+    rows = [
+        {
+            "name": model,
+            "interface": interface,
+            "protocol": protocol,
+            "endpoint": endpoint,
+            "model": model,
+            "extra_body": body,
+        }
+        for interface, protocol, endpoint, model, body, _ in cases
+    ]
+    data = {"providers": {"mixed": {"type": "llm", "instances": rows}}}
+    (provider,) = parse_instance_tables(data, {})
+    assert isinstance(provider, ProviderDeclaration)
+    assert provider.kind == "llm" and provider.active
+    for row, case in zip(provider.instances, cases, strict=True):
+        interface, protocol, endpoint, model, body, protected = case
+        assert (row.interface, row.protocol, row.endpoint) == (interface, protocol, endpoint)
+        assert row.kind == "llm" and row.model == model
+        assert row.invocation == LLMInvocation("mixed", model, body)
+        assert row.policy is not None and (protected,) in row.policy.protected
+        assert row.policy.required_defaults == (("max_tokens",) if endpoint == "messages" else ())
+
+
+@pytest.mark.parametrize(
+    ("fields", "errors"),
+    [
+        ({"protocol": "openai", "endpoint": "messages"}, ("protocol", "endpoint")),
+        ({"protocol": "openai", "endpoint": "responses", "model": " "}, ("model",)),
+        ({"protocol": "openai", "endpoint": "responses", "model": False}, ("model",)),
+        ({"endpoint": "responses"}, ("protocol",)),
+        ({"protocol": "openai"}, ("endpoint",)),
+        ({"protocol": " ", "endpoint": "responses"}, ("protocol",)),
+        ({"protocol": "openai", "endpoint": " "}, ("endpoint",)),
+        ({"protocol": "openai", "endpoint": "responses", "interface": "resolve"}, ("interface",)),
+    ],
+)
+def test_disabled_llm_validates_explicit_instance_fields(
+    fields: dict[str, object], errors: tuple[str, ...]
+) -> None:
+    row = {"name": "shadow", "interface": "web", "enabled": False, **fields}
+    with pytest.raises(ConfigFailure) as caught:
+        parse_instance_tables({"providers": {"mixed": {"type": "llm", "instances": [row]}}}, {})
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    for field in errors:
+        assert f"providers.mixed.instances[0].{field}" in caught.value.message
+
+
+def test_disabled_llm_omits_model_and_required_defaults_without_invocation() -> None:
+    row = {
+        "name": "shadow",
+        "interface": "processing",
+        "protocol": "anthropic",
+        "endpoint": "messages",
+        "enabled": False,
+    }
+    data = {"providers": {"mixed": {"type": "llm", "instances": [row]}}}
+    (provider,) = parse_instance_tables(data, {})
+    assert isinstance(provider, ProviderDeclaration)
+    (instance,) = provider.instances
+    assert instance.model is None and instance.invocation is None
+    assert instance.policy is not None and instance.policy.required_defaults == ("max_tokens",)
+
+
+def test_named_llm_instances_with_same_model_own_independent_defaults() -> None:
+    base = {"interface": "web", "model": "m", "protocol": "openai", "endpoint": "responses"}
+    tools = [{"type": "web_search"}]
+    rows = [
+        {**base, "name": "tools", "extra_body": {"tools": tools}},
+        {**base, "name": "plain", "extra_body": {"tools": []}},
+    ]
+    data = {"providers": {"mixed": {"type": "llm", "instances": rows}}}
+    (provider,) = parse_instance_tables(data, {})
+    assert isinstance(provider, ProviderDeclaration)
+    first, second = provider.instances
+    assert (first.key.instance, second.key.instance) == ("tools", "plain")
+    tools.clear()
+    invocation = first.invocation
+    assert isinstance(invocation, LLMInvocation)
+    supplied = invocation.extra_body["tools"]
+    assert isinstance(supplied, list)
+    supplied.append({"type": "private"})
+    assert first.invocation == LLMInvocation("mixed", "m", {"tools": [{"type": "web_search"}]})
+    assert second.invocation == LLMInvocation("mixed", "m", {"tools": []})
 
 
 def test_same_model_has_separate_search_and_processing_defaults() -> None:

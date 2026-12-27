@@ -5,6 +5,7 @@ from functools import partial
 import httpx
 import pytest
 
+from agent_search_gateway.config.declarations import parse_instance_tables
 from agent_search_gateway.contracts.execution import LLMInvocation
 from agent_search_gateway.contracts.options import OptionError
 from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, parse_search_request
@@ -26,6 +27,46 @@ from tests.support.instance_config import declare
 from tests.support.llm_stages import pooled_test_llm
 from tests.support.logging import structured_test_logger
 from tests.support.native_config import resolve_with_postprocessor
+
+
+@pytest.mark.parametrize(
+    ("protocol", "endpoint", "field", "value"),
+    [
+        ("openai", "chat_completions", "messages", "private"),
+        ("openai", "responses", "input", "private"),
+        ("anthropic", "messages", "system", "private"),
+        ("gemini", "interactions", "system_instruction", "private"),
+        ("openai", "responses", "store", True),
+        ("gemini", "interactions", "stream", 0),
+        ("anthropic", "messages", "max_tokens", True),
+        ("anthropic", "messages", "max_tokens", 0),
+    ],
+)
+def test_disabled_llm_checks_supplied_options_with_its_own_pair(
+    protocol: str, endpoint: str, field: str, value: object
+) -> None:
+    rows = [
+        {
+            "name": "live",
+            "interface": "web",
+            "model": "m",
+            "protocol": "openai",
+            "endpoint": "responses",
+        },
+        {
+            "name": "shadow",
+            "interface": "processing",
+            "enabled": False,
+            "protocol": protocol,
+            "endpoint": endpoint,
+            "extra_body": {field: value},
+        },
+    ]
+    with pytest.raises(ConfigFailure) as caught:
+        parse_instance_tables({"providers": {"mixed": {"type": "llm", "instances": rows}}}, {})
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert f"providers.mixed.instances[1].extra_body.{field}" in caught.value.message
+    assert "private" not in caught.value.message
 
 
 @pytest.mark.parametrize(
