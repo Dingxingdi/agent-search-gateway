@@ -3,9 +3,10 @@
 import asyncio
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from ..errors import ExecutionFailure
+from .redaction import SecretRedactor
 
 DIAGNOSTIC_TEXT_LIMITS = (
     ("upstream_code", 128),
@@ -60,12 +61,30 @@ class DiagnosticText:
 
     text: str
     max_chars: int
+    _original_size: tuple[int, int] | None = None
 
     def __post_init__(self) -> None:
         if type(self.text) is not str:
             raise TypeError("diagnostic text must be a string")
         if type(self.max_chars) is not int or not 1 <= self.max_chars <= 512:
             raise ValueError("diagnostic text limit must be between 1 and 512")
+        if self._original_size is not None and (
+            type(self._original_size) is not tuple
+            or len(self._original_size) != 2
+            or any(type(n) is not int or n < 0 for n in self._original_size)
+        ):
+            raise ValueError("diagnostic size must contain two nonnegative counts")
+
+    @property
+    def original_size(self) -> tuple[int, int]:
+        return self._original_size or (len(self.text), len(self.text.encode("utf-8")))
+
+    def redacted(self, redactor: SecretRedactor) -> "DiagnosticText":
+        """Keep only the original character and byte counts when removing reflected secrets."""
+        text = redactor.redact(self.text)
+        if text == self.text:
+            return self
+        return replace(self, text=text, _original_size=self.original_size)
 
     def __repr__(self) -> str:
         return "<DiagnosticText>"
@@ -214,7 +233,7 @@ def _select_diagnostic_fields(
     for name, limit in DIAGNOSTIC_TEXT_LIMITS:
         value = fields.get(name)
         if type(value) is DiagnosticText:
-            selected[name] = DiagnosticText(value.text, min(limit, value.max_chars))
+            selected[name] = replace(value, max_chars=min(limit, value.max_chars))
         elif type(value) is str:
             selected[name] = DiagnosticText(value, limit)
         elif type(value) is int and name != "upstream_message":

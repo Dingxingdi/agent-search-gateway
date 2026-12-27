@@ -19,6 +19,9 @@ from ...credentials.rate_limit import RateLimitWaitTimeout
 from ...errors import ErrorCode, ExecutionFailure, ProtocolFailure
 from ...input_limits import InputBudgetUnfit, PreparedInput, fit_messages_to_budget
 from ...observability import (
+    DiagnosticText,
+    SecretRedactor,
+    SecretValue,
     agent_model_is_private,
     log_event,
     log_upstream_body_preview,
@@ -380,6 +383,7 @@ async def run_antigravity(
             process: asyncio.subprocess.Process | None = None
             stdout_count, stderr_count = _ByteCount(), _ByteCount()
             diagnostics: dict[str, object] = {}
+            env_redactor = SecretRedactor()
             failure: ExecutionFailure | None = None
             cancelled = False
             cleanup_failed = False
@@ -418,6 +422,10 @@ async def run_antigravity(
                         "stderr_bytes": stderr_count.observed,
                     }
                 )
+                # Scrub before the failure can carry reflected text into another event.
+                for key, value in fields.items():
+                    if isinstance(value, DiagnosticText):
+                        fields[key] = value.redacted(env_redactor)
                 if failure is not None:
                     failure.diagnostics = fields
                 log_event(
@@ -442,6 +450,8 @@ async def run_antigravity(
                 nonlocal started, spawn_attempted
                 try:
                     env = _curated_environment(pass_env)
+                    # Use this launch's snapshot without registering values process-wide.
+                    env_redactor.add_secrets(SecretValue(env[k]) for k in pass_env if k in env)
                     if acquire_rate_permit is not None:
                         await acquire_rate_permit()
                 except RateLimitWaitTimeout:
@@ -540,6 +550,7 @@ async def run_antigravity(
                                 ),
                                 response_body_bytes=stdout_count.observed,
                                 response_incomplete=stdout_incomplete,
+                                extra_redactor=env_redactor,
                             )
             # Raise outside the handler so a spawn error cannot expose argv via __context__.
             assert failure is not None
