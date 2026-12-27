@@ -348,8 +348,8 @@ def _first_candidate_pair(number: int, oid: str) -> str | None:
     return _digest(digest)
 
 
-def candidate_digest(run_id: str, control: str, oid: str) -> str:
-    """Bind repair builds to the original pair even if only one asset made it online."""
+def candidate_receipt(run_id: str, control: str, oid: str) -> tuple[str, str]:
+    """Return the original manifest digest and a matching run for a byte-exact retry."""
     from scripts import verify_pypi_distributions as verifier
 
     from .ledger import REPOSITORY
@@ -359,7 +359,7 @@ def candidate_digest(run_id: str, control: str, oid: str) -> str:
     title = "Release v0.29.0"
     if current not in runs or runs[current]["display_title"] != title:
         raise ValueError("missing current candidate run")
-    receipts = set()
+    receipts: dict[int, str] = {}
     for number, run in runs.items():
         if run["display_title"] != title:
             continue
@@ -373,18 +373,19 @@ def candidate_digest(run_id: str, control: str, oid: str) -> str:
         ):
             raise ValueError("untrusted or concurrent candidate run")
         if number != current and (digest := _first_candidate_pair(number, oid)):
-            receipts.add(digest)
+            receipts[number] = digest
     if receipts:
         if runs[current]["event"] != "workflow_dispatch":
             raise ValueError("recover the existing candidate from protected main")
-        (approved,) = receipts
-        return approved
+        (approved,) = set(receipts.values())
+        # Each successful repair re-archives the verified bytes with fresh retention.
+        return approved, str(max(receipts))
     if (
         verifier.fetch_github(REPOSITORY, "v0.29.0", preflight=True)
         or verifier.fetch_index("0.29.0") is not None
     ):
         raise ValueError("existing candidate lacks its original build receipt")
-    return "initial"
+    return "initial", ""
 
 
 if __name__ == "__main__":

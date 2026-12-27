@@ -734,6 +734,7 @@ jobs:
       actions: read
     outputs:
       candidate_digest: ${{ steps.previous.outputs.digest }}
+      candidate_run: ${{ steps.previous.outputs.run }}
       operation: ${{ steps.release_tag.outputs.operation }}
       tag_ref: ${{ steps.release_tag.outputs.tag_ref }}
       target_oid: ${{ steps.release_tag.outputs.target_oid }}
@@ -773,9 +774,10 @@ jobs:
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import os
-          from scripts.release_migration.manifest import candidate_digest
-          digest = candidate_digest(os.environ["GITHUB_RUN_ID"], os.environ["CONTROL_SHA"], os.environ["TARGET_OID"])
+          from scripts.release_migration.manifest import candidate_receipt
+          digest, run = candidate_receipt(os.environ["GITHUB_RUN_ID"], os.environ["CONTROL_SHA"], os.environ["TARGET_OID"])
           print(f"digest={digest}")
+          print(f"run={run}")
           PY
 
   history-build:
@@ -991,6 +993,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+      actions: read # read the verified pair from a previous candidate run
     outputs:
       version: ${{ steps.identity.outputs.version }}
       tag_commit: ${{ steps.checkout_commit.outputs.tag_commit }}
@@ -1045,7 +1048,16 @@ jobs:
         run: uv run --extra mcp pytest -v
       - name: Build documentation
         run: uv run --group docs --extra mcp python scripts/build_docs.py
+      - name: Restore the original candidate distributions
+        if: needs.route.outputs.candidate_run != ''
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.route.outputs.candidate_run }}
+          name: distributions
+          path: dist/
       - name: Build distributions
+        if: needs.route.outputs.candidate_run == ''
         shell: bash
         run: |
           mkdir dist
@@ -1086,7 +1098,7 @@ jobs:
           name: distributions
           path: dist/
           if-no-files-found: error
-          retention-days: 1
+          retention-days: ${{ needs.route.outputs.tag_ref == 'refs/tags/v0.29.0' && 30 || 1 }}
 
   provenance:
     name: Attest build provenance

@@ -190,7 +190,7 @@ def test_release_job_privileges_and_success_dependencies() -> None:
         "history-provenance": {"attestations: write", "contents: read", "id-token: write"},
         "history-receipt": set(),
         "history-verify": {"contents: read", "actions: read", "attestations: read"},
-        "build": {"contents: read"},
+        "build": {"contents: read", "actions: read"},
         "provenance": {"attestations: write", "contents: read", "id-token: write"},
         "history-catalog": {"contents: write"},
         "publish": {"contents: write"},
@@ -291,12 +291,14 @@ def test_release_build_gates_and_artifact_identity() -> None:
     assert "artifact_id: ${{ steps.distributions.outputs.artifact-id }}" in build
     assert "id: distributions\n        uses: actions/upload-artifact@" in build
     assert "name: distributions\n          path: dist/" in build
-    assert "if-no-files-found: error\n          retention-days: 1" in build
+    assert "if-no-files-found: error" in build
+    retention = "${{ needs.route.outputs.tag_ref == 'refs/tags/v0.29.0' && 30 || 1 }}"
+    assert f"retention-days: {retention}" in build
     assert "needs: route" in build
     assert f"needs.route.outputs.operation == 'normal' && {CANDIDATE_ATTEMPT}" in " ".join(
         build.split()
     )
-    assert build.count("if:") == 2
+    assert build.count("if:") == 4
     assert "if: needs.route.outputs.tag_ref == 'refs/tags/v0.29.0'" in build
 
 
@@ -723,12 +725,15 @@ def test_candidate_receipt_comes_from_first_attempt_on_reviewed_workflow(
     assert "TARGET_OID: ${{ steps.release_tag.outputs.target_oid }}" in route
     assert "CONTROL_SHA: ${{ steps.release_tag.outputs.control_sha }}" in route
     assert "GH_TOKEN: ${{ github.token }}" in route
-    assert "candidate_digest" in release_step("Recover the original candidate manifest digest")
+    assert "candidate_run: ${{ steps.previous.outputs.run }}" in route
+    step_source = release_step("Recover the original candidate manifest digest")
+    assert "digest, run = candidate_receipt(" in step_source
+    assert 'print(f"run={run}")' in step_source
 
     control, oid, digest = "1" * 40, "2" * 40, "a" * 64
     repository = {"full_name": ledger.REPOSITORY}
     current = dict(
-        id=2,
+        id=4,
         head_sha=control,
         head_branch="main",
         path=".github/workflows/release.yml",
@@ -753,6 +758,9 @@ def test_candidate_receipt_comes_from_first_attempt_on_reviewed_workflow(
     def api(path: str) -> object:
         if path == f"actions/workflows/release.yml/runs?head_sha={control}&per_page=100&page=1":
             return dict(workflow_runs=runs, total_count=len(runs))
+        if path == "actions/runs/3/attempts/1/jobs?per_page=100":
+            second = dict(proof, run_id=3, steps=[second_step])
+            return dict(jobs=[dict(build, run_id=3), second], total_count=2)
         assert path == "actions/runs/1/attempts/1/jobs?per_page=100"
         return dict(jobs=[build, proof], total_count=2)
 
@@ -761,17 +769,24 @@ def test_candidate_receipt_comes_from_first_attempt_on_reviewed_workflow(
     monkeypatch.setattr(verifier, "fetch_github", lambda *args, **kwargs: public)
     monkeypatch.setattr(verifier, "fetch_index", lambda version: None)
 
-    def recover() -> str:
-        return manifest.candidate_digest("2", control, oid)
+    def recover() -> tuple[str, str]:
+        return manifest.candidate_receipt("4", control, oid)
 
-    assert recover() == "initial"
+    assert recover() == ("initial", "")
     runs.append(prior)
-    assert recover() == "initial"
+    assert recover() == ("initial", "")
     public["wheel"] = "a" * 64
     with pytest.raises(ValueError):
         recover()
     build["conclusion"] = proof["conclusion"] = "success"
-    assert recover() == digest
+    assert recover() == (digest, "1")
+    second_step = step.copy()
+    runs.append(dict(prior, id=3, event="workflow_dispatch", head_branch="main"))
+    assert recover() == (digest, "3")
+    second_step["name"] = f"Attest build provenance {oid} {'c' * 64}"
+    with pytest.raises(ValueError):
+        recover()
+    runs.pop()
     with monkeypatch.context() as patch:
         patch.setitem(current, "event", "push")
         patch.setitem(current, "head_branch", "v0.29.0")
@@ -789,6 +804,22 @@ def test_candidate_receipt_comes_from_first_attempt_on_reviewed_workflow(
             patch.setitem(record, key, value)
             with pytest.raises(ValueError):
                 recover()
+
+
+def test_candidate_recovery_restores_bytes_instead_of_rebuilding() -> None:
+    build = release_jobs()["build"]
+    restore = build.split("      - name: Restore the original candidate distributions\n")[1]
+    download, rest = restore.split("      - name: Build distributions\n")
+    assert "if: needs.route.outputs.candidate_run != ''" in download
+    assert "actions/download-artifact@" in download
+    assert "github-token: ${{ github.token }}" in download
+    assert "run-id: ${{ needs.route.outputs.candidate_run }}" in download
+    assert "name: distributions\n          path: dist/" in download
+    assert rest.startswith("        if: needs.route.outputs.candidate_run == ''\n")
+    assert rest.index("uv build") < rest.index("Verify distributions against GitHub and PyPI")
+    assert rest.index("Verify distributions against GitHub and PyPI") < rest.index(
+        "Bind the candidate distribution pair"
+    )
 
 
 def test_candidate_recovery_requires_the_original_pair_before_attestation(tmp_path: Path) -> None:
