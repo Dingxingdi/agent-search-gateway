@@ -1,5 +1,7 @@
 # Release process
 
+> This archive maps the original v11.1.0 to v0.26.0. Dates and compatibility commitments refer to the original release series. Publication is disabled in this historical tree.
+
 The project uses Semantic Versioning. The release workflow targets GitHub Releases and PyPI with the same wheel and source distribution. Before pushing a release tag or starting a manual run, complete the [publisher setup checklist](docs/maintainers/repository-settings.md#releases). PyPI Trusted Publishing requires a protected `pypi` environment and a matching publisher on PyPI. There is no API-token fallback. Treat the first live upload and installation as pending until independently verified.
 
 ## Prepare a release
