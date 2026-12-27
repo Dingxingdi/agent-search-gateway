@@ -1,5 +1,7 @@
 # Changelog
 
+> This archive maps the original v3.3.0 to v0.12.0. Dates and compatibility commitments refer to the original release series.
+
 All notable changes to this project are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Starting with 1.0.0, breaking changes to documented public interfaces require a major release.
@@ -8,20 +10,20 @@ The first public release is `v0.1.0`.
 
 ## [Unreleased]
 
-## [3.3.0] - 2026-11-29
+## [0.12.0] - 2026-11-29
 
 ### Added
 
 - Nimble, Context.dev and Valyu support opt-in keyword search and URL fetch. Academic Valyu can be enabled separately for paper search.
 - The package installs `asg` as a short name for the `agent-search-gateway` CLI.
 
-## [3.2.0] - 2026-11-28
+## [0.11.0] - 2026-11-28
 
 ### Added
 
 - Added the opt-in LangSearch REST provider for keyword searches. It returns links, titles and snippets.
 
-## [3.1.0] - 2026-11-27
+## [0.10.0] - 2026-11-27
 
 ### Added
 
@@ -31,7 +33,7 @@ The first public release is `v0.1.0`.
 
 - Include the optional MCP dependencies in release verification and documentation builds.
 
-## [3.0.0] - 2026-11-26
+## [0.9.0] - 2026-11-26
 
 ### Changed
 
@@ -47,7 +49,7 @@ The first public release is `v0.1.0`.
 - Discard natural search body fields that cannot be encoded as UTF-8 while preserving usable metadata and any valid body field from the same result, so later Fetch can proceed.
 - Return `LLM_STAGE_FAILED` consistently when an LLM credential's rate wait times out, including during physical HTTP retries.
 
-## [2.0.0] - 2026-11-24
+## [0.8.0] - 2026-11-24
 
 ### Changed
 
@@ -56,7 +58,7 @@ The first public release is `v0.1.0`.
 - arXiv queries combine title/abstract fields with OR and terms with AND, preserve quoted phrases, and support bounded result and sorting options. Unrepresentable literal queries fail only that provider without rewriting the user's meaning.
 - HTTP Web, academic, OA and LLM providers support per-provider `use_proxy`, defaulting to environment proxies; direct mode retains TLS verification and configured CA sources. The Zhihu example uses direct mode.
 
-## [1.2.0] - 2026-11-24
+## [0.7.0] - 2026-11-24
 
 ### Added
 
@@ -67,13 +69,13 @@ The first public release is `v0.1.0`.
 
 - Clarify Zhihu rate limits. Zhihu has no published uniform fixed QPS, so the gateway leaves the request window and minimum interval unset by default.
 
-## [1.1.0] - 2026-11-24
+## [0.6.0] - 2026-11-24
 
 ### Added
 
 - Use [You.com's keyless free MCP Search and Extract endpoint](docs/youcom-free-mcp.md) through the existing `youcom` provider by replacing its configuration table and omitting `api_key_env`. The default keyed REST configuration remains available; free MCP failures follow existing provider fallback behavior without switching to paid You.com REST.
 
-## [1.0.0] - 2026-11-20
+## [0.5.0] - 2026-11-20
 
 ### Added
 
