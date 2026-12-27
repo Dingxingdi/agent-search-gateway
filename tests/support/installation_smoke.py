@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tarfile
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,7 +70,12 @@ class Installation:
     def python(self) -> Path:
         return self.home / "tools" / NAME / "bin/python"
 
-    def run(self, *args: str | Path, cwd: Path | None = None) -> str:
+    def run(
+        self,
+        *args: str | Path,
+        cwd: Path | None = None,
+        probe_failures: Mapping[int, str] | None = None,
+    ) -> str:
         # Preserve only network settings. Never inherit PYTHONPATH, VIRTUAL_ENV, other
         # uv paths, provider credentials or an installed Gateway executable on PATH.
         network = {
@@ -92,14 +97,18 @@ class Installation:
                 "GIT_TERMINAL_PROMPT": "0",
             },
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.PIPE if probe_failures is None else subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             text=True,
             timeout=180,
         )
         if result.returncode:
+            # A probe may expose a fixed label for an exit code, never child diagnostics.
+            if probe_failures is not None and result.returncode in probe_failures:
+                raise AssertionError(probe_failures[result.returncode])
             # Git/uv diagnostics can include proxy credentials.
             raise AssertionError(f"{Path(args[0]).name} exited {result.returncode}")
-        return result.stdout
+        return result.stdout or ""
 
     def copy_checkout(self) -> Path:
         # Let setuptools write any build and egg-info files only to this isolated copy.

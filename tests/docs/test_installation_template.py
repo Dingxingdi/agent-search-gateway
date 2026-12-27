@@ -175,15 +175,31 @@ def test_installer_accepts_omitted_enabled_flags(destination: Path, download: Mo
     [
         '[[providers.antigravity.instances]]\ninterface = "processing"',
         '[[providers.tavily.instances]]\ninterface = "processing"\nendpoint = "search"',
+        '[[providers.tavily.instances]]\ninterface = "fetch"\nendpoint = "search"',
+        '[[providers.tavily.instances]]\ninterface = "web"\nendpoint = "extract"',
+        '[[providers.tavily.instances]]\ninterface = "web"\nendpoint = "unknown"',
         '[providers.relay]\ntype = "llm"\n[[providers.relay.instances]]\n'
         'interface = "processing"\nprotocol = "anthropic"\nendpoint = "responses"',
     ],
-    ids=["agent", "native", "llm"],
+    ids=["agent", "native", "search-fetch", "extract-web", "unknown-endpoint", "llm"],
 )
 def test_installer_rejects_invalid_disabled_combinations(
     destination: Path, download: Mock, declaration: str
 ) -> None:
     candidate = _TEMPLATE + f'\n{declaration}\nname = "stage"\nenabled = false\n'.encode()
+    download.side_effect = [_project(), _Response(candidate)]
+    with pytest.raises(ValueError):
+        _run()
+    assert not os.path.lexists(destination)
+
+
+@pytest.mark.parametrize("provider", ["tavily", "antigravity"])
+def test_installer_rejects_builtin_provider_type(
+    destination: Path, download: Mock, provider: str
+) -> None:
+    header = f"[providers.{provider}]".encode()
+    candidate = _TEMPLATE.replace(header, header + b'\ntype = "native"', 1)
+    assert candidate != _TEMPLATE
     download.side_effect = [_project(), _Response(candidate)]
     with pytest.raises(ValueError):
         _run()

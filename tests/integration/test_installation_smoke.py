@@ -113,20 +113,25 @@ files = ["pyproject.toml", "config.example.toml"]
 
 @contextmanager
 def checked_download(url, *, timeout):
+    assert len(received) < len(files)
     name = files[len(received)]
     assert url == {origin!r} + "/" + name
     with urlopen(url, timeout=timeout) as response:
         read = response.read
+        data = None
 
         def checked_read():
+            nonlocal data
+            assert data is None
             data = read()
-            if name == "config.example.toml":
-                assert sha256(data).hexdigest() == {sha256(expected).hexdigest()!r}, name
-            received.append(name)
             return data
 
         with patch.object(response, "read", checked_read):
             yield response
+    assert data is not None
+    if name == "config.example.toml":
+        assert sha256(data).hexdigest() == {sha256(expected).hexdigest()!r}, name
+    received.append(name)
 
 with patch("urllib.request.urlopen", checked_download):
     try:
@@ -140,13 +145,46 @@ with patch("urllib.request.urlopen", checked_download):
 """
 
 
+def _run_official_template_probe(tool: Installation, version: str, script: str) -> None:
+    # Keep the exact exception assertions in the probe. Only a fixed exit code
+    # crosses the installed interpreter boundary when a check fails.
+    project_error = f"v{version} does not declare {NAME} {version}"
+    wrapper = f"""
+from http.client import HTTPException
+from urllib.error import HTTPError
+try:
+    exec({script!r}, {{}})
+except HTTPError as exc:
+    raise SystemExit(41 if exc.code in (404, 410) else 42)
+except (HTTPException, OSError):
+    raise SystemExit(42)
+except AssertionError as exc:
+    raise SystemExit(44 if exc.args == ("accepted a legacy template",) else 43)
+except ValueError as exc:
+    if str(exc).startswith("Incomplete download: "):
+        raise SystemExit(42)
+    raise SystemExit(43 if exc.args == ({project_error!r},) else 44)
+"""
+    labels = {41: "missing object", 42: "network", 43: "identity", 44: "format"}
+    tool.run(
+        tool.python,
+        "-I",
+        "-c",
+        wrapper,
+        probe_failures={
+            code: f"official template v{version}: {label}" for code, label in labels.items()
+        },
+    )
+
+
 def test_official_legacy_template_is_rejected() -> None:
     for version, mcp in (("0.18.0", False), ("0.19.0", True)):
         with isolated_installation() as tool:
             tool.install_tag(version, mcp=mcp)
             config = RuntimePaths.from_home(tool.home).config_file
             expected = tool.tag_template(version)
-            tool.run(tool.python, "-I", "-c", _official_template_script(version, expected))
+            script = _official_template_script(version, expected)
+            _run_official_template_probe(tool, version, script)
             assert not config.parent.exists() or not list(config.parent.iterdir())
             # A manually installed historical template must still survive uninstall.
             config.parent.mkdir(parents=True, exist_ok=True)

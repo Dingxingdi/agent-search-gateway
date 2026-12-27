@@ -1767,6 +1767,15 @@ async def test_template_reproduces_v9_requests_by_endpoint(tmp_path: Path) -> No
     await _check_v9_requests(tmp_path, _v9_request_options())
 
 
+def test_readme_places_native_options_on_matching_instance_rows() -> None:
+    guide = (_ROOT / "README.md").read_text(encoding="utf-8")
+    budget = next(line for line in guide.splitlines() if "`extra_body.limit = 50`" in line)
+    assert "[[providers.open_websearch.instances]]" in budget and 'endpoint = "search"' in budget
+    firecrawl = guide.split("#### Firecrawl search and explicit fetch", 1)[1].split("\n#### ", 1)[0]
+    assert "[[providers.firecrawl.instances]]" in firecrawl
+    assert 'endpoint = "search"' in firecrawl and 'endpoint = "scrape"' in firecrawl
+
+
 async def test_provider_default_migration_reproduces_v9_requests(tmp_path: Path) -> None:
     readme = (_ROOT / "README.md").read_text(encoding="utf-8")
     heading = "## Migrating provider request options\n"

@@ -420,7 +420,7 @@ For each `done` response, Search selects `search_results` if present, even when 
 
 For example, with `description` set to `First.` and `outline` set to `[" First. ", "", "First.", null, "Second."]`, the updated snippet is `First. Second.` and the legacy snippet is `First.`. Longer snippets can increase downstream token use. They remain search metadata and never populate the Fetch cache.
 
-The commented examples in `[providers.decodo]` leave both default requests unchanged.
+The template leaves both options commented out. Set them on the matching `[[providers.decodo.instances]]` rows, `search` for `limit` and `scrape` for `main_content`.
 
 - [Updated Search](https://help.decodo.com/docs/web-data-api-search-introduction) accepts `extra_body.limit` from 1–20 (upstream default 10). [Search parameters](https://help.decodo.com/docs/web-data-api-search-parameters) give `geo` precedence over `gl` and ignore `page`, `locale`, `uule`, `url` and `input_encoding`. Gateway field protections still apply. The gateway does not simulate pagination.
 - `extra_body.main_content` defaults off for [real-time universal Fetch](https://help.decodo.com/docs/web-data-api-scrape-parameters). Enabling it can remove headers, footers, navigation, sidebars and useful links. The gateway still controls the URL and Markdown flag.

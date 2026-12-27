@@ -194,6 +194,74 @@ def test_official_template_rejection_requires_pinned_download(
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize(
+    ("failure", "category"),
+    [
+        ("network", "network"),
+        ("missing", "missing object"),
+        ("project", "identity"),
+        ("bytes", "identity"),
+        ("incomplete", "network"),
+        ("format", "format"),
+        ("unexpected", "unknown"),
+        ("legacy", None),
+    ],
+)
+def test_official_template_probe_reports_safe_failures(
+    failure: str, category: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import runpy
+    import sys
+
+    smoke = runpy.run_path(str(_ROOT / "tests/integration/test_installation_smoke.py"))
+    version = "0.18.0"
+    check = smoke["_run_official_template_probe"]
+    template = b"[[providers.tavily.search]]\n" if failure == "format" else b"[web_providers]\n"
+
+    name = "other" if failure == "project" else "agent-search-gateway"
+    project = f'[project]\nname="{name}"\nversion="{version}"'.encode()
+    prelude = f"""
+import subprocess, sys, urllib.request
+from io import BytesIO
+from urllib.error import HTTPError
+
+print("private stdout")
+print("private stderr", file=sys.stderr)
+subprocess.check_output = lambda *a, **kw: "agent-search-gateway {version}"
+def download(url, *, timeout):
+    if url.endswith("/pyproject.toml"):
+        data = {project!r}
+    elif {failure!r} == "network":
+        raise OSError("private network detail")
+    elif {failure!r} == "missing":
+        raise HTTPError(url, 404, "private reason", {{}}, None)
+    elif {failure!r} == "unexpected":
+        raise SystemExit(47)
+    else:
+        data = b"changed" if {failure!r} == "bytes" else {template!r}
+    response = BytesIO(data)
+    response.status = 200
+    length = len(data) + int({failure!r} == "incomplete")
+    response.headers = {{"Content-Length": str(length)}}
+    return response
+
+urllib.request.urlopen = download
+"""
+    script = prelude + smoke["_official_template_script"](version, template)
+    tool = installation_smoke.Installation(tmp_path, tmp_path / "uv")
+    monkeypatch.setattr(type(tool), "python", Path(sys.executable))
+    if category is None:
+        check(tool, version, script)
+    else:
+        with pytest.raises(AssertionError) as exc:
+            check(tool, version, script)
+        if category == "unknown":
+            assert str(exc.value) == f"{tool.python.name} exited 47"
+        else:
+            assert str(exc.value) == f"official template v{version}: {category}"
+    assert not list(tmp_path.iterdir())
+
+
 def _section(document: str, heading: str) -> str:
     match = re.search(rf"^{re.escape(heading)}$", document, re.MULTILINE)
     assert match, f"Missing documentation section: {heading}"

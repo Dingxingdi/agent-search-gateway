@@ -101,6 +101,8 @@ def check_instances(providers):
         arrays = {"instances", "credentials", "query_fields", "rate_limits", "pass_env"}
         if any(isinstance(v, list) and k not in arrays for k, v in provider.items()):
             raise ValueError("Obsolete endpoint array")
+        if "type" in provider and (alias in ("tavily", "antigravity") or provider["type"] != "llm"):
+            raise ValueError("Invalid provider type")
         names = set()
         for row in rows(provider, "instances"):
             name, role = row.get("name"), row.get("interface")
@@ -123,6 +125,10 @@ def check_instances(providers):
                     raise ValueError("Incomplete LLM instance")
             elif role not in (*public, "resolve") or {"protocol", "model"}.intersection(row):
                 raise ValueError("Invalid Native instance")
+            elif alias == "tavily" and (row["endpoint"], role) not in (
+                ("search", "web"), ("extract", "fetch"),
+            ):
+                raise ValueError("Invalid Tavily endpoint or interface")
     for name in ("tavily", "openai_main"):
         for member in rows(providers.get(name), "credentials"):
             if not nonblank(member.get("api_url")) or not nonblank(member.get("api_key_env")):
@@ -733,7 +739,7 @@ Existing Decodo users must manually replace the legacy origin and Basic token wi
 
 Decodo chooses the Search format per response. With `description` set to `First.` and `outline` set to `[" First. ", "", "First.", null, "Second."]`, a `search_results` row yields `First. Second.`. If the response has only legacy `organic` rows, the same row yields `First.`. Longer snippets can increase downstream input tokens without an extra request.
 
-Two examples under `[providers.decodo]` are commented out, so default requests stay unchanged. To opt in, edit the table before its credentials and restart.
+The template leaves both Decodo options commented out. To opt in, uncomment the desired setting on its `[[providers.decodo.instances]]` row (`search` for `limit`, `scrape` for `main_content`) and restart.
 
 - `extra_body.limit = 20` requests up to 20 results on [updated Search](https://help.decodo.com/docs/web-data-api-search-introduction). The [range is 1–20](https://help.decodo.com/docs/web-data-api-search-parameters) and the upstream default is 10. `geo` takes precedence over `gl`. Updated Search ignores `page`, `locale`, `uule`, `url` and `input_encoding`. The gateway keeps protected fields locked and does not simulate pagination.
 - `extra_body.main_content = true` asks [real-time universal Fetch](https://help.decodo.com/docs/web-data-api-scrape-parameters) to omit surrounding material. This is off by default. Filtering can remove navigation and useful links.
@@ -845,7 +851,7 @@ If the contract matches, edit the corresponding credential member and set `api_k
 
 Firecrawl Web search requests Web metadata (URLs, titles and descriptions/highlights), without `scrapeOptions`. Search does not fetch or cache page bodies, including unexpected bodies returned upstream. An explicit `fetch` calls Scrape with the configured formats and parsers when Firecrawl handles the request. Search and Fetch remain separately billable upstream operations.
 
-The gateway keeps Search web-only and reserves `sources` and `scrapeOptions`. It omits each of the following fields unless configured under `providers.firecrawl` or supplied per call.
+The gateway keeps Search web-only and reserves `sources` and `scrapeOptions`. Set `limit` and `highlights` on the `[[providers.firecrawl.instances]]` row with `endpoint = "search"`. Set `formats` and `parsers` on the row with `endpoint = "scrape"`. The gateway omits each field unless configured on that instance or supplied per call.
 
 | Optional field | Accepted values |
 |---|---|
@@ -1450,7 +1456,7 @@ enabled = false
 extra_body.advanced_settings.fetch_policy = { max_age_seconds = 600, timeout_seconds = 30, disable_cache_fallback = true }
 ```
 
-With [engines only](#doubao-youcom-keenable-and-open-websearch), the daemon chooses the result budget. For the previous shared budget, add `extra_body.limit = 50` under the provider. This command requests seven results across those engines for one entry. The next plain call uses the configured 50 again.
+With [engines only](#doubao-youcom-keenable-and-open-websearch), the daemon chooses the result budget. To restore the previous shared budget, set `extra_body.limit = 50` on the `[[providers.open_websearch.instances]]` row with `endpoint = "search"`. This command requests seven results across those engines for one entry. The next plain call uses the configured 50 again.
 
 ```bash
 asg search --keywords retrieval --providers '{"open_websearch":[{"instance":"search","extra_body":{"limit":7}}]}'
@@ -2017,7 +2023,7 @@ api_url = "https://api.unpaywall.org/v2"
 contact_email_env = "UNPAYWALL_CONTACT_EMAIL"
 ```
 
-The gateway uses `query_fields` to compile arXiv's protected `search_query`. Change the field list in the provider table. Set the count and ordering in `extra_body` or override them for one paper search.
+The gateway uses `query_fields` to compile arXiv's protected `search_query`. Change the field list in the provider table. Set the count and ordering in `extra_body` on the `[[providers.arxiv.instances]]` row with `endpoint = "query"` or override them for one paper search.
 
 arXiv compiles ordinary words as AND-connected terms, with OR across the selected fields for each term. For example, `graph transformers` becomes `(ti:graph OR abs:graph) AND (ti:transformers OR abs:transformers)`. A quoted phrase such as `"graph neural networks"` stays one phrase in each selected field. These follow the [official arXiv query syntax](https://info.arxiv.org/help/api/user-manual.html).
 
