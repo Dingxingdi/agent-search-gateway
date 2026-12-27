@@ -5,6 +5,7 @@ import json
 import logging
 import shlex
 from collections.abc import Callable
+from functools import partial
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,7 +19,7 @@ from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, 
 from agent_search_gateway.contracts.results import ErrorResponse
 from agent_search_gateway.daemon.protocol import send_request
 from agent_search_gateway.daemon.server import ForegroundDaemon
-from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ConfigFailure, ErrorCode
+from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ConfigFailure, ErrorCode, InputFailure
 from agent_search_gateway.input_limits import TRUNCATION_MARKER
 from agent_search_gateway.llm.prompts import (
     content_clean_messages,
@@ -30,6 +31,7 @@ from agent_search_gateway.llm.prompts import (
 )
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
 from agent_search_gateway.observability.request_ids import current_request_id
+from agent_search_gateway.providers.llm.openai_responses import OpenAIResponsesClient
 from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.url_store import URLStatus
@@ -160,6 +162,118 @@ async def test_interleaved_mixed_search_keeps_each_invocation_private(
     first.check("responses", "web-responses", llm_search_messages("held"), temperature=0.75)
     second.check(endpoint, model, llm_search_messages("sibling"), **options)
     third.check("responses", "web-responses", llm_search_messages("again"))
+
+
+async def test_mixed_search_rejects_invalid_override_before_selecting_any_member(
+    tmp_path: Path,
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return llm_text_response(request, web_markdown())
+
+    async with mixed_runtime(tmp_path, mixed_toml(), respond) as (runtime, calls):
+        search = runtime.search_orchestrator.search
+        valid = SearchEntry("web-messages")
+        invalid = SearchEntry("web-responses", {"model": "substitute"})
+        batch = SearchRequest(question="query", providers={"mixed": (valid, invalid)})
+        with pytest.raises(InputFailure) as failure:
+            await search(batch, request_id="00000001")
+        assert failure.value.code is ErrorCode.BAD_REQUEST
+        assert not calls
+
+        single = SearchRequest(question="query", providers={"mixed": (valid,)})
+        await search(single, request_id="00000002")
+        [only] = calls
+        assert only.member == "A"
+        only.check("messages", "web-messages", llm_search_messages("query"))
+
+
+@pytest.mark.parametrize(
+    ("failure", "attempts"),
+    [
+        ("refused", [(1, 1)]),
+        ("timeout", [(1, 1), (1, 2)]),
+        ("unparseable", [(1, 1), (2, 1)]),
+    ],
+)
+async def test_mixed_member_retry_preserves_search_and_charges_each_send(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: str,
+    attempts: list[tuple[int, int]],
+) -> None:
+    clock = QuotaClock(monkeypatch)
+    # Protocol retries have their own sleep, separate from the HTTP executor's.
+    monkeypatch.setattr(
+        "agent_search_gateway.runtime.resources.OpenAIResponsesClient",
+        partial(OpenAIResponsesClient, sleep=clock.sleep),
+    )
+    toml = (
+        mixed_toml()
+        .replace(
+            "max_attempts = 1",
+            "max_attempts = 2\nbase_delay_seconds = 1\nmax_delay_seconds = 1",
+        )
+        .replace("max_concurrency = 1", "max_concurrency = 1\nmin_interval_seconds = 3")
+    )
+    times: list[float] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        times.append(clock.now)
+        if request.url.host == "a.test" and request.url.path == "/v1/responses":
+            if failure == "timeout":
+                raise httpx.ReadTimeout("no reply")
+            if failure == "unparseable":
+                return httpx.Response(200, json={"status": "completed", "output": []})
+            assert failure == "refused"
+            return httpx.Response(403)
+        return llm_text_response(request, web_markdown())
+
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
+    async with mixed_runtime(tmp_path, toml, respond) as (runtime, calls), asyncio.timeout(3):
+        search = runtime.search_orchestrator.search
+        entry = SearchEntry("web-responses", {"temperature": 0.75})
+        query = SearchRequest(question="find", providers={"mixed": (entry,)})
+        async with asyncio.TaskGroup() as group:
+            result = group.create_task(search(query, request_id="00000001"))
+            if len(attempts) == 2:
+                # Backoff ends before the quota permits a second physical attempt.
+                await clock.wait_until_sleeping(1)
+                await clock.advance_to(1)
+                await clock.wait_until_sleeping(3)
+                assert times == [0]
+                await clock.advance_to(3)
+        path = result.result()
+        assert json.loads(Path(path).read_text())["abstract"] == "Agent result"
+        assert [call.member for call in calls] == ["A"] * len(attempts) + ["B"]
+        for call in calls:
+            call.check("responses", "web-responses", llm_search_messages("find"), temperature=0.75)
+        selected = [
+            vars(record)["gateway_fields"]["credential_index"]
+            for record in caplog.records
+            if getattr(record, "gateway_event", None) == "credential_selected"
+        ]
+        assert selected == [0, 1]
+        physical = [
+            vars(record)["gateway_fields"]
+            for record in caplog.records
+            if getattr(record, "gateway_event", None) == "http_attempt_started"
+        ]
+        assert [(e["protocol_attempt"], e["attempt"]) for e in physical] == [*attempts, (1, 1)]
+        assert {e["instance"] for e in physical} == {"web-responses"}
+
+        sibling = SearchRequest(
+            question="next", providers={"mixed": (SearchEntry("web-messages"),)}
+        )
+        next_slot = 3 * len(attempts)
+        async with asyncio.TaskGroup() as group:
+            group.create_task(search(sibling, request_id="00000002"))
+            await clock.wait_until_sleeping(next_slot)
+            await clock.advance_to(next_slot)
+        assert times == ([0, 0, 3] if failure == "refused" else [0, 3, 3, 6])
+        assert calls[-1].member == "A"
+        calls[-1].check("messages", "web-messages", llm_search_messages("next"))
+        assert not clock.sleepers
 
 
 def _alias(

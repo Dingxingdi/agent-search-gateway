@@ -28,9 +28,11 @@ from agent_search_gateway.runtime.bindings import bind_processing
 from agent_search_gateway.url_normalization import normalize_url
 from tests.runtime.conftest import configured_capacity, only_member
 from tests.support.alphaxiv import AlphaXivRecorder
-from tests.support.controlled import ManualClock
+from tests.support.controlled import ControlledProvider, ManualClock
 from tests.support.http import llm_text_response
 from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+from tests.support.instance_gateway import HTTPHandler
+from tests.support.mixed_llm import mixed_toml
 from tests.support.unified_quotas import QuotaClock
 
 
@@ -71,7 +73,7 @@ def _credentials() -> list[dict[str, object]]:
 @asynccontextmanager
 async def _views(
     providers: ResolvedConfig,
-    respond: Callable[[httpx.Request], httpx.Response],
+    respond: HTTPHandler,
     *,
     timeout: float = 1,
 ) -> AsyncIterator[runtime.RuntimeBindings]:
@@ -87,6 +89,80 @@ def _processor(views: runtime.RuntimeBindings) -> PooledLLMClient:
     target = views.directory[InstanceKey("model", "processing")].target
     assert isinstance(target, PooledLLMClient)
     return target
+
+
+@pytest.mark.parametrize(
+    ("strategy", "next_host"), [("round_robin", "m1.test"), ("fill_first", "m0.test")]
+)
+async def test_mixed_instances_share_round_robin_and_cooldown(
+    monkeypatch: pytest.MonkeyPatch, strategy: str, next_host: str
+) -> None:
+    clock = QuotaClock(monkeypatch)
+    first, second = _credentials()
+    first["min_interval_seconds"] = 3
+    mixed = tomllib.loads(mixed_toml())["providers"]["mixed"]
+    mixed.update(credential_strategy=strategy, credentials=[first, second])
+    peer = {**mixed, "credentials": [{**first, "api_url": "https://peer.test"}]}
+    providers = _providers(mixed=mixed, peer=peer)
+    held = ControlledProvider()
+    sent: list[tuple[str, str, float]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        sent.append((request.url.host, request.url.path, clock.now))
+        if len(sent) == 1:
+            return httpx.Response(429, headers={"Retry-After": "10"})
+        reply = llm_text_response(request, "ok")
+        return await held.run(reply) if request.url.host == "peer.test" else reply
+
+    async with _views(providers, respond, timeout=30) as views, asyncio.timeout(3):
+
+        async def send(endpoint: str, provider: str = "mixed") -> None:
+            bound = views.search_view[InstanceKey(provider, f"web-{endpoint}")]
+            invocation = bound.resolved.invocation
+            assert isinstance(invocation, LLMInvocation)
+            assert isinstance(bound.target, PooledLLMClient)
+            messages = [{"role": "user", "content": "q"}]
+            assert await bound.target.complete_text(invocation, messages) == "ok"
+
+        await send("chat_completions")
+        await clock.advance_to(3)
+        async with asyncio.TaskGroup() as group:
+            group.create_task(send("messages", "peer"))
+            await clock.wait_until_sleeping(10)
+            # The ordinary interval expired, but the 429 still blocks the first key.
+            await send("responses")
+            await _processor(views).complete_text(
+                LLMInvocation("model", "fixture"), [{"role": "user", "content": "q"}]
+            )
+            assert sent == [
+                ("m0.test", "/v1/chat/completions", 0),
+                ("m1.test", "/v1/chat/completions", 0),
+                ("m1.test", "/v1/responses", 3),
+                ("model.test", "/v1/chat/completions", 3),
+            ]
+            await clock.advance_to(10)
+            await held.entered.wait()
+            await clock.advance_to(13)
+            # Only the peer's logical lease now prevents using the first key.
+            await send("interactions")
+            held.release.set()
+
+        await send("messages")
+        async with asyncio.TaskGroup() as group:
+            group.create_task(send("responses", "peer"))
+            await clock.wait_until_sleeping(16)
+            await clock.advance_to(16)
+        await clock.advance_to(19)
+        # Both keys are now eligible. The last mixed call used the first key.
+        await send("responses")
+        assert sent[4:] == [
+            ("peer.test", "/v1/messages", 10),
+            ("m1.test", "/v1beta/interactions", 13),
+            ("m0.test", "/v1/messages", 13),
+            ("peer.test", "/v1/responses", 16),
+            (next_host, "/v1/responses", 19),
+        ]
+        assert not clock.sleepers
 
 
 @pytest.mark.parametrize("prior_failure", [False, True])
