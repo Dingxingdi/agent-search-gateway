@@ -14,13 +14,16 @@ from agent_search_gateway.contracts.requests import URLFetchRequest, parse_fetch
 from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
 from agent_search_gateway.llm.prompts import fetch_content_messages, judge_messages, safety_messages
+from agent_search_gateway.runtime.assembly import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_gateway_workflows import _running_daemon
 from tests.support.http import llm_text_response
-from tests.support.instance_gateway import example_runtime
+from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+from tests.support.instance_gateway import CountingAsyncClient, example_runtime
 from tests.support.mixed_llm import mixed_instance, mixed_runtime, mixed_toml
+from tests.support.unified_quotas import quota_runtime
 from tests.support.unified_search import cli
 
 _OPTIONS = {
@@ -68,35 +71,84 @@ instance = "first"
 async def test_invalid_mixed_fetch_override_precedes_cached_result(
     tmp_path: Path, cached: bool, options: object
 ) -> None:
-    url = normalize_url("https://example.org/cached")
     async with mixed_runtime(tmp_path, _MIXED_FETCH, lambda _: httpx.Response(500)) as (
         runtime,
         calls,
     ):
-        store = runtime.store
-        ready = None
-        if cached:
-            async with store.serialization(url):
-                store.get_or_create(url)
-                store.accept_candidate(url, content=_ARTICLE)
-                ready = store.mark_ready(url)
-            assert ready.status is URLStatus.READY
+        await _assert_rejected_before_fetch(runtime, options, cached=cached)
+        assert not calls
 
-        request = parse_fetch_request({"url": url, "focus": None, "options": options})
-        flow = runtime.fetch_orchestrator
-        with (
-            patch.object(flow, "_run", wraps=flow._run) as run,
-            patch.object(flow._request_singleflight, "do") as flight,
-            patch.object(store, "serialization") as lock,
-            patch.object(store, "get_or_create") as create,
-            patch.object(store, "get") as lookup,
-            pytest.raises(InputFailure) as caught,
-        ):
-            await flow.url_fetch(request)
-        assert caught.value.code is ErrorCode.BAD_REQUEST
-        for operation in (run, flight, lock, create, lookup):
-            operation.assert_not_called()
-        assert not calls and store.get(url) is ready
+
+@pytest.mark.parametrize("cached", [True, False], ids=["ready", "cold"])
+@pytest.mark.parametrize(
+    ("provider", "endpoint", "invalid", "replacement"),
+    [
+        ("epochal", "fetch", {"max_characters": 0}, {"max_characters": 100}),
+        ("firecrawl", "scrape", {"formats": []}, {"formats": ["markdown"]}),
+        (
+            "parallel",
+            "extract",
+            {"advanced_settings": {"fetch_policy": {"max_age_seconds": 0}}},
+            {"advanced_settings": {"fetch_policy": {"max_age_seconds": 600}}},
+        ),
+        ("keenable", "fetch", {"lang": ["en"]}, {"lang": "en"}),
+    ],
+)
+async def test_native_fetch_instance_cannot_mask_invalid_provider_fields(
+    tmp_path: Path,
+    cached: bool,
+    provider: str,
+    endpoint: str,
+    invalid: object,
+    replacement: object,
+) -> None:
+    toml = f"""{PROCESSOR_TOML}{PUBLIC_POOL_TOML}
+    [providers.{provider}]
+    credentials = [{{api_url = "https://native.test", api_key_env = "NATIVE_KEY"}}]
+    instances = [{{name = "one", interface = "fetch", endpoint = "{endpoint}"}}]
+    """
+    env = {"POST_KEY": "synthetic-post", "NATIVE_KEY": "synthetic-native"}
+    row = {"extra_body": invalid, "instances": {"one": {"extra_body": replacement}}}
+    calls: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(500)
+
+    def factory(**_: object) -> CountingAsyncClient:
+        return CountingAsyncClient(respond)
+
+    async with quota_runtime(tmp_path, toml, env, factory) as runtime:
+        await _assert_rejected_before_fetch(runtime, {provider: row}, cached=cached)
+        assert not calls
+
+
+async def _assert_rejected_before_fetch(runtime: Runtime, options: object, *, cached: bool) -> None:
+    url = normalize_url("https://example.org/cached")
+    store = runtime.store
+    ready = None
+    if cached:
+        async with store.serialization(url):
+            store.get_or_create(url)
+            store.accept_candidate(url, content=_ARTICLE)
+            ready = store.mark_ready(url)
+        assert ready.status is URLStatus.READY
+
+    request = parse_fetch_request({"url": url, "focus": None, "options": options})
+    flow = runtime.fetch_orchestrator
+    with (
+        patch.object(flow, "_run", wraps=flow._run) as run,
+        patch.object(flow._request_singleflight, "do") as flight,
+        patch.object(store, "serialization") as lock,
+        patch.object(store, "get_or_create") as create,
+        patch.object(store, "get") as lookup,
+        pytest.raises(InputFailure) as caught,
+    ):
+        await flow.url_fetch(request)
+    assert caught.value.code is ErrorCode.BAD_REQUEST
+    for operation in (run, flight, lock, create, lookup):
+        operation.assert_not_called()
+    assert store.get(url) is ready
 
 
 async def test_mixed_fetch_reprepares_after_rejection_and_resets_overrides(tmp_path: Path) -> None:

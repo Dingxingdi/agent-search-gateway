@@ -35,6 +35,10 @@ def _prepare_instance(
             if row.extra_body is not None or entry is not None:
                 raise OptionError("Unsupported fetch options")
             return None
+        if body and local:
+            # Check the provider-wide request against this endpoint and every
+            # transport before the instance can replace an invalid field.
+            target.prepare_options("fetch", body, target=url)
         return target.prepare_options("fetch", body, target=url, instance_override=local)
 
     policy = bound.resolved.policy
