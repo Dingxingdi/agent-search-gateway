@@ -11,8 +11,10 @@ import pytest
 
 from agent_search_gateway.providers.native.youcom import common as youcom
 from agent_search_gateway.providers.native.youcom.mcp import tool_request
+from agent_search_gateway.storage.url_store import URLStatus
 from tests.integration import test_live_alphaxiv_epochal as alpha
 from tests.integration import test_live_deepseek as deepseek
+from tests.integration import test_live_instance_workflow as workflow
 from tests.integration import test_live_langsearch as langsearch
 from tests.integration import test_live_new_web_providers as web_smoke
 from tests.integration import test_live_rate_limits_and_inputs as inputs
@@ -22,6 +24,8 @@ from tests.integration.test_live_rate_limits_and_inputs import (
     _agent_reply_error,
     _llm_probe_settings,
 )
+from tests.support.http import llm_text_response
+from tests.support.live_config import key_env
 
 
 @pytest.mark.parametrize("stage", ["search", "fetch"])
@@ -383,3 +387,263 @@ async def test_youcom_mcp_smoke_keeps_error_body_unread(capsys: pytest.CaptureFi
     assert not await web_smoke._run_youcom_mcp("PRIVATE_QUERY", transport)
     assert not stream.read
     assert "PRIVATE" not in capsys.readouterr().out
+
+
+def test_workflow_probe_rejects_synthetic_processing_evidence() -> None:
+    trace = workflow.Trace(
+        attempts=[
+            workflow.Attempt("search", "search", status=200),
+            workflow.Attempt("cold", "extract", status=200),
+        ],
+        status_matches=True,
+        before=URLStatus.NEED_FETCH,
+        cold=URLStatus.READY,
+        warm=URLStatus.READY,
+        same_body=True,
+    )
+    assert trace.result() == "missing_processing"
+    trace.attempts.extend(
+        workflow.Attempt("cold", stage, status=200)
+        for stage in ("judge", "content_clean", "safety")
+    )
+    assert trace.result() == "verified"
+    trace.status_matches = False
+    assert trace.result() == "status_mismatch"
+    trace.status_matches = True
+    trace.before = URLStatus.NEED_JUDGE
+    assert trace.result() == "search_body"
+    trace.before = URLStatus.NEED_FETCH
+    trace.attempts.append(workflow.Attempt("warm", "extract", status=200))
+    assert trace.result() == "cache_miss"
+    trace.attempts.pop()
+    trace.warm = URLStatus.NEED_FETCH
+    assert trace.result() == "cache_miss"
+    trace.warm = URLStatus.READY
+    trace.attempts[1].status = None
+    assert trace.result() == "missing_extract"
+    trace.attempts[1].status = 200
+    trace.attempts[0].status = 503
+    assert trace.result() == "missing_search"
+    trace.attempts[0].status = 200
+    trace.attempts.pop()
+    assert trace.result() == "missing_processing"
+
+
+def _workflow_env() -> dict[str, str]:
+    return {
+        "WEB_SEARCH_RUN_INTEGRATION": "1",
+        key_env("tavily"): "fixture",
+        key_env("openai_main"): "PRIVATE_TEMPLATE",
+    }
+
+
+@pytest.fixture
+def processing_copy(tmp_path: Path) -> dict[str, str]:
+    path = tmp_path / "private.toml"
+    source = """
+[providers.gateway]
+type = "llm"
+use_proxy = false
+credential_strategy = "fill_first"
+[[providers.gateway.instances]]
+name = "custom"
+interface = "processing"
+protocol = "openai"
+endpoint = "chat_completions"
+model = "PRIVATE_MODEL"
+enabled = true
+[[providers.gateway.credentials]]
+api_url = "https://gateway.test"
+api_key_env = "ONE"
+max_concurrency = 2
+[[providers.gateway.credentials]]
+api_url = "https://gateway.test"
+api_key_env = "TWO"
+max_concurrency = 3
+[fetch_llm]
+providers = [{provider = "gateway", instance = "custom"}]
+provider_strategy = "fill_first"
+"""
+    path.write_text(source, encoding="utf-8")
+    env = _workflow_env()
+    env.update(ASG_LIVE_PROCESSING_CONFIG=str(path), ONE="PRIVATE_A", TWO="PRIVATE_B")
+    return env
+
+
+def test_workflow_processing_copy_preserves_explicit_pool(processing_copy: dict[str, str]) -> None:
+    path = Path(processing_copy["ASG_LIVE_PROCESSING_CONFIG"])
+    source = path.read_text(encoding="utf-8")
+    config = workflow._config(processing_copy)
+    native, llm = config.providers
+    assert [row.key.instance for row in native.instances] == ["search", "extract"]
+    assert llm.name == "gateway" and not llm.use_proxy
+    assert llm.credential_strategy == "fill_first"
+    assert [member.max_concurrency for member in llm.credentials] == [2, 3]
+    assert [member.api_key_env for member in llm.credentials] == ["ONE", "TWO"]
+    assert config.fetch_llm.public_pool.keys == (llm.instances[0].key,)
+    assert config.fetch_llm.public_pool.provider_strategy == "fill_first"
+    assert path.read_text(encoding="utf-8") == source
+
+
+@pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("enabled = true", "enabled = false"),
+        ("enabled = true", ""),
+        ('instance = "custom"', 'instance = "unknown"'),
+        ("https://gateway.test", "https://gateway.test?PRIVATE"),
+        ("[providers.gateway]", "[providers.other]\n[providers.gateway]"),
+    ],
+)
+async def test_workflow_rejects_unconfirmed_processor_before_dispatch(
+    processing_copy: dict[str, str],
+    field: str,
+    replacement: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = Path(processing_copy["ASG_LIVE_PROCESSING_CONFIG"])
+    source = path.read_text(encoding="utf-8")
+    path.write_text(source.replace(field, replacement), encoding="utf-8")
+
+    def reject(request: httpx.Request) -> httpx.Response:
+        pytest.fail("unexpected dispatch")
+
+    with pytest.raises(pytest.fail.Exception, match="configuration_error"):
+        await workflow.run_probe(processing_copy, transport=httpx.MockTransport(reject))
+    output = capsys.readouterr()
+    assert "PRIVATE" not in output.out + output.err
+    assert json.loads(output.out)["request_count"] == 0
+
+
+@pytest.mark.parametrize("custom", [False, True], ids=["template", "private-copy"])
+async def test_workflow_runs_cold_public_hit_through_daemon(
+    custom: bool,
+    processing_copy: dict[str, str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target = "https://docs.python.org/3/library/colorsys.html"
+    rows = [
+        {"url": "https://private.test/", "content": "PRIVATE_OUTSIDE"},
+        {"url": "https://docs.python.org/3/library/re.html?PRIVATE", "content": "PRIVATE_ARGS"},
+        {
+            "url": "https://docs.python.org/3/library/abc.html",
+            "content": "PRIVATE_FIRST",
+            "raw_content": "PRIVATE_EXISTING",
+        },
+        {"url": target, "content": "PRIVATE_SECOND"},
+    ]
+    requests: list[httpx.Request] = []
+    replies = iter(('{"ok":true}', "PRIVATE_ARTICLE", '{"ok":true}'))
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/search":
+            return httpx.Response(200, json={"results": rows})
+        if request.url.path == "/extract":
+            hit = {"url": target, "raw_content": "PRIVATE_RAW"}
+            return httpx.Response(200, json={"results": [hit]})
+        return llm_text_response(request, next(replies))
+
+    env = processing_copy if custom else _workflow_env()
+    if custom:
+        del env[key_env("openai_main")]
+    await workflow.run_probe(env, transport=httpx.MockTransport(respond))
+    expected_host = "gateway.test" if custom else "api.openai.com"
+    assert {request.url.host for request in requests[2:]} == {expected_host}
+    assert [request.url.path for request in requests] == [
+        "/search",
+        "/extract",
+        "/v1/chat/completions",
+        "/v1/chat/completions",
+        "/v1/chat/completions",
+    ]
+    assert json.loads(requests[1].content)["urls"] == [target]
+    captured = capsys.readouterr()
+    for private in ("PRIVATE", "https://", "site:", "colorsys", "gpt-4o-mini"):
+        assert private not in captured.out + captured.err
+    report = json.loads(captured.out)
+    assert report["mode"] == "simulated"
+    assert report["category"] == "verified" and report["status_matches"]
+    assert report["hits"] == 4 and report["cached_hits"] == 1
+    assert report["request_count"] == 5
+    assert report["extract_count"] == 1 and report["processing_count"] == 3
+    assert report["warm_request_count"] == 0
+    assert report["before"] == "need_fetch" and report["cold"] == report["warm"] == "ready"
+    assert report["same_body"] and report["cleanup"]
+    assert report["attempts"] == [
+        {"phase": phase, "stage": stage, "member": 1, "status": 200}
+        for phase, stage in [
+            ("search", "search"),
+            ("cold", "extract"),
+            ("cold", "judge"),
+            ("cold", "content_clean"),
+            ("cold", "safety"),
+        ]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("case", "category", "attempts"),
+    [
+        ("foreign", "no_suitable_url", 1),
+        ("cached", "search_body", 1),
+        ("rejected", "business_rejection", 3),
+        ("upstream", "dependency_error", 3),
+        ("wrong_path", "request_guard", 2),
+    ],
+)
+async def test_workflow_reports_unverified_without_leaking_content(
+    case: str,
+    category: str,
+    attempts: int,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if case == "wrong_path":
+        monkeypatch.setattr(
+            "agent_search_gateway.runtime.resources.OpenAIChatCompletionsClient._endpoint_suffix",
+            "/unexpected",
+        )
+    target = "https://docs.python.org/3/library/abc.html"
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        hit = {"url": target, "content": "PRIVATE_RESULT"}
+        if case == "foreign":
+            hit["url"] = "https://docs.python.org.evil.test/3/library/abc.html"
+        if case == "cached" or request.url.path == "/extract":
+            hit["raw_content"] = "PRIVATE_BODY"
+        if request.url.path == "/v1/chat/completions":
+            if case == "upstream":
+                return httpx.Response(400, text="PRIVATE_ERROR")
+            return llm_text_response(request, '{"ok":false}')
+        return httpx.Response(200, json={"results": [hit]})
+
+    with pytest.raises(pytest.fail.Exception, match=category):
+        await workflow.run_probe(_workflow_env(), transport=httpx.MockTransport(respond))
+    captured = capsys.readouterr()
+    assert "PRIVATE" not in captured.out + captured.err
+    report = json.loads(captured.out)
+    assert report["category"] == category and report["cleanup"]
+    assert report["request_count"] == len(calls) == attempts
+    assert report["warm"] is None
+    if case == "upstream":
+        assert report["attempts"][-1]["status"] == 400
+
+
+async def test_workflow_never_uses_default_credentials_for_an_invalid_copy(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def reject(request: httpx.Request) -> httpx.Response:
+        pytest.fail("unexpected dispatch")
+
+    transport = httpx.MockTransport(reject)
+    settings = {"ASG_LIVE_PROCESSING_CONFIG": str(tmp_path / "PRIVATE_MISSING.toml")}
+    with pytest.raises(pytest.skip.Exception, match="zero attempts"):
+        await workflow.run_probe(settings, transport=transport)
+    with pytest.raises(pytest.fail.Exception, match="configuration_error"):
+        await workflow.run_probe({**_workflow_env(), **settings}, transport=transport)
+    captured = capsys.readouterr()
+    assert "PRIVATE" not in captured.out + captured.err
+    assert json.loads(captured.out)["request_count"] == 0

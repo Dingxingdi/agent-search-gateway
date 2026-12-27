@@ -59,10 +59,10 @@ Only the selected row is enabled on a fresh copy, preserving the example and
 credential order. Probes normally use the first credential and the production
 configuration loader. Collection needs only public settings and variable names.
 
-The required processing instance uses a test credential and a reserved test
-host. Probes that run Fetch control the processing stages locally. They verify
-destinations, request structure and results independently of the template.
-Reports use operation names or fixed paths and omit full URLs.
+Native adapter probes use a test processing credential and a reserved test
+host. They control Fetch processing locally and check destinations, request
+structure and results independently of the template. Only the instance workflow
+below checks a live Fetch pipeline. Reports omit full URLs.
 
 - Set the environment variables named in the selected credential. Only the
   environment holds the actual values. Bright Data also needs a configured
@@ -77,6 +77,40 @@ Reports use operation names or fixed paths and omit full URLs.
 - The You.com free MCP check uses its dedicated keyless endpoint. The local
   open-webSearch service needs an explicit endpoint.
 - The Agent check needs an authenticated installation of the configured CLI.
+
+## Search, Fetch and cache workflow
+
+This opt-in check can incur charges for a Tavily Search, one Extract and
+three LLM calls. Retries and credential failover can add charges. Set the
+credential variables referenced by the example for `tavily` and
+`openai_main/processing`. The probe uses the example's retry and input limits.
+
+To use a different confirmed processor, set `ASG_LIVE_PROCESSING_CONFIG` to
+a private TOML copy outside the checkout. Include only `providers` and
+`fetch_llm`. Keep one LLM provider, its proxy and credential strategy, all
+ordered credentials with their quotas, and one `processing` instance with
+`enabled = true`. Preserve the provider and instance names, protocol, endpoint,
+model, options and original pool references. Every pool must refer to that
+instance. Use service bases without user information, queries or fragments.
+Keep keys in environment variables and include only their `api_key_env`
+references. An incomplete override never falls back to the example.
+
+```bash
+WEB_SEARCH_RUN_INTEGRATION=1 uv run --locked --extra mcp pytest -q -rPs \
+  tests/integration/test_live_instance_workflow.py
+```
+
+In an isolated daemon the probe checks Status, selects `tavily/search` by
+name and picks a public Python library page from the results. It skips hits
+that already have a body. The first Fetch must send `tavily/extract` and
+complete judge, content cleaning and safety. The same URL with no focus
+must return identical cached content in the ready state without more sends.
+
+Report only the JSON summary. It lists attempts by phase, stage, member number
+and HTTP status, cache states, elapsed time and cleanup. Missing credentials,
+no suitable cold result, business rejection, dependency errors and missing
+stage evidence leave the workflow unverified. Only a verified `live` run
+counts. Offline unit cases use simulated HTTP responses.
 
 ## Chat Completions
 
