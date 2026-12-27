@@ -157,8 +157,10 @@ def anonymous_dblp_rates(source: str) -> dict[str, object]:
     return rates
 
 
-def resolve_dblp_template(*, anonymous: bool) -> ResolvedConfig:
-    source = (Path(__file__).parents[2] / "config.example.toml").read_text(encoding="utf-8")
+def resolve_dblp_template(
+    *, anonymous: bool, path: Path = Path(__file__).parents[2] / "config.example.toml"
+) -> ResolvedConfig:
+    source = path.read_text(encoding="utf-8")
     raw = tomllib.loads(source)
     if anonymous:
         provider = raw["providers"]["dblp"]
@@ -166,6 +168,26 @@ def resolve_dblp_template(*, anonymous: bool) -> ResolvedConfig:
         assert body.keys() == {"app"}
         provider["credentials"][0].update(anonymous_dblp_rates(source))
     return resolve_config(raw, builtin_definitions(), stub_environment(raw))
+
+
+def assert_template_resolution(config: ResolvedConfig, expected: list[TemplateInstance]) -> None:
+    """Check all declarations and processing pools, including non-public rows."""
+    assert [
+        (row.key, row.protocol, row.endpoint, row.interface, row.enabled, row.model, row.defaults)
+        for provider in config.providers
+        for row in provider.instances
+    ] == expected
+    assert config.fetch_order == tuple(
+        key for key, _, _, role, enabled, _, _ in expected if role == "fetch" and enabled
+    )
+    for provider in config.providers:
+        assert [row.order for row in provider.instances] == list(range(len(provider.instances)))
+    pools = config.fetch_llm
+    assert pools.public_pool.keys == (InstanceKey("openai_main", "processing"),)
+    assert pools.public_pool.provider_strategy == "round_robin"
+    for pool in (pools.judge, pools.safety, pools.content_clean, pools.focus_summary):
+        assert pool.keys == ()
+        assert pool.provider_strategy == "round_robin"
 
 
 def assert_fresh_template(path: Path) -> None:
@@ -271,14 +293,20 @@ def assert_fresh_template(path: Path) -> None:
     del env[contact]
     registry = builtin_definitions()
     fresh = resolve_config(raw, registry, env)
-    assert [
-        (row.key, row.protocol, row.endpoint, row.interface, row.enabled, row.model, row.defaults)
-        for provider in fresh.providers
-        for row in provider.instances
-    ] == expected
-    assert fresh.fetch_order == tuple(
-        key for key, _, _, role, enabled, _, _ in expected if role == "fetch" and enabled
-    )
+    assert_template_resolution(fresh, expected)
+
+    anonymous = resolve_dblp_template(path=path, anonymous=True)
+    [dblp] = [provider for provider in anonymous.providers if provider.name == "dblp"]
+    [search] = dblp.instances
+    assert search.enabled and search.defaults == {}
+    [credential] = dblp.credentials
+    rates = credential.rate_policy
+    assert rates.min_interval_seconds == 1
+    assert [(w.requests, w.period_seconds) for w in rates.windows] == [
+        (10, 10),
+        (60, 60),
+        (600, 86400),
+    ]
 
     unpaywall["instances"][0]["enabled"] = True
     with pytest.raises(ConfigFailure) as error:

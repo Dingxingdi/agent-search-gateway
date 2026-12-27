@@ -51,15 +51,18 @@ from tests.support.provider_option_examples import (
     run_search_example,
     template_row,
 )
-from tests.support.template_config import anonymous_dblp_rates, assert_fresh_template
+from tests.support.template_config import (
+    anonymous_dblp_rates,
+    assert_fresh_template,
+    assert_template_resolution,
+    expected_template_instances,
+)
 from tests.support.template_config import stub_environment as _stub_environment
 
 _ROOT = Path(__file__).parents[2]
 
 
 async def test_example_preserves_enabled_operations_after_branch_split(tmp_path: Path) -> None:
-    from tests.support.template_config import expected_template_instances
-
     example = _ROOT / "config.example.toml"
     raw = tomllib.loads(example.read_text(encoding="utf-8"))
     fragment = tomllib.loads((_ROOT / "config.youcom-free.fragment.toml").read_text("utf-8"))
@@ -96,23 +99,10 @@ async def test_example_preserves_enabled_operations_after_branch_split(tmp_path:
             assert "YDC_API_KEY" not in env
         expected = expected_template_instances(free_youcom=free)
         config = resolve_instances(raw, builtin_definitions(), env)
-        assert [
-            (
-                row.key,
-                row.protocol,
-                row.endpoint,
-                row.interface,
-                row.enabled,
-                row.model,
-                row.defaults,
-            )
-            for provider in config.providers
-            for row in provider.instances
-        ] == expected
+        assert_template_resolution(config, expected)
         enabled = {key: role for key, _, _, role, active, _, _ in expected if active}
         assert len(enabled) == (37 if free else 35)
-        assert config.fetch_order == tuple(key for key, role in enabled.items() if role == "fetch")
-        assert config.fetch_llm.public_pool.keys == (InstanceKey("openai_main", "processing"),)
+        assert len(expected) - len(enabled) == (30 if free else 32)
         runtime = await InstanceRuntime.build(
             config,
             RuntimePaths.from_home(tmp_path),
@@ -122,11 +112,22 @@ async def test_example_preserves_enabled_operations_after_branch_split(tmp_path:
         )
         try:
             assert list(runtime.bindings.directory) == list(enabled)
-            assert [
-                InstanceKey(provider.name, row.name)
+            public = [
+                (
+                    InstanceKey(provider.name, row.name),
+                    row.interface,
+                    row.model,
+                    row.endpoint if provider.kind == "native" else None,
+                )
                 for provider in runtime.public_providers
                 for row in provider.instances
-            ] == [key for key, role in enabled.items() if role != "processing"]
+            ]
+            assert len(public) == (36 if free else 34)
+            assert public == [
+                (key, role, model, endpoint if protocol is None else None)
+                for key, protocol, endpoint, role, active, model, _ in expected
+                if active and role in {"web", "academic", "fetch"}
+            ]
             assert calls == []
             if free:
                 search = runtime.bindings.search_view[InstanceKey("youcom", "search")].target
@@ -217,7 +218,7 @@ def test_dblp_template_guard_requires_prerelease_suffix(
     assert_fresh_template(copy)
 
 
-@pytest.mark.parametrize("mutation", ["stale", "credential", "extra"])
+@pytest.mark.parametrize("mutation", ["stale", "credential", "extra", "anonymous"])
 def test_dblp_template_guard_rejects_drift(tmp_path: Path, mutation: str) -> None:
     source = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
     version = agent_search_gateway.__version__
@@ -229,6 +230,10 @@ def test_dblp_template_guard_rejects_drift(tmp_path: Path, mutation: str) -> Non
         source = source.replace(line, "").replace(header, header + "\n" + line)
     elif mutation == "extra":
         source = source.replace(line, line + "\nextra_body.h = 9")
+    elif mutation == "anonymous":
+        setting = "# min_interval_seconds = 1\n"
+        assert source.count(setting) == 1
+        source = source.replace(setting, "# min_interval_seconds = 0.5\n")
     else:
         source = source.replace(line, line.replace(version, "1.0.0"))
         raw = tomllib.loads(source)

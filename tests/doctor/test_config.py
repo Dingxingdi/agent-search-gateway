@@ -1,3 +1,4 @@
+from hashlib import sha256
 from io import StringIO
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -17,6 +18,69 @@ from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.doctor._support import environment_name, write_instance_config
 from tests.support.provider_option_cases import MIGRATIONS, MigrationCase
+from tests.support.template_config import stub_environment
+
+
+async def test_doctor_matches_explicit_rows_without_rewriting_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    source = (Path(__file__).parents[2] / "config.example.toml").read_bytes()
+    paths.config_file.parent.mkdir(parents=True)
+    paths.config_file.write_bytes(source)
+    before = sha256(source).digest()
+    raw = load_toml(paths.config_file)
+    env = stub_environment(raw)
+    del env["UNPAYWALL_CONTACT_EMAIL"]
+    forbidden = AsyncMock(side_effect=AssertionError("unexpected probe or runtime construction"))
+    monkeypatch.setattr(httpx.AsyncClient, "send", forbidden)
+    monkeypatch.setattr(doctor, "_probe_open_websearch_health", forbidden)
+    monkeypatch.setattr("asyncio.create_subprocess_exec", forbidden)
+    monkeypatch.setattr("agent_search_gateway.daemon.server.Runtime.build", forbidden)
+
+    report = await run_doctor(paths, environ=env)
+    assert report.exit_code == 0
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    expected = [
+        DoctorCheck(
+            DoctorStatus.INFO, f"providers.{name}.instances[{index}]: interface={row['interface']}"
+        )
+        for name, table in providers.items()
+        for index, row in enumerate(table["instances"])
+        if row["enabled"]
+    ]
+    assert len(expected) == 35
+    assert [check for check in report.checks if ".instances[" in check.message] == expected
+    assert "synthetic-" not in repr(report)
+    assert sha256(paths.config_file.read_bytes()).digest() == before
+
+    # A disabled, internal resolver still has to name a supported endpoint.
+    invalid = source.replace(b'endpoint = "doi"', b'endpoint = "private-marker"')
+    paths.config_file.write_bytes(invalid)
+    with pytest.raises(ConfigFailure) as parsed:
+        resolve_config(load_toml(paths.config_file), builtin_definitions(), env)
+    assert parsed.value.code is ErrorCode.CONFIG_ERROR
+    message = parsed.value.message
+    assert "providers.unpaywall.instances[0].endpoint" in message
+    assert "private-marker" not in message
+    assert paths.config_file.read_bytes() == invalid
+
+    report = await run_doctor(paths, environ=env)
+    assert report.exit_code == 1
+    assert report.checks[0] == DoctorCheck(DoctorStatus.FAIL, f"configuration invalid: {message}")
+    assert "private-marker" not in repr(report) and "synthetic-" not in repr(report)
+    assert paths.config_file.read_bytes() == invalid
+
+    daemon = ForegroundDaemon(paths, environ=env)
+    with pytest.raises(ConfigFailure) as startup:
+        await daemon.start()
+    assert startup.value.code is ErrorCode.CONFIG_ERROR
+    assert startup.value.message == message
+    assert not daemon.ready.is_set() and daemon._runtime is None
+    assert not paths.socket_file.exists()
+    assert paths.config_file.read_bytes() == invalid
+    forbidden.assert_not_called()
 
 
 @pytest.mark.parametrize(
