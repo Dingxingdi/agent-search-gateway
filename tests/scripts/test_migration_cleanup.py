@@ -567,8 +567,15 @@ def test_partial_cleanup_or_drift_requires_exact_journal(service: Services, faul
     assert not service.writes
 
 
-def test_single_release_is_recorded_before_removal_and_keeps_tag(service: Services) -> None:
+def test_single_release_is_recorded_before_removal_and_keeps_tag(
+    service: Services, monkeypatch: pytest.MonkeyPatch
+) -> None:
     root = service.repo
+    scratch = root / "scratch"
+    scratch.mkdir()
+    alias = root / "linked-temp"
+    alias.symlink_to(scratch, target_is_directory=True)
+    monkeypatch.setattr("tempfile.tempdir", str(alias))
     before = service.refs()
 
     def request(release_id: str) -> None:

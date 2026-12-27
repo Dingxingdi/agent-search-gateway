@@ -436,7 +436,8 @@ def _review_release(item: Intent, remote: Remote) -> None:
     ):
         raise Blocked(f"release/{item.tag}")
     with tempfile.TemporaryDirectory() as temp:
-        snapshot._download(remote, Path(temp) / "github", item.tag[1:], assets)
+        stage = Path(temp).resolve(strict=True)
+        snapshot._download(remote, stage / "github", item.tag[1:], assets)
 
 
 def issue_release(
