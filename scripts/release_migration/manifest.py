@@ -149,6 +149,54 @@ def positive_id(value: str) -> int:
     return int(value)
 
 
+# The first release was dispatched from the workflow repair in PR #64. Its first
+# attempt signed both files. Only the publication job needed a second attempt.
+_FIRST_TAG = "v0.1.0"
+_FIRST_OID = "9454718cb57f4001410046d615c90420c356c4b3"
+_FIRST_COMMIT = "8d03e3894049fa7c392f999d6345db534d5c8a36"
+_FIRST_ROW = Row(
+    _FIRST_TAG, _FIRST_OID, _FIRST_COMMIT, _FIRST_TAG, _FIRST_OID, _FIRST_COMMIT, "retain", False
+)
+_FIRST_RUN = "33609939987"
+_FIRST_WHEEL = "agent_search_gateway-0.1.0-py3-none-any.whl"
+_FIRST_SDIST = "agent_search_gateway-0.1.0.tar.gz"
+_FIRST_DIGESTS = {
+    _FIRST_WHEEL: "22d2212d3a163b4ed3688820d8e66eea67a327abb9e7b17eb0108877bece9afa",
+    _FIRST_SDIST: "8ef75fcbebcf5c9e73a07189c3aafedde4a67fa60804a228cb88d3c3c13220db",
+}
+_FIRST_ORIGIN = {
+    "run_id": _FIRST_RUN,
+    "release_id": 381093489,
+    "asset_ids": {_FIRST_WHEEL: 540880193, _FIRST_SDIST: 540880182},
+    "release_sha256": "9ef0b1e2e115558bb718cddeec129233de2e60a0e78872c9d8884a6f2de10db6",
+    "proofs_sha256": "80f7682f67cddaadc777247d28447756423fe7108249ea6d12ca5f98b1ebbc8c",
+}
+
+
+@dataclass(frozen=True)
+class Signer:
+    ref: str
+    commit: str
+    invocation: tuple[str, str] | None
+
+
+def expected_signer(row: Row, files: list[dict[str, Any]], control: str, run: str) -> Signer:
+    """Select the reviewed signer before reading any claims from a signature."""
+    if _FIRST_TAG in (row.source_tag, row.target_tag):
+        if (
+            row != _FIRST_ROW
+            or len(files) != 2
+            or {f["filename"]: f["sha256"] for f in files} != _FIRST_DIGESTS
+        ):
+            raise ValueError("unexpected original v0.1.0 source or distributions")
+        return Signer(
+            "refs/heads/main", "f650a4599568f274b081a3f298df79d097e05b7e", (_FIRST_RUN, "1")
+        )
+    if row.mode == "retain":
+        return Signer("refs/tags/" + row.source_tag, row.source_commit, None)
+    return Signer("refs/heads/main", control, (run, "1"))
+
+
 def preparation_manifest(
     row: Row,
     run: str,
@@ -165,6 +213,9 @@ def preparation_manifest(
         row.source_commit,
     ):
         raise ValueError("invalid control commit")
+    signer = expected_signer(row, files, control, run)
+    if row == _FIRST_ROW and origin != _FIRST_ORIGIN:
+        raise ValueError("unexpected original v0.1.0 release or provenance")
     original = row.mode == "retain"
     builder = origin["run_id"] if original else run
     positive_id(builder)
@@ -175,7 +226,7 @@ def preparation_manifest(
         "version": package_version(row.target_tag),
         "control_sha": control,
         "build_commit": row.target_commit,
-        "workflow_sha": row.source_commit if original else control,
+        "workflow_sha": signer.commit,
         "build_run_id": builder,
         "proof_run_id": builder,
         "original": origin if original else None,

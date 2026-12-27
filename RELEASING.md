@@ -40,7 +40,9 @@ Use `release.yml` on protected `main` with the exact target `tag_name`. First se
 
 ### Prepare and archive a historical release
 
-Preparation has no GitHub Release or PyPI upload step. For retained tags the verifier downloads the original GitHub assets and checks their signed provenance against the release workflow at the original tag and commit. For rebuilt tags a read-only runner checks the frozen source diff, runs that version's tests and builds once. A fresh runner checks the pair against the reviewed target. Only a rebuilt pair goes to the separate attestation job. The manifest identifies both the historical build commit and the workflow commit on `main`.
+Preparation has no GitHub Release or PyPI upload step. For retained tags the verifier downloads the original GitHub assets and verifies the signed provenance of both files. Five releases were signed at their original tag and commit. For `v0.1.0`, the [original repair run](https://github.com/Dingxingdi/agent-search-gateway/actions/runs/33609939987/attempts/1) signed the tagged source on its first attempt using `release.yml` on `main` at `f650a4599568f274b081a3f298df79d097e05b7e`. Only publication needed a retry. The verifier pins that run, attempt, workflow commit, tag object, source commit, Release, assets and provenance. A mismatch stops preparation.
+
+For rebuilt tags a read-only runner checks the frozen source diff, runs that version's tests and builds once. A fresh runner checks the pair against the reviewed target. Only a rebuilt pair goes to the separate attestation job. The manifest identifies both the historical build commit and the workflow commit on `main`.
 
 From the approved control checkout, use the registered private migration directory and the exact successful preparation run ID from [step C](docs/maintainers/20261227-release-and-instance-rollout.md#c--每个目标只投递已封存的字节).
 

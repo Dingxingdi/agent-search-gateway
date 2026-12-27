@@ -23,6 +23,7 @@ from . import history, snapshot
 from .ledger import REPOSITORY, fingerprint, github
 from .manifest import (
     Row,
+    expected_signer,
     load_manifest,
     positive_id,
     preparation_manifest,
@@ -116,9 +117,7 @@ def _verify_signatures(
     dist: Path, files: list[Record], proofs: Record, row: Row, control: str, run: str
 ) -> str:
     """Check actual signatures, workflow, source ref, commit and signed run identity."""
-    retained = row.mode == "retain"
-    ref = "refs/tags/" + row.source_tag if retained else "refs/heads/main"
-    sha = row.source_commit if retained else control
+    signer = expected_signer(row, files, control, run)
     invocations = set()
     for file in files:
         candidates = []
@@ -133,7 +132,7 @@ def _verify_signatures(
                 rf"https://github\.com/{REPOSITORY}/actions/runs/([1-9][0-9]*)/attempts/([1-9][0-9]*)",
                 invocation,
             )
-            if match and (retained or match.groups() == (run, "1")):
+            if match and (signer.invocation is None or match.groups() == signer.invocation):
                 candidates.append((match.groups(), bundle))
         (chosen,) = candidates
         identity, bundle = chosen
@@ -157,11 +156,11 @@ def _verify_signatures(
                     "--signer-workflow",
                     f"{REPOSITORY}/{WORKFLOW}",
                     "--source-ref",
-                    ref,
+                    signer.ref,
                     "--source-digest",
-                    sha,
+                    signer.commit,
                     "--signer-digest",
-                    sha,
+                    signer.commit,
                 ],
                 check=True,
                 capture_output=True,
