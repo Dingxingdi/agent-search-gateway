@@ -198,11 +198,14 @@ def _measure(stage: Path, remote: Remote, row: Row, rows: tuple[Row, ...], repor
         raise ValueError("changed target")
     release = preparation._release(row)
     allowed = {r.target_tag for r in rows} | {r.source_tag for r in rows}
+    if snapshot._catalog(remote, allowed)[tag] != release:
+        raise ValueError("conflicting release catalog")
+    _downloads(stage, remote, tag, release, report)
+
+
+def _downloads(stage: Path, remote: Remote, tag: str, release: Record, report: Record) -> None:
     assets = github(f"releases/{release['id']}/assets?per_page=100", paginated=True)
-    if (
-        snapshot._catalog(remote, allowed)[tag] != release
-        or snapshot._release({**release, "assets": assets}) != release
-    ):
+    if snapshot._release({**release, "assets": assets}) != release:
         raise ValueError("conflicting release catalog")
     verifier._github_assets(assets, verifier._filenames(tag[1:]))
     report["release"] = release
@@ -558,6 +561,32 @@ def verify(root: Path, rows: tuple[Row, ...], row: Row) -> Record:
     return report
 
 
+def _dispatch(row: Row, report: Record) -> None:
+    publication, manifest = report["publication"], report["manifest"]
+    run, control = manifest["prepare_run_id"], manifest["control_sha"]
+    if preparation._receipt(row, run, control)[1] != publication["manifest_sha256"]:
+        raise ValueError("changed preparation receipt")
+    _publication(row, control, publication, run)
+
+
+def recheck(row: Row, report: Record, remote: Remote) -> None:
+    """Measure fresh bytes and run receipts against a fully replayed acceptance."""
+    release = preparation._release(row)
+    if release != report["release"]:
+        raise ValueError("changed target release")
+    current: Record = {}
+    with tempfile.TemporaryDirectory() as temp:
+        _downloads(Path(temp), remote, row.target_tag, release, current)
+    if (
+        current["github"] != report["github"]
+        or current["pypi"] != report["pypi"]
+        or fingerprint(preparation._proofs(current["github"], remote))
+        != report["provenance_sha256"]
+    ):
+        raise ValueError("changed downloads or proofs")
+    _dispatch(row, report)
+
+
 def accepted(root: Path, rows: tuple[Row, ...], row: Row) -> bool:
     """Predicate for snapshot(accepted=...) when resuming after partial cleanup."""
     try:
@@ -593,12 +622,8 @@ def accept(root: Path, rows: tuple[Row, ...], tag: str, *, remote: Remote) -> Re
             proofs = preparation._proofs(report["github"], remote)
             review = history.history_check(root, rows, tag)
             report.update(_identity(root, stage, review, row, report["release"], proofs))
-            publication, manifest = report["publication"], report["manifest"]
-            run, control = manifest["prepare_run_id"], manifest["control_sha"]
-            if preparation._receipt(row, run, control)[1] != publication["manifest_sha256"]:
-                raise ValueError("changed preparation receipt")
             report["check"] = "publication"
-            _publication(row, control, publication, run)
+            _dispatch(row, report)
             report["check"] = "installs"
             caps = _capabilities(
                 root, row, stage / "github" / report["github"][0]["filename"], review["profile"]

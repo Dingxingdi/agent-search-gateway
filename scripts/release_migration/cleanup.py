@@ -1,0 +1,419 @@
+"""Read-only, fail-closed inventory for handbook D/E. No remote deletion command."""
+
+from __future__ import annotations
+
+import http.client
+import subprocess
+import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from xml.etree import ElementTree
+
+from . import acceptance, history, ledger, manifest, preparation, snapshot
+from .ledger import Fact, Intent, Ledger, fingerprint
+from .manifest import Row
+from .snapshot import Record, Remote
+
+
+class Blocked(ValueError):
+    """Only allow operator-facing check names and reviewed IDs in diagnostics."""
+
+
+@contextmanager
+def _checking(name: str) -> Iterator[None]:
+    try:
+        yield
+    except Blocked:
+        raise
+    except (
+        ElementTree.ParseError,
+        AttributeError,
+        LookupError,
+        TypeError,
+        ValueError,
+        OSError,
+        http.client.HTTPException,
+        subprocess.SubprocessError,
+    ):
+        raise Blocked(name) from None
+
+
+def _protection(journal: Ledger) -> None:
+    with _checking("verify-protection"):
+        rules = journal._rules(ledger.read_live)
+        if rules.state != "verified" or not journal.verified(rules.intent):
+            raise Blocked("restore-or-escalate")
+
+
+def _results(path: Path, digest: str) -> set[tuple[str, str]]:
+    if path.is_symlink() or not path.is_file() or snapshot._hash(path) != digest:
+        raise ValueError("unsealed report")
+    tree = ElementTree.parse(path)
+    (suite,) = tree.findall("testsuite")
+    cases = suite.findall("testcase")
+    names = {(c.attrib["classname"], c.attrib["name"]) for c in cases}
+    if (
+        not cases
+        or len(names) != len(cases)
+        or len(names) != int(suite.attrib["tests"])
+        or any(suite.attrib[k] != "0" for k in ("skipped", "failures", "errors"))
+        or any(len(c) for c in cases)
+    ):
+        raise ValueError("incomplete test run")
+    return names
+
+
+def _regressions(root: Path, rows: tuple[Row, ...], control: str) -> str:
+    with _checking("installation"):
+        review = snapshot._read(root / "gate.json")
+        pins = {
+            r.target_tag: [r.target_oid, r.target_commit]
+            for r in rows
+            if r.target_tag in ("v0.18.0", "v0.19.0")
+        }
+        required = {
+            "test_candidate_wheel[base]",
+            "test_candidate_wheel[mcp]",
+            "test_candidate_sdist",
+            "test_candidate_checkout",
+            "test_candidate_template_install",
+            "test_official_tag_upgrade_and_uninstall",
+            "test_official_legacy_template_is_rejected",
+        }
+        if (
+            review["phase"] != "target"
+            or review["control_sha"] != control
+            or review["quality"] != "passed"
+            or review["pins"] != pins
+            or _results(root / "installation.xml", review["installation_sha256"])
+            != {("tests.integration.test_installation_smoke", test) for test in required}
+        ):
+            raise Blocked("installation")
+        run = review["verify_run_id"]
+        manifest.positive_id(run)
+
+    with _checking("baseline/v0.28.0"):
+        baseline = snapshot._read(root / "baseline.json")
+        checks = (
+            "order",
+            "options",
+            "references",
+            "search",
+            "fetch",
+            "processing",
+            "failover",
+            "status",
+            "candidate",
+        )
+        expected = _results(root / "drill.xml", baseline["drill_sha256"])
+        modules = {m for m, _ in expected}
+        if (
+            snapshot._hash(root / "baseline.json") != review["baseline_sha256"]
+            or baseline["phase"] != "target"
+            or baseline["control_sha"] != control
+            or baseline["row"] != asdict(manifest.reviewed_target(rows, "v0.28.0"))
+            or baseline["comparisons"] != dict.fromkeys(checks, "passed")
+            or baseline["unexpected"] != []
+            or not {
+                "tests.unit.test_instance_order",
+                "tests.acceptance.test_unified_search",
+                "tests.acceptance.test_instance_fetch",
+                "tests.acceptance.test_llm_provider_failover",
+            }
+            <= modules
+            or not any(m.startswith("tests.status.") for m in modules)
+            or _results(root / "baseline.xml", baseline["live_sha256"]) != expected
+            or (root / "drill.xml").samefile(root / "baseline.xml")
+            or baseline["drill_sha256"] == baseline["live_sha256"]
+        ):
+            raise Blocked("baseline/v0.28.0")
+    return str(run)
+
+
+def _control(control: str, run: str) -> None:
+    with _checking("verify-admin"):
+        repo = ledger.project(ledger.github(""), "full_name default_branch permissions")
+        if (
+            repo["full_name"] != ledger.REPOSITORY
+            or repo["default_branch"] != "main"
+            or ledger.project(repo["permissions"], "admin")["admin"] is not True
+        ):
+            raise Blocked("verify-admin")
+    with _checking("verify-control"):
+        ci = ledger.github(f"actions/runs/{run}")
+        if (
+            ledger.project(ledger.github("commits/main"), "sha")["sha"] != control
+            or not isinstance(ci, dict)
+            or ci["id"] != int(run)
+            or ci["path"] != ".github/workflows/ci.yml"
+            or ci["event"] != "push"
+            or ci["head_sha"] != control
+            or ci["head_branch"] != "main"
+            or ci["repository"]["full_name"] != ledger.REPOSITORY
+            or ci["status"] != "completed"
+            or ci["conclusion"] != "success"
+        ):
+            raise Blocked("verify-control")
+        (verify,) = [j for j in preparation._list(run, "jobs") if j["name"] == "verify"]
+        if (verify["run_id"], verify["status"], verify["conclusion"]) != (
+            int(run),
+            "completed",
+            "success",
+        ):
+            raise Blocked("verify-control")
+    with _checking("close-history-dispatch"):
+        settings = ledger.github("actions/variables?per_page=100")
+        if (
+            not isinstance(settings, dict)
+            or not isinstance(settings["variables"], list)
+            or settings["total_count"] != len(settings["variables"])
+            or any(x["name"].upper() == "ASG_RELEASE_TRANSITION" for x in settings["variables"])
+        ):
+            raise Blocked("close-history-dispatch")
+        for status in ("queued", "waiting", "requested", "pending", "in_progress"):
+            page = ledger.github(f"actions/workflows/release.yml/runs?status={status}&per_page=100")
+            if (
+                not isinstance(page, dict)
+                or page["total_count"] != 0
+                or page["workflow_runs"] != []
+            ):
+                raise Blocked("close-history-dispatch")
+
+
+@dataclass(frozen=True)
+class _Catalog:
+    refs: snapshot.Refs
+    releases: dict[str, Record]
+    index: dict[str, str]
+
+    @classmethod
+    def collect(cls, remote: Remote, rows: tuple[Row, ...]) -> _Catalog:
+        tags = {r.target_tag for r in rows} | {r.source_tag for r in rows}
+        versions = {r.target_tag[1:] for r in rows} | manifest.OLD_PYPI
+        refs = remote.refs()
+        releases = snapshot._catalog(remote, tags)
+        indexed = remote.index()
+        if not refs.keys() <= tags or not indexed.keys() <= versions:
+            raise Blocked("unexpected-catalog")
+        digests = {
+            version: fingerprint(
+                sorted(
+                    [f["filename"], f["size"], f["digests"]["sha256"], f["yanked"]] for f in files
+                )
+            )
+            for version, files in indexed.items()
+        }
+        return cls(refs, releases, digests)
+
+    def target(self, row: Row, report: Record) -> None:
+        tag = row.target_tag
+        files = report["github"]
+        expected = fingerprint(
+            sorted([f["filename"], f["size"], f["sha256"], False] for f in files)
+        )
+        if (
+            self.refs.get(tag) != (row.target_oid, row.target_commit)
+            or self.releases.get(tag) != report["release"]
+            or self.index.get(tag[1:]) != expected
+        ):
+            raise Blocked(f"catalog/{tag}")
+
+    def original(self, item: Intent) -> str:
+        if item.service == "git":
+            return fingerprint(self.refs[item.tag]) if item.tag in self.refs else "absent"
+        if item.service == "pypi":
+            return self.index.get(item.exact_id, "absent")
+        if item.tag in self.releases:
+            return fingerprint(self.releases[item.tag])
+        if any(str(r["id"]) == item.exact_id for r in self.releases.values()):
+            raise Blocked(f"release/{item.tag}")
+        return "absent"
+
+
+def _remaining(
+    rows: tuple[Row, ...], originals: dict[str, Record], catalog: _Catalog, journal: Ledger
+) -> dict[str, list[Intent]]:
+    expected: dict[str, list[Intent]] = {"release": [], "git": [], "pypi": []}
+    for row in rows:
+        if row.mode == "rebuild":
+            for service, intent in snapshot.cleanup_intents(row, originals[row.source_tag]).items():
+                expected[service].append(intent)
+    latest = journal._latest()
+    allowed = {intent.key: intent for group in expected.values() for intent in group}
+    if (
+        len(allowed) != 59
+        or len(expected["release"]) != 25
+        or len(expected["git"]) != 25
+        or {item.exact_id for item in expected["pypi"]} != manifest.OLD_PYPI
+    ):
+        raise Blocked("verify-cleanup-list")
+    for key, event in latest.items():
+        intent = event.intent
+        if intent.service == "rules":
+            continue
+        if intent.phase == "target":
+            if (
+                intent.tag not in snapshot.target_refs(rows)
+                or event.state != "verified"
+                or ledger.check(intent, ledger.read_live, event).state != "verified"
+            ):
+                raise Blocked("check-in-flight")
+        elif allowed.get(key) != intent:
+            raise Blocked("unrecognized-intent")
+
+    remaining: dict[str, list[Intent]] = {}
+    sources = snapshot._sources(rows)
+    for service, items in expected.items():
+        earlier_pending = any(remaining.values())
+        remaining[service] = []
+        for item in items:
+            prior = latest.get(item.key)
+            with _checking(f"{service}/{item.tag}"):
+                observed = catalog.original(item)
+                if prior is None:
+                    if observed != item.before:
+                        raise Blocked(f"{service}/{item.tag}")
+                    remaining[service].append(item)
+                    continue
+                if earlier_pending or observed != "absent" or prior.state == "conflict":
+                    raise Blocked(f"read-back/{service}/{item.tag}")
+                # A missing release after a timeout needs an independent read by ID.
+                # Tag and index completion additionally require their own recovery reviews.
+                if prior.state != "verified":
+                    if service != "release" or catalog.refs.get(item.tag) != sources[item.tag]:
+                        raise Blocked(f"read-back/{service}/{item.tag}")
+                    result = ledger.check(item, ledger.read_live, prior)
+                    if result.state != "verified":
+                        raise Blocked(f"read-back/{service}/{item.tag}")
+                    journal._append(result)
+                if (
+                    service == "pypi"
+                    and ledger.check(item, ledger.read_live, prior).state != "verified"
+                ):
+                    raise Blocked(f"read-back/{service}/{item.tag}")
+    return remaining
+
+
+def _owner(root: Path, control: str) -> None:
+    # Operator confirmation of an interactive session, never a saved credential.
+    with _checking("verify-owner"):
+        review = snapshot._read(root / "owner.json")
+        if (
+            review["project"] != acceptance.NAME
+            or review["role"] != "Owner"
+            or review["control_sha"] != control
+            or review["publisher"] != [ledger.REPOSITORY, "release.yml", "pypi"]
+            or not datetime.fromisoformat(review["verified_at"])
+            <= datetime.now(UTC)
+            < datetime.fromisoformat(review["expires_at"])
+        ):
+            raise Blocked("verify-owner")
+
+
+@dataclass(frozen=True)
+class _Plan:
+    control: str
+    run: str
+    remaining: dict[str, list[Intent]]
+
+
+def _inspect(root: Path, remote: Remote, journal: Ledger) -> _Plan:
+    _protection(journal)
+    with _checking("verify-frozen-targets"):
+        rows = manifest.load_manifest()
+        if {path.name for path in (root / "target").iterdir()} != snapshot.target_refs(rows).keys():
+            raise Blocked("verify-frozen-targets")
+        if history.is_drill(root):
+            raise Blocked("use-formal-directory")
+    with _checking("restore-source"):
+        originals = snapshot.restore_check(root, rows)
+    reports = {}
+    for row in rows:
+        with _checking(f"acceptance/{row.target_tag}"):
+            reports[row.target_tag] = acceptance.verify(root, rows, row)
+    with _checking("verify-control"):
+        control = snapshot._git(acceptance.CONTROL_ROOT, "rev-parse", "HEAD")
+    run = _regressions(root, rows, control)
+    _control(control, run)
+    with _checking("catalog"):
+        catalog = _Catalog.collect(remote, rows)
+    for row in rows:
+        with _checking(f"live/{row.target_tag}"):
+            report = reports[row.target_tag]
+            catalog.target(row, report)
+            acceptance.recheck(row, report, remote)
+    with _checking("recheck-catalog"):
+        if _Catalog.collect(remote, rows) != catalog:
+            raise Blocked("recheck-catalog")
+    _protection(journal)
+    _control(control, run)
+    _owner(root, control)
+    with _checking("verify-cleanup"):
+        remaining = _remaining(rows, originals, catalog, journal)
+    return _Plan(control, run, remaining)
+
+
+def gate(root: Path, *, remote: Remote) -> Record:
+    """Only return a remaining set after all authoritative checks have passed."""
+    journal = Ledger(root)
+    with journal._writer():
+        remaining = _inspect(root, remote, journal).remaining
+        return dict(
+            phase="cleanup",
+            status="verified",
+            next_step=next((key for key, items in remaining.items() if items), "final"),
+            remaining={key: [item.exact_id for item in items] for key, items in remaining.items()},
+        )
+
+
+def _review_release(item: Intent, remote: Remote) -> None:
+    data = ledger.github(f"releases/tags/{item.tag}")
+    assets = ledger.github(f"releases/{item.exact_id}/assets?per_page=100", paginated=True)
+    if (
+        not isinstance(data, dict)
+        or not isinstance(assets, list)
+        or fingerprint(snapshot._release({**data, "assets": assets})) != item.before
+    ):
+        raise Blocked(f"release/{item.tag}")
+    with tempfile.TemporaryDirectory() as temp:
+        snapshot._download(remote, Path(temp) / "github", item.tag[1:], assets)
+
+
+def issue_release(
+    root: Path, release_id: str, request: Callable[[str], None], *, remote: Remote
+) -> None:
+    """Journal one authorized operator action. The only request argument is an old ID."""
+    journal = Ledger(root)
+    with journal._writer():
+        plan = _inspect(root, remote, journal)
+        with _checking("select-remaining-release"):
+            (item,) = [i for i in plan.remaining["release"] if i.exact_id == release_id]
+            (tag,) = [i for i in plan.remaining["git"] if i.tag == item.tag]
+            reviewed = journal._latest()
+
+    sent = False
+
+    def read(candidate: Intent) -> Fact | None:
+        if candidate == item:
+            if not sent:
+                if journal._latest() != reviewed:
+                    return None
+                _review_release(item, remote)
+                _control(plan.control, plan.run)
+                _owner(root, plan.control)
+            if fingerprint(remote.refs().get(tag.tag)) != tag.before:
+                return None
+        return ledger.read_live(candidate)
+
+    def once() -> None:
+        nonlocal sent
+        sent = True
+        request(item.exact_id)
+
+    with _checking(f"read-back/release/{item.tag}"):
+        result = journal.issue(item, read, once, ledger.Access(writer=True, owner=True))
+        if not sent or result.state != "verified":
+            raise Blocked(f"read-back/release/{item.tag}")

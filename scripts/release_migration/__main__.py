@@ -10,7 +10,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import acceptance, history, preparation
+from . import acceptance, cleanup, history, preparation
 from .ledger import Ledger, read_live
 from .manifest import load_manifest
 from .snapshot import Remote, restore_check, snapshot
@@ -54,6 +54,7 @@ def main(argv: list[str] | None = None) -> int:
     resume = commands.add_parser("resume", help="check protection before outstanding requests")
     resume.add_argument("--root", required=True, type=Path)
     for name, help_text in (
+        ("gate", "verify formal evidence and list remaining objects (handbook D/E)"),
         ("accept", "verify one exact historical release and installation matrix"),
         ("snapshot", "read and seal the original releases"),
         ("restore-check", "verify a source archive or frozen drill offline"),
@@ -73,6 +74,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "resume":
         return _resume(args.root)
     try:
+        if args.command == "gate":
+            print(json.dumps(cleanup.gate(args.root, remote=Remote())))
+            return 0
         if args.command in {"history-check", "freeze"}:
             drill = history.is_drill(args.root)
             rows = load_manifest(frozen=not drill)
@@ -102,9 +106,17 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"phase": "drill", "repository": str(repo), "rows": len(rows)}))
             return 0
         if args.command == "snapshot":
-            snapshot(args.root, rows, remote=Remote())
+            snapshot(
+                args.root,
+                rows,
+                remote=Remote(),
+                accepted=lambda row: acceptance.accepted(args.root, rows, row),
+            )
         else:
             restore_check(args.root, rows)
+    except cleanup.Blocked as exc:
+        print(json.dumps({"phase": "cleanup", "status": "blocked", "next_step": str(exc)}))
+        return 1
     except history.HistoryError as exc:
         print(f"{args.command} incomplete. {exc}", file=sys.stderr)
         return 1

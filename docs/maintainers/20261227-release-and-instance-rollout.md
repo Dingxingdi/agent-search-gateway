@@ -153,13 +153,35 @@ uv build
 ```
 
 ```bash
-ASG_RUN_INSTALLATION_SMOKE=1 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest -v -rs tests/integration/test_installation_smoke.py
+ASG_RUN_INSTALLATION_SMOKE=1 WEB_SEARCH_RUN_INTEGRATION=0 uv run --locked --extra mcp pytest -v -rs tests/integration/test_installation_smoke.py --junitxml="$M/installation.xml"
 ```
 
 - [ ] 逐项检查候选 wheel、sdist、checkout、基础和 MCP 安装、升级、卸载和配置保留。对 `v0.18.0` 与 `v0.19.0` 验证标签、实际提交、`direct_url.json`、模板来源及字节。确认旧格式确因预期格式错误被拒绝。网络失败、缺对象、错误内容或必需项跳过都阻断放行。
 - [ ] 在真实 `v0.28.0` 的独立检出使用当版依赖和模板，重放[实例任务 0](../designs/plans/20261227-unified-instance-config.md)保存的旧行为观察和测试。与原提交、演练记录、候选配置逐项比较启用状态、用途、顺序、选项、引用和调用序列。新字段、版本标识、默认开关等预期差异单列。无法解释的差异阻止清理和正式发布。
 - [ ] 每个平台必须有 31 个精确目标、62 个实际文件，共 62 对摘要一致，6 个保留对象未变。封存安装和回归记录。停止调度并核实没有待审批、排队或执行中的发布。维护者清除本轮 `history:<CONTROL_SHA>` 设置并回读，再核对没有遗留运行。入口默认关闭，不修改工作流。现场中断也要核实关闭情况，之后仅按仍需补件的精确目标恢复。
 - [ ] 此时通知 PyPI Owner 本人登录[发行管理页](https://pypi.org/manage/project/agent-search-gateway/releases/)并完成网站要求的二次验证。若本会话没有可交互管理页，交给本人 F 的精确清单，逐项回读。不得收集口令、验证码、Cookie 或令牌。
+
+### D.1 · 登记放行证据
+
+- [ ] 在真实 `v0.28.0` 的独立检出中运行下列命令。将任务 0 在演练恢复检出中跑同一套用例时留存的 JUnit 文件另存为 `$M/drill.xml`。如当时没有保留 XML，在已核实的演练恢复检出中单独补跑，输出到 `$M/drill.xml`。两次均须使用独立空输出位置，不覆盖以前的记录。保存旧配置观察与逐项差异。
+
+```bash
+WEB_SEARCH_RUN_INTEGRATION=0 ASG_RUN_INSTALLATION_SMOKE=0 uv run --locked --extra mcp pytest -q tests/unit/test_instance_order.py tests/acceptance/test_unified_search.py tests/acceptance/test_instance_fetch.py tests/acceptance/test_llm_provider_failover.py tests/status --junitxml="$M/baseline.xml"
+```
+
+- [ ] 回到控制检出。以下记录由执行者逐项审查后以 JSON 对象存放在 `$M`，文件摘要用 `sha256sum` 取得。不要只填写成功标记。保留原始运行、差异记录和核准依据。执行者须复核报告产生时的身份及命令，工具会验证文件摘要、用例和目标绑定。
+
+| 文件 | 审查后登记的字段 |
+|---|---|
+| `baseline.json` | `phase` 为 `target`，`control_sha` 为合并提交，`row` 是冻结清单中 `v0.28.0` 的完整行。用 `drill_sha256`、`live_sha256` 分别登记 `drill.xml` 和 `baseline.xml` 的摘要。将旧行为对比的 `order`、`options`、`references`、`search`、`fetch`、`processing`、`failover`、`status`、`candidate` 逐项写入 `comparisons` 对象。全部为 `passed` 且 `unexpected` 为空数组才通过 |
+| `gate.json` | `phase` 为 `target`，`control_sha` 为合并提交，`verify_run_id` 为该提交上 `ci.yml` 的成功 push 运行 ID 字符串。质量门槛均通过后写 `quality` 为 `passed`。用 `installation_sha256` 和 `baseline_sha256` 登记 `installation.xml` 和 `baseline.json` 的摘要。`pins` 为安装测试实测的 `v0.18.0`、`v0.19.0` 到各自 `[附注标签 OID, 剥离提交]` 的映射 |
+| `owner.json` | 仅本人确认后登记，`project` 为 `agent-search-gateway`，`role` 为 `Owner`，`control_sha` 为合并提交。`publisher` 为回读的 `["Dingxingdi/agent-search-gateway", "release.yml", "pypi"]`。`verified_at`、`expires_at` 分别为带时区的 ISO 8601 确认时间和本次有效期截止时间。提前失效立即停止，撤回本次确认并重新核实。文件只记录人工核实结果，不能用来登录 |
+
+- [ ] 首次固定保护前，以 A 阶段复核的生效规则为准。用 `python -c 'from scripts.release_migration.ledger import rules_fingerprint; print(rules_fingerprint())'` 取得指纹，审查完整快照后登记为 `RULES_SHA256`。只在本次私有目录尚未建立日志时运行下列登记命令。已有日志时保留原基线，按 A 的恢复顺序核实。
+
+```bash
+python -c 'from pathlib import Path; import sys; from scripts.release_migration.ledger import Ledger, read_live; Ledger(Path(sys.argv[1])).pin_rules(sys.argv[2], read_live)' "$M" "${RULES_SHA256:?review original protection}"
+```
 
 ```bash
 python -m scripts.release_migration gate --root "$M"
@@ -170,6 +192,21 @@ python -m scripts.release_migration gate --root "$M"
 ## E · 旧 GitHub Release 与旧标签窗口
 
 - [ ] **打开窗口之前。** 双方确认现场可操作，重新试读备份并验证独立恢复能力、保护范围可表达且无并发写入。再次运行 `python -m scripts.release_migration gate --root "$M"`，预期清理集合严格等于未完成白名单。先按 25 行旧 Release ID 和 tag 名逐一核实原提交、说明及附件，执行仅删除该 Release 的操作并逐次回读，保留原标签。任何失败或未知均停在此处。
+
+  每次选择一个经复核的旧 `RELEASE_ID`，在控制目录打开 Python 交互会话（先导出本次 `M` 和 `RELEASE_ID`），执行下列代码。只有出现指定 ID 的提示后管理员才可在另一界面操作。工具先落盘意图，接收回车后按 ID 和标签回读。中止、失败、超时或状态不明都先重新运行 `gate`。不要重复删除或跳过待核项。
+
+  ```python
+  import os
+  from pathlib import Path
+  from scripts.release_migration.cleanup import issue_release
+  from scripts.release_migration.snapshot import Remote
+
+  def confirm(number):
+      input(f"管理员仅处理 Release ID {number}，保留标签。操作完成后按回车回读。")
+
+  issue_release(Path(os.environ["M"]), os.environ["RELEASE_ID"], confirm, remote=Remote())
+  ```
+
 - [ ] **进入窗口。** 再次获取最新规则指纹和有效范围，核对此时所有旧 Release 已处理、目标完整。安排独立值守的管理员或已验证的独立恢复服务持有原快照和精确逆变更，能发现执行者中断或失联。确认其已就绪后写入待恢复标记。仅临时允许管理员删除这 25 个旧标签中未完成的精确子集。保留所有创建、更新、分支和其他标签限制。若平台无法表达该范围，保留标签并报告。禁止停用整个规则集或放宽主体。
 - [ ] **回读后再删除。** 比对实际生效规则，逐个复核原始 tag OID 和源提交，只删除本项。禁止批量匹配。第一处状态未知、并发变化、ID 不符、失败、超时或取消均停止。窗口里不做任何认证等待、构建、外部重试或 PyPI 操作。
 - [ ] **立即恢复。** 最后一项完成或中断后第一件事是恢复原保护。主执行者意外退出由独立恢复者接管。回读原范围、操作限制、例外主体和启用状态。恢复超时先查实际状态，若已恢复就不重复写。保留其他维护者独立变化，遇到不能安全合并的冲突或无法证实恢复时立刻向管理员报告规则、最后步骤及剩余风险，暂停其他写入。
