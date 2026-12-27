@@ -96,6 +96,43 @@ Use `pytest -rs` to see missing prerequisites. A skipped probe has zero attempts
 and provides no live evidence. Invalid settings, rejected requests and malformed
 responses remain failures. Never paste credentials into test code.
 
+## Mixed protocols on one gateway
+
+Both cases require an operator-confirmed gateway. Prepare a private TOML fragment
+outside the checkout using the LLM section in `config.example.toml`. Keep exactly
+one custom LLM provider, its proxy setting, credential strategy and complete
+ordered credential list with quotas. All members must use the same service base
+without user information, queries or fragments. Keep keys in environment variables.
+For each confirmed model and protocol, copy the processing row and give it a
+unique name, its exact endpoint and any required options. Only enabled
+`processing` rows qualify. Leave unconfirmed protocols out.
+
+Set `ASG_LIVE_MIXED_CONFIG` to that file's path. Set each applicable variable
+below to **two exact instance names separated by a comma**. Setting a pair
+confirms that every member can serve both instances.
+
+| Variable | Required pair |
+|---|---|
+| `ASG_LIVE_MIXED_OPENAI` | OpenAI Chat Completions and Responses |
+| `ASG_LIVE_MIXED_CROSS` | Two distinct protocols, such as OpenAI and Anthropic |
+
+The probe uses template retry and input limits with any local `[retry]` or
+`[input_limits]` overrides. It invokes each selected instance in declaration
+order on the same pool. Each case makes two short text calls. Retries and
+credential failover may incur additional charges. A missing pair, unavailable
+credential or independent providers leave that case unverified with zero
+attempts. No default gateway or capability discovery is used.
+
+```bash
+WEB_SEARCH_RUN_INTEGRATION=1 uv run --locked --extra mcp pytest -q -rPs \
+  tests/integration/test_live_mixed_instance_protocols.py
+```
+
+Record the member number, path category, HTTP status, envelope field, attempt
+number and parse result for each send. Both instances must return parsed text.
+Report skips separately. Omit configuration values, headers, URLs and payloads.
+This verifies protocol routing. It does not exercise a Fetch workflow.
+
 ## Installation checks
 
 Start with a clean `dist/` directory and build only the current candidate.

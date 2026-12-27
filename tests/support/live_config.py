@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping
 from copy import deepcopy
 from functools import cache
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 
 import httpx
@@ -14,7 +14,7 @@ import pytest
 from agent_search_gateway.config.connections import _validate_http_url
 from agent_search_gateway.config.declarations import parse_declarations
 from agent_search_gateway.config.loader import load_toml, resolve_retry_policy
-from agent_search_gateway.config.resolve import ResolvedConfig
+from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
 from agent_search_gateway.config.validation import can_display_env_name
 from agent_search_gateway.contracts.execution import NativeAdapters
 from agent_search_gateway.contracts.instances import EndpointBinding, InstanceKey
@@ -57,6 +57,69 @@ def selected_template(key: InstanceKey) -> tuple[dict[str, Any], dict[str, Any]]
             return provider, row
     raise ConfigFailure(
         ErrorCode.CONFIG_ERROR, f"Missing {key.provider}/{key.instance} in template"
+    )
+
+
+MixedGroup = Literal["openai", "cross"]
+
+
+def mixed_config(env: Mapping[str, str], group: MixedGroup) -> ResolvedConfig:
+    """Resolve two explicitly confirmed processing instances on one gateway."""
+    capability = "Chat and Responses" if group == "openai" else "cross-protocol"
+    missing = f"{capability} unverified (zero attempts)"
+    if env.get("WEB_SEARCH_RUN_INTEGRATION") != "1":
+        pytest.skip(missing)
+    path = env.get("ASG_LIVE_MIXED_CONFIG", "").strip()
+    names = env.get(f"ASG_LIVE_MIXED_{group.upper()}", "").split(",")
+    if not path or len(names) != 2 or len(set(names)) != 2 or not all(names):
+        pytest.skip(f"{missing}: no confirmed gateway and pair")
+
+    # Load a private copy once per case. Never cache it or consult default settings.
+    local: dict[str, Any] = load_toml(Path(path))
+    catalog = builtin_definitions()
+    declarations = parse_declarations(local, catalog)
+    if len(declarations) != 1 or declarations[0].kind != "llm":
+        pytest.skip(f"{missing}: expected one LLM provider")
+    (gateway,) = declarations
+    pair = [row for row in gateway.instances if row.key.instance in names]
+    if len(pair) != 2 or any(not row.enabled or row.interface != "processing" for row in pair):
+        pytest.skip(f"{missing}: need two enabled processing instances")
+    if group == "openai":
+        if {row.endpoint for row in pair} != {"chat_completions", "responses"}:
+            pytest.skip(missing)
+    elif pair[0].protocol == pair[1].protocol:
+        pytest.skip(missing)
+
+    provider = local["providers"][gateway.name]
+    members = provider.get("credentials", [])
+    bases: set[str] = set()
+    for member in members:
+        if not member.get("api_url") or not member.get("api_key_env"):
+            pytest.skip(f"{missing}: incomplete gateway member")
+        _validate_live_base(member["api_url"], "Gateway base URL")
+        bases.add(member["api_url"].rstrip("/"))
+    if len(bases) != 1:
+        pytest.skip(f"{missing}: expected one shared gateway base")
+    selected: dict[str, str] = {}
+    for member in members:
+        ref = member["api_key_env"]
+        key = env.get(ref, "")
+        if not key.strip():
+            pytest.skip(f"{missing}: missing member credential")
+        selected[ref] = key
+
+    provider["instances"] = [provider["instances"][row.order] for row in pair]
+    refs = [{"provider": gateway.name, "instance": row.key.instance} for row in pair]
+    template = _example(TEMPLATE)
+    return resolve_config(
+        {
+            "providers": {gateway.name: provider},
+            "fetch_llm": {"providers": refs},
+            "retry": {**template["retry"], **local.get("retry", {})},
+            "input_limits": {**template["input_limits"], **local.get("input_limits", {})},
+        },
+        catalog,
+        selected,
     )
 
 
@@ -120,11 +183,15 @@ def chat_settings(
         )
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ref):
         pytest.fail("Expected a key environment variable name", pytrace=False)
-    _validate_http_url(base, "Chat Completions base URL")
+    _validate_live_base(base, "Chat Completions base URL")
+    return SecretValue(required_env(env, ref)), model, base
+
+
+def _validate_live_base(base: str, label: str) -> None:
+    _validate_http_url(base, label)
     # Live probes only accept a clean service base, even when the client supports queries.
     if urlsplit(base).username is not None or any(c in base for c in "?#\\"):
-        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Invalid Chat Completions base URL")
-    return SecretValue(required_env(env, ref)), model, base
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, f"Invalid {label}")
 
 
 def build_live_config(
