@@ -696,6 +696,79 @@ def json_reply(data: object, status: int = 200) -> Mock:
     return reply
 
 
+def _git_discovery() -> Mock:
+    body = b"001f# service=git-receive-pack\n0000" + b"003d" + b"a" * 40 + b" refs/heads/main\n0000"
+    reply = json_reply(None)
+    reply.headers.replace_header("Content-Type", "application/x-git-receive-pack-advertisement")
+    reply.headers.replace_header("Content-Length", str(len(body)))
+    reply.read.return_value = body
+    return reply
+
+
+@pytest.mark.parametrize("draft", [True, False])
+def test_actions_job_can_check_catalog_with_git_write_access(
+    monkeypatch: pytest.MonkeyPatch, draft: bool
+) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_REPOSITORY", REPO)
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    catalog = [RELEASE, dict(RELEASE, id=18, draft=True)] if draft else [RELEASE]
+    with patch("http.client.HTTPSConnection", autospec=True) as connect:
+        conn = connect.return_value
+        conn.getresponse.return_value.__enter__.side_effect = [
+            json_reply(PUBLIC | {"permissions": {"push": False}}),
+            _git_discovery(),
+            json_reply(RELEASE),
+            json_reply(catalog),
+            json_reply([]),
+        ]
+        if draft:
+            with pytest.raises(ValueError, match="conflicting draft"):
+                verifier.fetch_github(REPO, f"v{VERSION}", token="test-token")
+        else:
+            assert verifier.fetch_github(REPO, f"v{VERSION}", token="test-token") == {}
+        assert connect.call_args_list[1].args == ("github.com",)
+        assert all(item.args[0] == "GET" for item in conn.request.call_args_list)
+        discovery = conn.request.call_args_list[1]
+        assert discovery.args[1] == f"/{REPO}.git/info/refs?service=git-receive-pack"
+        auth = discovery.kwargs["headers"]["Authorization"]
+        assert auth == "Basic " + base64.b64encode(b"x-access-token:test-token").decode()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["read", "redirect", "html", "partial", "short", "other", "timeout", "repo", "job", "token"],
+)
+def test_actions_jobs_cannot_assume_write_access(
+    monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", "false" if fault == "job" else "true")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "other/project" if fault == "repo" else REPO)
+    monkeypatch.setenv("GH_TOKEN", "different" if fault == "token" else "test-token")
+    ad = _git_discovery()
+    if fault in ("read", "redirect"):
+        ad.status = 403 if fault == "read" else 302
+    elif fault == "html":
+        ad.headers.replace_header("Content-Type", "text/html")
+    elif fault == "partial":
+        ad.headers["Content-Range"] = "bytes 0-44/120"
+    elif fault == "short":
+        ad.length = 3
+    elif fault == "other":
+        ad.read.return_value = ad.read.return_value.replace(b"main", b"test")
+    elif fault == "timeout":
+        ad.read.side_effect = TimeoutError
+    with patch("http.client.HTTPSConnection", autospec=True) as connect:
+        conn = connect.return_value
+        conn.getresponse.return_value.__enter__.side_effect = [
+            json_reply(PUBLIC | {"permissions": {"push": False}}),
+            ad,
+        ]
+        with pytest.raises(ValueError, match="draft visibility"):
+            verifier.fetch_github(REPO, f"v{VERSION}", token="test-token")
+        assert conn.request.call_count == (1 if fault in ("job", "repo", "token") else 2)
+
+
 def test_github_stage_keeps_matching_wheel_and_only_returns_missing_sdist(
     source: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -879,6 +952,8 @@ def test_conflict_or_unknown_on_either_platform_never_stages(
 def test_bad_inventory_blocks_creation_and_update(
     source: Path, failure: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    # This checks the local REST-only path even when pytest itself runs in Actions.
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     monkeypatch.setenv("GH_TOKEN", "test-token")
     first, second = catalog_page(1), catalog_page(2, draft=failure == "draft")
     repo = PUBLIC | {"permissions": {"push": failure != "push"}, "id": 101}
