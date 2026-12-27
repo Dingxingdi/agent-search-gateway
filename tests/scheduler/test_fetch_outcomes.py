@@ -2,8 +2,10 @@ import asyncio
 import logging
 import tomllib
 from collections.abc import Mapping, Sequence
-from unittest.mock import create_autospec
+from pathlib import Path
+from unittest.mock import create_autospec, patch
 
+import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
@@ -32,6 +34,7 @@ from agent_search_gateway.fetch.workflow import FetchWorkflow
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.observability import DiagnosticText
 from agent_search_gateway.observability.request_ids import bind_request_id
+from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.providers.native.pooled import PooledWebProvider
 from agent_search_gateway.runtime.bindings import BoundInstance
 from agent_search_gateway.storage.url_store import URLRecord, URLStatus, URLStore
@@ -39,9 +42,13 @@ from agent_search_gateway.url_normalization import NormalizedURL, normalize_url
 from tests.support.controlled import ManualClock
 from tests.support.fakes import FakeLLMClient, FakeURLFetchProvider, pooled_web
 from tests.support.fetch_view import fetch_view
+from tests.support.http import llm_text_response
 from tests.support.instance_config import PROCESSOR_TOML, declare
+from tests.support.instance_gateway import CountingAsyncClient
 from tests.support.llm_stages import make_llm_stages, pooled_test_llm, same_model_scheduler
 from tests.support.logging import structured_test_logger
+from tests.support.mixed_llm import mixed_toml
+from tests.support.unified_quotas import quota_runtime
 
 
 class _JudgeClient:
@@ -166,6 +173,60 @@ async def test_generated_fetch_rejection_skips_judge_and_allows_fallback(
     assert len(judge.json_calls) == int(with_fallback)
     if with_fallback:
         assert "later body" in judge.json_calls[0][1][-1]["content"]
+
+
+async def test_busy_chat_pool_yields_to_messages_without_preparing_chat(tmp_path: Path) -> None:
+    toml = (
+        mixed_toml(fetch="messages")
+        + """
+[providers.fast]
+type = "llm"
+credentials = [{api_url = "https://fast.test", api_key_env = "FAST", max_concurrency = 1}]
+[[providers.fast.instances]]
+name = "page"
+interface = "fetch"
+protocol = "openai"
+endpoint = "chat_completions"
+model = "chat"
+
+[[fetch.order]]
+provider = "fast"
+"""
+    )
+    env = {"MIXED_A": "first", "MIXED_B": "second", "FAST": "other"}
+    paths: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        paths.append(path)
+        text = '{"ok":true}' if path == "/v1/responses" else f"## Content\n{path}"
+        return llm_text_response(request, text)
+
+    def factory(**kwargs: object) -> CountingAsyncClient:
+        return CountingAsyncClient(respond)
+
+    async with quota_runtime(tmp_path, toml, env, factory) as runtime, asyncio.timeout(3):
+        fast = runtime.bindings.fetch_view[InstanceKey("fast", "page")].target
+        assert isinstance(fast, PooledLLMClient)
+        fetch = runtime.fetch_orchestrator.url_fetch
+        ticket = await fast.try_reserve()
+        assert ticket is not None
+        try:
+            with patch.object(fast, "prepare_request", wraps=fast.prepare_request) as prepare:
+                assert await fetch(URLFetchRequest("https://example.org/a")) == "/v1/messages"
+                prepare.assert_not_called()
+        finally:
+            await ticket.release()
+        assert await fetch(URLFetchRequest("https://example.org/b")) == "/v1/chat/completions"
+
+    assert paths == [
+        "/v1/messages",
+        "/v1/responses",
+        "/v1/responses",
+        "/v1/chat/completions",
+        "/v1/responses",
+        "/v1/responses",
+    ]
 
 
 async def test_fetch_scheduler_classifies_execution_semantic_and_accepted_outcomes() -> None:

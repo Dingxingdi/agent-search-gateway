@@ -10,13 +10,17 @@ from unittest.mock import patch
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.requests import URLFetchRequest, parse_fetch_request
 from agent_search_gateway.daemon.server import ForegroundDaemon
+from agent_search_gateway.errors import ErrorCode, ExecutionFailure, InputFailure
+from agent_search_gateway.llm.prompts import fetch_content_messages, judge_messages, safety_messages
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_gateway_workflows import _running_daemon
 from tests.support.http import llm_text_response
 from tests.support.instance_gateway import example_runtime
+from tests.support.mixed_llm import mixed_instance, mixed_runtime, mixed_toml
 from tests.support.unified_search import cli
 
 _OPTIONS = {
@@ -33,6 +37,137 @@ _INVALID = {
 }
 _WARM = {"tavily": {"extra_body": {"format": "text"}}}
 _ARTICLE = "Accepted article from the advanced instance."
+_MIXED_FETCH = (
+    mixed_toml(fetch="messages")
+    + mixed_instance("first", "fetch", "chat_completions", model="fast")
+    + """
+[[fetch.order]]
+provider = "mixed"
+instance = "first"
+"""
+)
+
+
+@pytest.mark.parametrize("cached", [True, False], ids=["ready", "cold"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        # Chat permits system and max_tokens=0. Messages rejects both, even
+        # when a later instance override would repair the invalid token budget.
+        {"mixed": {"extra_body": {"system": "private"}}},
+        {
+            "mixed": {
+                "extra_body": {"max_tokens": 0},
+                "instances": {"reader": {"extra_body": {"max_tokens": 128}}},
+            }
+        },
+        {"mixed": {"instances": {"reader": {"extra_body": {"max_tokens": False}}}}},
+    ],
+    ids=["provider", "masked", "instance"],
+)
+async def test_invalid_mixed_fetch_override_precedes_cached_result(
+    tmp_path: Path, cached: bool, options: object
+) -> None:
+    url = normalize_url("https://example.org/cached")
+    async with mixed_runtime(tmp_path, _MIXED_FETCH, lambda _: httpx.Response(500)) as (
+        runtime,
+        calls,
+    ):
+        store = runtime.store
+        ready = None
+        if cached:
+            async with store.serialization(url):
+                store.get_or_create(url)
+                store.accept_candidate(url, content=_ARTICLE)
+                ready = store.mark_ready(url)
+            assert ready.status is URLStatus.READY
+
+        request = parse_fetch_request({"url": url, "focus": None, "options": options})
+        flow = runtime.fetch_orchestrator
+        with (
+            patch.object(flow, "_run", wraps=flow._run) as run,
+            patch.object(flow._request_singleflight, "do") as flight,
+            patch.object(store, "serialization") as lock,
+            patch.object(store, "get_or_create") as create,
+            patch.object(store, "get") as lookup,
+            pytest.raises(InputFailure) as caught,
+        ):
+            await flow.url_fetch(request)
+        assert caught.value.code is ErrorCode.BAD_REQUEST
+        for operation in (run, flight, lock, create, lookup):
+            operation.assert_not_called()
+        assert not calls and store.get(url) is ready
+
+
+async def test_mixed_fetch_reprepares_after_rejection_and_resets_overrides(tmp_path: Path) -> None:
+    replies = iter(("## Unavailable", f"## Content\n{_ARTICLE}", '{"ok":true}', '{"ok":true}') * 2)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return llm_text_response(request, next(replies))
+
+    url = normalize_url("https://example.org/first")
+    other = normalize_url("https://example.org/second")
+    options = {
+        "mixed": {
+            "extra_body": {"max_tokens": 80, "vendor": {"shared": True}},
+            "instances": {
+                "reader": {"extra_body": {"max_tokens": 128, "vendor": {"local": True}}},
+                "first": {"extra_body": {"system": "chat only"}},
+            },
+        }
+    }
+    request = parse_fetch_request({"url": url, "focus": None, "options": options})
+    async with mixed_runtime(tmp_path, _MIXED_FETCH, respond) as (runtime, calls):
+        fetch = runtime.fetch_orchestrator.url_fetch
+        assert await fetch(request) == _ARTICLE
+        assert await fetch(URLFetchRequest(url)) == _ARTICLE
+        assert len(calls) == 4
+        assert await fetch(URLFetchRequest(other)) == _ARTICLE
+
+    assert [call.member for call in calls] == ["A", "B"] * 4
+    messages = fetch_content_messages(url)
+    calls[0].check(
+        "chat_completions",
+        "fast",
+        messages,
+        max_tokens=80,
+        vendor={"shared": True},
+        system="chat only",
+    )
+    calls[1].check(
+        "messages", "reader", messages, max_tokens=128, vendor={"shared": True, "local": True}
+    )
+    calls[4].check("chat_completions", "fast", fetch_content_messages(other))
+    calls[5].check("messages", "reader", fetch_content_messages(other))
+    for judge, safety in ((calls[2], calls[3]), (calls[6], calls[7])):
+        judge.check("responses", "processor", judge_messages(_ARTICLE))
+        safety.check("responses", "processor", safety_messages(_ARTICLE))
+
+
+async def test_mixed_fetch_timeouts_allow_retry_of_the_same_url(tmp_path: Path) -> None:
+    url = normalize_url("https://example.org/retry")
+    timed_out = True
+    replies = iter((f"## Content\n{_ARTICLE}", '{"ok":true}', '{"ok":true}'))
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if timed_out:
+            raise httpx.ReadTimeout("Temporary failure", request=request)
+        return llm_text_response(request, next(replies))
+
+    async with mixed_runtime(tmp_path, _MIXED_FETCH, respond) as (runtime, calls):
+        fetch = runtime.fetch_orchestrator.url_fetch
+        with pytest.raises(ExecutionFailure) as caught:
+            await fetch(URLFetchRequest(url))
+        assert caught.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+        pending = runtime.store.get(url)
+        assert pending is not None and pending.status is URLStatus.NEED_FETCH
+        assert [call.path for call in calls] == ["/v1/chat/completions"] * 2 + ["/v1/messages"] * 2
+
+        timed_out = False
+        assert await fetch(URLFetchRequest(url)) == _ARTICLE
+        ready = runtime.store.get(url)
+        assert ready is not None and ready.status is URLStatus.READY
+        calls[4].check("chat_completions", "fast", fetch_content_messages(url))
 
 
 async def test_ordered_fetch_overrides_and_ready_reuse_across_clients() -> None:
