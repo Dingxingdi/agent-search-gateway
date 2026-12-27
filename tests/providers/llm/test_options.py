@@ -4,6 +4,7 @@ import sys
 import time
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -117,7 +118,11 @@ async def test_mixed_pair_classifies_its_own_unusable_response(
 @pytest.mark.parametrize("endpoint", ["chat_completions", "responses"])
 @pytest.mark.parametrize("failure", ["integer", "depth", "envelope"])
 async def test_private_json_decode_limits_retry_and_fall_back(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, endpoint: str, failure: str
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint: str,
+    failure: str,
 ) -> None:
     marker = "PRIVATE_OPTION"
     if failure == "integer":
@@ -128,6 +133,19 @@ async def test_private_json_decode_limits_retry_and_fall_back(
     else:
         value = "[" * 10_000 + "0" + "]" * 10_000
     content = f'{{"{marker}":{value}}}'
+
+    if failure != "integer":
+        target = content.encode() if failure == "envelope" else content
+        original_loads = json.loads
+
+        def depth_limited_loads(payload: str | bytes | bytearray, **kwargs: Any) -> object:
+            decoded = original_loads(payload, **kwargs)
+            # Some decoders accept this depth. Fail only the exact envelope or inner text.
+            if payload == target:
+                raise RecursionError(marker)
+            return decoded
+
+        monkeypatch.setattr(json, "loads", depth_limited_loads)
 
     def respond(request: httpx.Request) -> httpx.Response:
         if failure == "envelope":
