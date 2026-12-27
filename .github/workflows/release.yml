@@ -735,6 +735,7 @@ jobs:
     outputs:
       candidate_digest: ${{ steps.previous.outputs.digest }}
       candidate_run: ${{ steps.previous.outputs.run }}
+      candidate_artifact: ${{ steps.previous.outputs.artifact }}
       operation: ${{ steps.release_tag.outputs.operation }}
       tag_ref: ${{ steps.release_tag.outputs.tag_ref }}
       target_oid: ${{ steps.release_tag.outputs.target_oid }}
@@ -775,9 +776,12 @@ jobs:
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import os
           from scripts.release_migration.manifest import candidate_receipt
-          digest, run = candidate_receipt(os.environ["GITHUB_RUN_ID"], os.environ["CONTROL_SHA"], os.environ["TARGET_OID"])
+          digest, run, artifact = candidate_receipt(
+              os.environ["GITHUB_RUN_ID"], os.environ["CONTROL_SHA"], os.environ["TARGET_OID"]
+          )
           print(f"digest={digest}")
           print(f"run={run}")
+          print(f"artifact={artifact}")
           PY
 
   history-build:
@@ -1054,7 +1058,8 @@ jobs:
         with:
           github-token: ${{ github.token }}
           run-id: ${{ needs.route.outputs.candidate_run }}
-          name: distributions
+          artifact-ids: ${{ needs.route.outputs.candidate_artifact }}
+          merge-multiple: true
           path: dist/
       - name: Build distributions
         if: needs.route.outputs.candidate_run == ''

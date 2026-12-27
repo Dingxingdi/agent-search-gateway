@@ -348,8 +348,43 @@ def _first_candidate_pair(number: int, oid: str) -> str | None:
     return _digest(digest)
 
 
-def candidate_receipt(run_id: str, control: str, oid: str) -> tuple[str, str]:
-    """Return the original manifest digest and a matching run for a byte-exact retry."""
+def _candidate_artifact(number: int, control: str) -> int | None:
+    """Allow fallback only on confirmed absence or expiration of the verified archive."""
+    from .ledger import github
+
+    data = github(f"actions/runs/{number}/artifacts?name=distributions&per_page=100")
+    if (
+        not isinstance(data, dict)
+        or type(data.get("total_count")) is not int
+        or not isinstance(data.get("artifacts"), list)
+        or data["total_count"] != len(data["artifacts"])
+        or data["total_count"] > 1
+    ):
+        raise ValueError("inconsistent candidate artifact inventory")
+    if not data["artifacts"]:
+        return None
+    (item,) = data["artifacts"]
+    if (
+        not isinstance(item, dict)
+        or item.get("name") != "distributions"
+        or type(item.get("id")) is not int
+        or item["id"] <= 0
+        or type(item.get("expired")) is not bool
+    ):
+        raise ValueError("invalid candidate artifact")
+    origin = item.get("workflow_run")
+    if origin is not None and (
+        not isinstance(origin, dict)
+        or type(origin.get("id")) is not int
+        or origin["id"] != number
+        or origin.get("head_sha") != control
+    ):
+        raise ValueError("candidate artifact origin mismatch")
+    return None if item["expired"] else int(item["id"])
+
+
+def candidate_receipt(run_id: str, control: str, oid: str) -> tuple[str, str, str]:
+    """Return the approved manifest digest, run ID and artifact ID for a byte-exact retry."""
     from scripts import verify_pypi_distributions as verifier
 
     from .ledger import REPOSITORY
@@ -378,14 +413,17 @@ def candidate_receipt(run_id: str, control: str, oid: str) -> tuple[str, str]:
         if runs[current]["event"] != "workflow_dispatch":
             raise ValueError("recover the existing candidate from protected main")
         (approved,) = set(receipts.values())
-        # Each successful repair re-archives the verified bytes with fresh retention.
-        return approved, str(max(receipts))
+        for number in sorted(receipts, reverse=True):
+            artifact = _candidate_artifact(number, control)
+            if artifact is not None:
+                return approved, str(number), str(artifact)
+        raise ValueError("no unexpired distributions artifact for the approved candidate")
     if (
         verifier.fetch_github(REPOSITORY, "v0.29.0", preflight=True)
         or verifier.fetch_index("0.29.0") is not None
     ):
         raise ValueError("existing candidate lacks its original build receipt")
-    return "initial", ""
+    return "initial", "", ""
 
 
 if __name__ == "__main__":

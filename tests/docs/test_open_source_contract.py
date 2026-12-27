@@ -727,8 +727,10 @@ def test_candidate_receipt_comes_from_first_attempt_on_reviewed_workflow(
     assert "GH_TOKEN: ${{ github.token }}" in route
     assert "candidate_run: ${{ steps.previous.outputs.run }}" in route
     step_source = release_step("Recover the original candidate manifest digest")
-    assert "digest, run = candidate_receipt(" in step_source
+    assert "candidate_artifact: ${{ steps.previous.outputs.artifact }}" in route
+    assert "digest, run, artifact = candidate_receipt(" in step_source
     assert 'print(f"run={run}")' in step_source
+    assert 'print(f"artifact={artifact}")' in step_source
 
     control, oid, digest = "1" * 40, "2" * 40, "a" * 64
     repository = {"full_name": ledger.REPOSITORY}
@@ -754,10 +756,17 @@ def test_candidate_receipt_comes_from_first_attempt_on_reviewed_workflow(
     )
     step = dict(name=f"Attest build provenance {oid} {digest}")
     proof = dict(build, name="Attest build provenance", steps=[step], conclusion="skipped")
+    archive = dict(id=101, name="distributions", expired=False)
+    latest = dict(archive, id=103, workflow_run=dict(id=3, head_sha=control))
+    newer = [latest]
 
     def api(path: str) -> object:
         if path == f"actions/workflows/release.yml/runs?head_sha={control}&per_page=100&page=1":
             return dict(workflow_runs=runs, total_count=len(runs))
+        if path == "actions/runs/1/artifacts?name=distributions&per_page=100":
+            return dict(artifacts=[archive], total_count=1)
+        if path == "actions/runs/3/artifacts?name=distributions&per_page=100":
+            return dict(artifacts=newer, total_count=len(newer))
         if path == "actions/runs/3/attempts/1/jobs?per_page=100":
             second = dict(proof, run_id=3, steps=[second_step])
             return dict(jobs=[dict(build, run_id=3), second], total_count=2)
@@ -769,20 +778,29 @@ def test_candidate_receipt_comes_from_first_attempt_on_reviewed_workflow(
     monkeypatch.setattr(verifier, "fetch_github", lambda *args, **kwargs: public)
     monkeypatch.setattr(verifier, "fetch_index", lambda version: None)
 
-    def recover() -> tuple[str, str]:
+    def recover() -> tuple[str, str, str]:
         return manifest.candidate_receipt("4", control, oid)
 
-    assert recover() == ("initial", "")
+    assert recover() == ("initial", "", "")
     runs.append(prior)
-    assert recover() == ("initial", "")
+    assert recover() == ("initial", "", "")
     public["wheel"] = "a" * 64
     with pytest.raises(ValueError):
         recover()
     build["conclusion"] = proof["conclusion"] = "success"
-    assert recover() == (digest, "1")
+    assert recover() == (digest, "1", "101")
     second_step = step.copy()
     runs.append(dict(prior, id=3, event="workflow_dispatch", head_branch="main"))
-    assert recover() == (digest, "3")
+    assert recover() == (digest, "3", "103")
+    latest["expired"] = True
+    assert recover() == (digest, "1", "101")
+    newer.clear()
+    assert recover() == (digest, "1", "101")
+    with monkeypatch.context() as patch:
+        patch.setitem(archive, "expired", True)
+        with pytest.raises(ValueError, match="no unexpired distributions artifact"):
+            recover()
+    # A missing archive cannot hide conflicting receipts.
     second_step["name"] = f"Attest build provenance {oid} {'c' * 64}"
     with pytest.raises(ValueError):
         recover()
@@ -806,6 +824,25 @@ def test_candidate_receipt_comes_from_first_attempt_on_reviewed_workflow(
                 recover()
 
 
+def test_candidate_artifact_rejects_inconsistent_inventory(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts.release_migration import ledger, manifest
+
+    control = "a" * 40
+    entry = dict(id=123, name="distributions", expired=False)
+    for response in (
+        dict(total_count=1, artifacts=[]),
+        dict(total_count=2, artifacts=[entry, entry]),
+        dict(total_count=1, artifacts=[dict(entry, expired="false")]),
+        dict(total_count=1, artifacts=[dict(entry, id=True)]),
+        dict(total_count=1, artifacts=[dict(entry, name="other")]),
+        dict(total_count=1, artifacts=[dict(entry, workflow_run=dict(id=9, head_sha=control))]),
+        dict(total_count=1, artifacts=[dict(entry, workflow_run=dict(id=7, head_sha="b" * 40))]),
+    ):
+        monkeypatch.setattr(ledger, "github", lambda path, data=response: data)
+        with pytest.raises(ValueError):
+            manifest._candidate_artifact(7, control)
+
+
 def test_candidate_recovery_restores_bytes_instead_of_rebuilding() -> None:
     build = release_jobs()["build"]
     restore = build.split("      - name: Restore the original candidate distributions\n")[1]
@@ -814,7 +851,8 @@ def test_candidate_recovery_restores_bytes_instead_of_rebuilding() -> None:
     assert "actions/download-artifact@" in download
     assert "github-token: ${{ github.token }}" in download
     assert "run-id: ${{ needs.route.outputs.candidate_run }}" in download
-    assert "name: distributions\n          path: dist/" in download
+    assert "artifact-ids: ${{ needs.route.outputs.candidate_artifact }}" in download
+    assert "merge-multiple: true\n          path: dist/" in download
     assert rest.startswith("        if: needs.route.outputs.candidate_run == ''\n")
     assert rest.index("uv build") < rest.index("Verify distributions against GitHub and PyPI")
     assert rest.index("Verify distributions against GitHub and PyPI") < rest.index(
