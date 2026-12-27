@@ -263,7 +263,7 @@ def test_diagnostics_document_migration_from_doctor_socket_output(path: str) -> 
 
 def test_changelog_records_status_and_breaking_doctor_migration() -> None:
     changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    release = changelog.partition("## [7.0.0]")[2].partition("\n## ")[0]
+    release = changelog.partition("## [0.18.0]")[2].partition("\n## ")[0]
     added = _prose(release, "### Added")
     changed = _prose(release, "### Changed")
 
