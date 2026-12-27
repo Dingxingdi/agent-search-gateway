@@ -117,14 +117,15 @@ async def test_example_preserves_enabled_operations_after_branch_split(tmp_path:
                     InstanceKey(provider.name, row.name),
                     row.interface,
                     row.model,
-                    row.endpoint if provider.kind == "native" else None,
+                    row.protocol,
+                    row.endpoint,
                 )
                 for provider in runtime.public_providers
                 for row in provider.instances
             ]
             assert len(public) == (36 if free else 34)
             assert public == [
-                (key, role, model, endpoint if protocol is None else None)
+                (key, role, model, protocol, endpoint)
                 for key, protocol, endpoint, role, active, model, _ in expected
                 if active and role in {"web", "academic", "fetch"}
             ]

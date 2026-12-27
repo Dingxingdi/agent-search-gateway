@@ -1317,7 +1317,17 @@ async def test_help_example_selects_exactly_one_advertised_instance(
                     "advanced": {"interface": "fetch", "endpoint": "extract"},
                 },
             },
-            name: {"type": "llm", "instances": {name: {"interface": "academic", "model": name}}},
+            name: {
+                "type": "llm",
+                "instances": {
+                    name: {
+                        "interface": "academic",
+                        "protocol": "openai",
+                        "endpoint": "responses",
+                        "model": name,
+                    }
+                },
+            },
         },
     }
     received = []

@@ -167,6 +167,14 @@ class PreparedLLMClient(Protocol):
 
 
 LLMPair = tuple[str, str]
+LLM_PROTOCOL_PAIRS: frozenset[LLMPair] = frozenset(
+    {
+        ("openai", "chat_completions"),
+        ("openai", "responses"),
+        ("anthropic", "messages"),
+        ("gemini", "interactions"),
+    }
+)
 LLMAdapters = Mapping[LLMPair, PreparedLLMClient]
 
 

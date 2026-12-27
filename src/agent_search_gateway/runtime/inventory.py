@@ -16,9 +16,10 @@ def public_inventory(directory: Mapping[InstanceKey, BoundInstance]) -> PublicIn
         _, rows = providers.setdefault(key.provider, (item.kind, []))
         rows.append(
             PublicInstance(
-                key.instance,
-                item.interface,
-                endpoint=item.endpoint if item.kind == "native" else None,
+                name=key.instance,
+                interface=item.interface,
+                protocol=item.protocol if item.kind == "llm" else None,
+                endpoint=item.endpoint if item.kind != "agent" else None,
                 model=item.model if item.kind != "native" else None,
             )
         )

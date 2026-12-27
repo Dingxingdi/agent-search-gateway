@@ -82,7 +82,16 @@ async def test_unified_rows_preserve_baseline_keys_options_and_expansion() -> No
             [p.name, i.name, i.fields()]
             for p in public_inventory(bindings.directory)
             for i in p.instances
-        ] == expected["status"]
+        ] == [
+            [
+                provider,
+                name,
+                fields | {"protocol": "openai", "endpoint": "chat_completions"}
+                if (provider, name) == ("openai_main", "papers")
+                else fields,
+            ]
+            for provider, name, fields in expected["status"]
+        ]
 
     assert [
         [

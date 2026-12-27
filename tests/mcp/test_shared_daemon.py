@@ -1472,7 +1472,14 @@ async def _status_clients(
             "tavily": _TAVILY_STATUS,
             alias: {
                 "type": "llm",
-                "instances": {"papers": {"interface": "academic", "model": "public-model"}},
+                "instances": {
+                    "papers": {
+                        "interface": "academic",
+                        "protocol": "openai",
+                        "endpoint": "chat_completions",
+                        "model": "public-model",
+                    }
+                },
             },
         }
     )
@@ -1492,7 +1499,7 @@ async def _status_clients(
             '  provider="tavily" type=native instance="extract" interface=fetch '
             'endpoint="extract"\n'
             f'  provider="{alias}" type=llm instance="papers" interface=academic '
-            'model="public-model"\n'
+            'endpoint="chat_completions" model="public-model"\n'
             "Read-only snapshot. Restart after configuration changes. "
             "This list does not indicate health or remaining quota.\n"
         )

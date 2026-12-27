@@ -62,6 +62,12 @@ class _AcceptanceLLMClient:
         return None
 
 
+def _chat_instance(name: str, model: str) -> PublicInstance:
+    return PublicInstance(
+        name=name, interface="web", protocol="openai", endpoint="chat_completions", model=model
+    )
+
+
 class AcceptanceRuntime:
     public_providers: PublicInventory = (
         PublicProvider("keyword", "native", (PublicInstance("search", "web", endpoint="search"),)),
@@ -75,7 +81,7 @@ class AcceptanceRuntime:
         PublicProvider(
             "core", "native", (PublicInstance("search", "academic", endpoint="search"),)
         ),
-        PublicProvider("llm", "llm", (PublicInstance("web", "web", model="search-model"),)),
+        PublicProvider("llm", "llm", (_chat_instance("web", "search-model"),)),
     )
 
     def __init__(self, paths: RuntimePaths) -> None:
@@ -289,14 +295,12 @@ class FilteringAcceptanceRuntime:
             "openai_main",
             "llm",
             (
-                PublicInstance("mini", "web", model="gpt-5-mini"),
-                PublicInstance("web", "web", model="gpt-5"),
+                _chat_instance("mini", "gpt-5-mini"),
+                _chat_instance("web", "gpt-5"),
             ),
         ),
-        PublicProvider(
-            "deepseek_main", "llm", (PublicInstance("web", "web", model="deepseek-v3"),)
-        ),
-        PublicProvider("azure_main", "llm", (PublicInstance("web", "web", model="gpt-5"),)),
+        PublicProvider("deepseek_main", "llm", (_chat_instance("web", "deepseek-v3"),)),
+        PublicProvider("azure_main", "llm", (_chat_instance("web", "gpt-5"),)),
         PublicProvider("fetch", "native", (PublicInstance("fetch", "fetch", endpoint="fetch"),)),
     )
 

@@ -264,6 +264,73 @@ async def _snapshot(config: ResolvedConfig, *, enabled: int) -> PublicInventory:
     return snapshot
 
 
+async def test_inventory_roundtrip_requires_the_exact_llm_fields() -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"].update(
+        {
+            "jina": {
+                "credentials": [{"api_url": "https://reader.test"}],
+                "instances": [{"name": "read", "interface": "fetch", "endpoint": "reader"}],
+            },
+            "shared": {
+                "type": "llm",
+                "credentials": [{"api_url": "https://private.test", "api_key_env": "POST_KEY"}],
+                "instances": [
+                    {
+                        "name": "web",
+                        "interface": "web",
+                        "protocol": "openai",
+                        "endpoint": "responses",
+                        "model": "first",
+                    },
+                    {
+                        "name": "papers",
+                        "interface": "academic",
+                        "protocol": "anthropic",
+                        "endpoint": "messages",
+                        "model": "second",
+                        "extra_body": {"max_tokens": 99},
+                    },
+                ],
+            },
+            "antigravity": {"instances": [{"name": "auto", "interface": "web"}]},
+        }
+    )
+    config = resolve_config(data, builtin_definitions(), {"POST_KEY": "synthetic"})
+    snapshot = await _snapshot(config, enabled=5)
+    encoded = encode_inventory(snapshot)
+    payload = json.loads(encoded)
+    providers = payload["providers"]
+    assert list(providers) == ["jina", "shared", "antigravity"]
+    assert providers["jina"] == {
+        "type": "native",
+        "instances": {"read": {"interface": "fetch", "endpoint": "reader"}},
+    }
+    assert providers["antigravity"] == {
+        "type": "agent",
+        "instances": {"auto": {"interface": "web"}},
+    }
+    rows = providers["shared"]["instances"]
+    assert list(rows) == ["web", "papers"]
+    assert rows == {
+        "web": {
+            "interface": "web",
+            "protocol": "openai",
+            "endpoint": "responses",
+            "model": "first",
+        },
+        "papers": {
+            "interface": "academic",
+            "protocol": "anthropic",
+            "endpoint": "messages",
+            "model": "second",
+        },
+    }
+    assert parse_inventory(encoded) == snapshot
+    del rows["papers"]["protocol"]
+    assert parse_inventory(json.dumps(payload)) is None
+
+
 async def test_inventory_exposes_public_instances_in_declaration_order() -> None:
     credentials = [{"api_url": "https://private.test", "api_key_env": "KEY"}]
     data = {
@@ -385,7 +452,14 @@ async def test_inventory_exposes_public_instances_in_declaration_order() -> None
         },
         "openai_main": {
             "type": "llm",
-            "instances": {"papers": {"interface": "academic", "model": "local_model"}},
+            "instances": {
+                "papers": {
+                    "interface": "academic",
+                    "protocol": "openai",
+                    "endpoint": "chat_completions",
+                    "model": "local_model",
+                }
+            },
         },
         "antigravity": {"type": "agent", "instances": {"general": {"interface": "web"}}},
     }

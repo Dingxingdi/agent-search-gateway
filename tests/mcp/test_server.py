@@ -463,7 +463,14 @@ _PRIVATE = "synthetic-secret /synthetic/private/path"
             },
             "Case": {
                 "type": "llm",
-                "instances": {"papers": {"interface": "academic", "model": 'M\n"雪'}},
+                "instances": {
+                    "papers": {
+                        "interface": "academic",
+                        "protocol": "openai",
+                        "endpoint": "chat_completions",
+                        "model": 'M\n"雪',
+                    }
+                },
             },
             "case": {"type": "agent", "instances": {"default": {"interface": "fetch"}}},
         },

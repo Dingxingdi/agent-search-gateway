@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import replace
 
+from ...contracts.execution import LLM_PROTOCOL_PAIRS as LLM_PROTOCOL_PAIRS
 from ...contracts.execution import LLMInvocation
 from ...contracts.options import NativeOptions, OperationPolicy, OptionError, merge_request_options
 
@@ -28,7 +29,6 @@ _NATIVE_FORBIDDEN_FIELDS = {
         "agent",
     ),
 }
-LLM_PROTOCOL_PAIRS = frozenset({_CHAT_PAIR, *_NATIVE_FORBIDDEN_FIELDS})
 
 
 def llm_policy(protocol: str, endpoint: str) -> OperationPolicy:

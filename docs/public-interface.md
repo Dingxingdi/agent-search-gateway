@@ -252,7 +252,14 @@ Call `status` with `{}`. This snapshot shows nine public instances. The tenth, `
     },
     "openai_main": {
       "type": "llm",
-      "instances": {"papers": {"interface": "academic", "model": "local_model"}}
+      "instances": {
+        "papers": {
+          "interface": "academic",
+          "protocol": "openai",
+          "endpoint": "chat_completions",
+          "model": "local_model"
+        }
+      }
     },
     "antigravity": {
       "type": "agent",
