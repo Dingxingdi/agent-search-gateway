@@ -1,5 +1,6 @@
 import pytest
 
+from agent_search_gateway.config.declarations import parse_instance_tables
 from agent_search_gateway.config.references import resolve_fetch_order
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
@@ -9,6 +10,45 @@ from tests.support.instance_config import declare, fetch_order
 BASIC = InstanceKey("tavily", "basic")
 ADVANCED = InstanceKey("tavily", "advanced")
 READER = InstanceKey("jina", "reader")
+
+
+def test_explicit_fetch_rows_only_expand_enabled_fetch_instances() -> None:
+    page = {"name": "page", "interface": "fetch"}
+    pair = {"protocol": "openai", "endpoint": "responses", "model": "m"}
+    providers = {
+        "empty": {"type": "llm"},
+        "local": {
+            "type": "llm",
+            "instances": [
+                {**pair, **page},
+                {**pair, "name": "post", "interface": "processing"},
+                {**pair, **page, "name": "off", "enabled": False},
+                {**pair, **page, "name": "next"},
+            ],
+        },
+        "antigravity": {"instances": [page]},
+    }
+    order = [{"provider": "empty"}, {"provider": "antigravity", "instance": "page"}]
+    data = {"providers": providers, "fetch": {"order": order}}
+    catalog = builtin_definitions()
+    declarations = parse_instance_tables(data, catalog)
+    assert resolve_fetch_order(data, declarations, catalog) == (
+        InstanceKey("antigravity", "page"),
+        InstanceKey("local", "page"),
+        InstanceKey("local", "next"),
+    )
+
+    for name in ("off", "post", "unknown"):
+        order[1] = {"provider": "local", "instance": name}
+        with pytest.raises(ConfigFailure) as failure:
+            resolve_fetch_order(data, declarations, catalog)
+        assert "fetch.order[1].instance" in failure.value.message
+
+    order[1] = {"provider": "local"}
+    order.append({"provider": "local", "instance": "page"})
+    with pytest.raises(ConfigFailure) as failure:
+        resolve_fetch_order(data, declarations, catalog)
+    assert "fetch.order[2] overlaps fetch.order[1]" in failure.value.message
 
 
 def test_explicit_then_group_reports_both_overlapping_positions() -> None:

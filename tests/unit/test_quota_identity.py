@@ -7,6 +7,8 @@ from collections.abc import Mapping
 import httpx
 import pytest
 
+from agent_search_gateway.config.connections import bind_connections
+from agent_search_gateway.config.declarations import parse_instance_tables
 from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.providers.native.registry import builtin_definitions
@@ -50,6 +52,34 @@ def _resolve(
         },
         builtin_definitions(),
         {"KEY_A": _KEY, "KEY_B": second},
+    )
+
+
+def test_mixed_llm_pairs_share_each_members_quota() -> None:
+    row = {"protocol": "openai", "model": "m"}
+    instances = [
+        {**row, "name": "post", "interface": "processing", "endpoint": "responses"},
+        {**row, "name": "page", "interface": "fetch", "endpoint": "chat_completions"},
+    ]
+    first = {"api_key_env": "A", "api_url": _URL, "max_concurrency": 2}
+    second = {"api_key_env": "B", "api_url": "https://other.example", "max_concurrency": 2}
+    table = {"type": "llm", "instances": instances, "credentials": [first, second]}
+    data = {"providers": {"mixed": table}}
+    catalog = builtin_definitions()
+    env = {"A": _KEY, "B": _KEY}
+    declarations = parse_instance_tables(data, catalog)
+    (provider,) = bind_connections(data, declarations, catalog, env)
+    a, b = provider.credentials
+    assert a.quota_ref is b.quota_ref
+    assert a.api_key is not b.api_key
+    assert provider.instances == declarations[0].instances
+
+    second["max_concurrency"] = 3
+    with pytest.raises(ConfigFailure) as failure:
+        bind_connections(data, declarations, catalog, env)
+    assert failure.value.message == (
+        "providers.mixed.credentials[0] and "
+        "providers.mixed.credentials[1] disagree on max_concurrency"
     )
 
 

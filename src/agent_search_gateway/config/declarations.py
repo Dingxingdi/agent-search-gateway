@@ -1,7 +1,7 @@
 """Pure, ordered provider declarations, including disabled instances."""
 
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import Literal, cast
@@ -261,7 +261,7 @@ class _InstanceRow:
 def parse_instance_tables(
     data: Mapping[str, object], catalog: Mapping[str, ProviderDefinition]
 ) -> tuple[ProviderDeclaration, ...]:
-    """Index explicit instance names before binding provider-specific fields."""
+    """Validate every explicit declaration before checking activation requirements."""
     providers: list[ProviderDeclaration] = []
     tables = tuple(_provider_tables(data, catalog, explicit_instances=True))
     for name, table, kind in tables:
@@ -297,7 +297,22 @@ def parse_instance_tables(
             agent = _agent_provider(name, table, label)
             instances = tuple(_agent_instance(entry) for entry in rows)
         providers.append(ProviderDeclaration(name, instances, kind=kind, agent=agent))
+    _validate_activation(providers)
+    check_unique_resolver(providers)
     return tuple(providers)
+
+
+def check_unique_resolver(declarations: Iterable[ProviderDeclaration]) -> None:
+    resolvers = [
+        item.path
+        for provider in declarations
+        for item in provider.instances
+        if item.enabled and item.interface == "resolve"
+    ]
+    if len(resolvers) > 1:
+        raise _config_error(
+            f"{resolvers[1]} conflicts with {resolvers[0]}. Only one OA resolver may be enabled."
+        )
 
 
 def _agent_instance(row: _InstanceRow) -> ResolvedInstance:
@@ -499,10 +514,15 @@ def parse_declarations(
         else:
             declarations.append(_generated_declaration(name, table, kind))
 
+    _validate_activation(declarations)
+    return tuple(declarations)
+
+
+def _validate_activation(declarations: Iterable[ProviderDeclaration]) -> None:
     for declaration in declarations:
         for instance in declaration.instances:
-            if instance.enabled:
-                if instance.kind == "llm" and instance.model is None:
-                    raise _config_error(f"{instance.path}.model must be a non-empty string")
-                _require_defaults(instance.policy, instance.defaults, f"{instance.path}.extra_body")
-    return tuple(declarations)
+            if not instance.enabled:
+                continue
+            if instance.kind == "llm" and instance.model is None:
+                raise _config_error(f"{instance.path}.model must be a non-empty string")
+            _require_defaults(instance.policy, instance.defaults, f"{instance.path}.extra_body")

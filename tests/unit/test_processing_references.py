@@ -1,10 +1,12 @@
 import tomllib
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 
 import pytest
 
+from agent_search_gateway.config.declarations import parse_instance_tables
 from agent_search_gateway.config.loader import load_toml
+from agent_search_gateway.config.references import resolve_processing_pools
 from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
 from agent_search_gateway.contracts.instances import PUBLIC_INTERFACES, InstanceKey
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
@@ -18,6 +20,137 @@ A = InstanceKey("local", "A")
 
 def resolve(source: str) -> ResolvedConfig:
     return resolve_config(tomllib.loads(source), builtin_definitions(), ENV)
+
+
+def test_processing_reference_can_only_reach_enabled_llm_row() -> None:
+    row = {"name": "A", "interface": "processing", "protocol": "openai", "endpoint": "responses"}
+    enabled = {**row, "model": "judge"}
+    disabled = {**row, "protocol": "anthropic", "endpoint": "messages", "enabled": False}
+    ref = {"provider": "local", "instance": "A"}
+    stages = {stage: {"providers": [ref]} for stage in STAGES}
+    data = {
+        "providers": {
+            "local": {"type": "llm", "instances": [enabled]},
+            "other": {"type": "llm", "instances": [disabled]},
+        },
+        "fetch_llm": stages,
+    }
+    declarations = parse_instance_tables(data, builtin_definitions())
+    pools = resolve_processing_pools(data, declarations)
+    assert not pools.public_pool.keys
+    for stage in STAGES:
+        assert getattr(pools, stage).keys == (A,)
+
+    stages["safety"] = {"providers": [{"provider": "other", "instance": "A"}]}
+    with pytest.raises(ConfigFailure) as failure:
+        resolve_processing_pools(data, declarations)
+    assert "fetch_llm.safety.providers[0]" in failure.value.message
+
+
+def test_model_requirement_follows_duplicate_checks_across_providers() -> None:
+    row = {"name": "A", "interface": "processing", "protocol": "openai", "endpoint": "responses"}
+    page = {"name": "page", "interface": "fetch"}
+    pages = [page, page.copy()]
+    data = {
+        "providers": {
+            "local": {"type": "llm", "instances": [row]},
+            "antigravity": {"instances": pages},
+        }
+    }
+    with pytest.raises(ConfigFailure) as duplicate:
+        parse_instance_tables(data, builtin_definitions())
+    assert "providers.antigravity.instances[1] duplicates" in duplicate.value.message
+    assert "providers.antigravity.instances[0]" in duplicate.value.message
+
+    pages.pop()
+    with pytest.raises(ConfigFailure) as missing:
+        parse_instance_tables(data, builtin_definitions())
+    assert "providers.local.instances[0].model" in missing.value.message
+
+
+@pytest.mark.parametrize(
+    ("provider", "settings", "fields", "required", "value"),
+    [
+        ("linkup", {}, {"endpoint": "search", "interface": "web"}, "depth", "standard"),
+        (
+            "local",
+            {"type": "llm"},
+            {
+                "protocol": "anthropic",
+                "endpoint": "messages",
+                "interface": "processing",
+                "model": "m",
+            },
+            "max_tokens",
+            128,
+        ),
+    ],
+)
+def test_required_defaults_are_scoped_to_the_enabled_row(
+    provider: str,
+    settings: dict[str, object],
+    fields: dict[str, object],
+    required: str,
+    value: object,
+) -> None:
+    first = {**fields, "name": "complete", "extra_body": {required: value}}
+    second = {**fields, "name": "other", "enabled": False}
+    data = {"providers": {provider: {**settings, "instances": [first, second]}}}
+    catalog = builtin_definitions()
+    (declaration,) = parse_instance_tables(data, catalog)
+    assert declaration.instances[1].defaults == {}
+
+    del second["enabled"]
+    with pytest.raises(ConfigFailure) as failure:
+        parse_instance_tables(data, catalog)
+    assert f"providers.{provider}.instances[1].extra_body.{required}" in failure.value.message
+
+
+def test_only_one_explicit_resolver_can_be_active_across_providers() -> None:
+    catalog = builtin_definitions()
+    definitions = {**catalog, "other": replace(catalog["unpaywall"], name="other")}
+    row = {"name": "oa", "interface": "resolve", "endpoint": "doi"}
+    second = {**row, "enabled": False}
+    data = {
+        "providers": {
+            "unpaywall": {"instances": [row]},
+            "other": {"instances": [second]},
+        }
+    }
+    first, other = parse_instance_tables(data, definitions)
+    assert first.active and not other.active
+
+    del second["enabled"]
+    with pytest.raises(ConfigFailure) as failure:
+        parse_instance_tables(data, definitions)
+    assert "providers.unpaywall.instances[0]" in failure.value.message
+    assert "providers.other.instances[0]" in failure.value.message
+
+
+@pytest.mark.parametrize("stage", STAGES)
+def test_explicit_stage_pools_need_coverage_without_public_refs(stage: str) -> None:
+    row = {"protocol": "openai", "endpoint": "responses", "model": "m"}
+    rows = [{**row, "name": name, "interface": "processing"} for name in STAGES]
+    rows.append({**row, "name": "page", "interface": "fetch"})
+    stages = {name: {"providers": [{"provider": "local", "instance": name}]} for name in STAGES}
+    data = {
+        "providers": {"local": {"type": "llm", "instances": rows}},
+        "fetch_llm": stages,
+    }
+    declarations = parse_instance_tables(data, builtin_definitions())
+    pools = resolve_processing_pools(data, declarations)
+    assert getattr(pools, stage).keys == (InstanceKey("local", stage),)
+
+    entries = stages[stage]["providers"]
+    entries.clear()
+    with pytest.raises(ConfigFailure) as empty:
+        resolve_processing_pools(data, declarations)
+    assert f"fetch_llm.{stage}.providers" in empty.value.message
+
+    entries.append({"provider": "local", "instance": "page"})
+    with pytest.raises(ConfigFailure) as wrong:
+        resolve_processing_pools(data, declarations)
+    assert f"fetch_llm.{stage}.providers[0]" in wrong.value.message
 
 
 def test_two_processing_instances_of_one_model_are_distinct_references() -> None:
