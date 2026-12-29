@@ -208,7 +208,7 @@ def test_unified_release_matches_dblp_and_migration_notice() -> None:
     assert old.target_oid == "594865f21b39420f2d89e4dfd5f60cea80e4647b"
     assert old.target_commit == "52be7f87d1c47037a23cd87bad8f079e9e23c153"
 
-    version = "0.29.0"
+    version = "0.30.0"
     assert f"v{version}" not in history
     project = tomllib.loads((_ROOT / "pyproject.toml").read_text("utf-8"))["project"]
     assert project["version"] == version

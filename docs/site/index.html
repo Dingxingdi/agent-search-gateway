@@ -161,10 +161,10 @@
       before using a version from this page. If your installed version sorts higher,
       <a href="https://github.com/Dingxingdi/agent-search-gateway/blob/main/README.md#upgrade-or-uninstall">save your configuration and switch explicitly</a>.</p>
     <p>These docs follow the default branch and can change before a release.
-      Use the v0.29.0 example only after verified publication. For another release,
+      Use the v0.30.0 example only after verified publication. For another release,
       substitute its exact tag. Use Python 3.11 or newer on a Unix-like system with uv.
       Choose one install command. The commented alternative includes MCP dependencies.</p>
-    <pre><code>git clone --branch v0.29.0 https://github.com/Dingxingdi/agent-search-gateway.git
+    <pre><code>git clone --branch v0.30.0 https://github.com/Dingxingdi/agent-search-gateway.git
 cd agent-search-gateway
 uv tool install .
 # For MCP, replace the last command with
@@ -182,8 +182,9 @@ asg --version</code></pre>
     <section id="provider-options">
       <h2>Provider options</h2>
       <p>The Search selector below requires v0.28.0 or later. The v0.27.0 CLI rejects this syntax.
-        Use the configuration for your installed version. The v0.29.0 source examples replace
-        v0.28.0 endpoint arrays with explicit instance rows.</p>
+        Use the configuration for your installed version. Version 0.29.0 replaced v0.28.0 endpoint arrays
+        with explicit instance rows. Version 0.30.0 changes the ZenRows and Context.dev endpoints,
+        the Nimble origin and the Antigravity credential layout.</p>
       <p>Before upgrading, save the old package and configuration together.
         An omitted <code>enabled</code> now turns an instance on. Check older Agent rows
         and set <code>enabled = false</code> on every inactive row.
