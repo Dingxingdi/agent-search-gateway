@@ -48,7 +48,7 @@ _PAPER_QUERIES = (
     "BERT pre-training of deep bidirectional transformers for language understanding",
 )
 _BASE = {
-    "nimble": "https://sdk.nimbleway.com",
+    "nimble": "https://api.nimbleway.com",
     "context_dev": "https://api.context.dev",
     "valyu": "https://api.valyu.ai",
 }

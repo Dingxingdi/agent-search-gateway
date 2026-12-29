@@ -10,6 +10,7 @@ from .validation import (
     _NATIVE_INSTANCE_FIELDS,
     _config_error,
     _reject_removed_default_limit,
+    http_hostname,
 )
 
 _ALLOWED_ROOTS = {"providers", "input_limits", "fetch", "fetch_llm", "retry"}
@@ -197,6 +198,14 @@ def check_native_migration(
                 continue
             reason = f"{label}.{key} was removed. Move it to {location}."
         validation.explain(label, key, reason)
+    if definition.name == "nimble":
+        for path, member in _table_rows(table, label, "credentials"):
+            if http_hostname(member.get("api_url")) == "sdk.nimbleway.com":
+                validation.explain(
+                    path,
+                    "api_url",
+                    f"{path}.api_url must change to https://api.nimbleway.com",
+                )
     for path, row in _table_rows(table, label, "instances"):
         if definition.name == "zenrows" and row.get("endpoint") == "scrape":
             validation.explain(

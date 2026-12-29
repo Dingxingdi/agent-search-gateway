@@ -597,7 +597,7 @@ enabled = false
 # extra_body.driver = "auto"
 
 [[providers.nimble.credentials]]
-api_url = "https://sdk.nimbleway.com"
+api_url = "https://api.nimbleway.com"
 api_key_env = "NIMBLE_API_KEY"
 
 [providers.context_dev]

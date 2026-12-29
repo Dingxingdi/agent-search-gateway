@@ -305,6 +305,7 @@ async def test_missing_reference_never_constructs_client(label: str, tmp_path: P
         ("L1", "method"),
         ("L5", "remove_credential"),
         ("L1", "extract"),
+        ("L1", "legacy_host"),
         ("L1", "include_answer"),
         ("L3", "highlights"),
         ("L5", "numeric_bool"),
@@ -324,7 +325,9 @@ async def test_exact_guard_stops_unapproved_requests_before_transport(
             elif mutation == "remove_credential":
                 kwargs["headers"] = {}
             elif mutation == "extract":
-                url = "https://sdk.nimbleway.com/v2/extract"
+                url = "https://api.nimbleway.com/v2/extract"
+            elif mutation == "legacy_host":
+                url = "https://sdk.nimbleway.com/v2/search"
             elif mutation == "host":
                 url = "https://other.example.test/v1/web/scrape?private_marker=1"
             elif mutation == "extra_url":

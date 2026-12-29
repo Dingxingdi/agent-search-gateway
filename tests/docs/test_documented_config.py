@@ -2311,7 +2311,7 @@ def test_new_web_example_resolves_without_new_credentials_and_can_be_enabled(nam
 @pytest.mark.parametrize(
     ("name", "base", "key_env", "gates"),
     [
-        ("nimble", "https://sdk.nimbleway.com", "NIMBLE_API_KEY", {}),
+        ("nimble", "https://api.nimbleway.com", "NIMBLE_API_KEY", {}),
         ("context_dev", "https://api.context.dev", "CONTEXT_DEV_API_KEY", {}),
         ("valyu", "https://api.valyu.ai", "VALYU_API_KEY", {}),
         ("epochal", "https://api.epochal.com", "EPOCHAL_API_KEY", {}),

@@ -2,6 +2,9 @@
 
 import math
 from collections.abc import Mapping
+from urllib.parse import urlsplit
+
+import httpx
 
 from ..credentials.rate_limit import ResolvedRatePolicy, ResolvedRateWindow
 from ..errors import ConfigFailure, ErrorCode
@@ -58,6 +61,23 @@ def can_display_env_name(name: str) -> bool:
 
 def _config_error(message: str) -> ConfigFailure:
     return ConfigFailure(ErrorCode.CONFIG_ERROR, diagnostic_text(message))
+
+
+def http_hostname(value: object) -> str | None:
+    """Return the normalized hostname only for valid HTTP configuration URLs."""
+    if isinstance(value, str) and value and not any(c.isspace() for c in value):
+        try:
+            parsed = urlsplit(value)
+            if (
+                parsed.scheme in {"http", "https"}
+                and parsed.hostname
+                and parsed.port != 0
+                and httpx.URL(value).host
+            ):
+                return parsed.hostname
+        except (ValueError, httpx.InvalidURL):
+            pass
+    return None
 
 
 def _require_mapping(value: object, label: str) -> Mapping[str, object]:

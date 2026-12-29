@@ -58,7 +58,7 @@ _WEB = [
     ("open_websearch", False, False, None, "http://127.0.0.1:3210"),
     ("baiduqianfan", False, False, "BAIDUQIANFAN_API_KEY", "https://qianfan.baidubce.com"),
     ("langsearch", False, False, "LANGSEARCH_API_KEY", "https://api.langsearch.com"),
-    ("nimble", False, False, "NIMBLE_API_KEY", "https://sdk.nimbleway.com"),
+    ("nimble", False, False, "NIMBLE_API_KEY", "https://api.nimbleway.com"),
     ("context_dev", False, False, "CONTEXT_DEV_API_KEY", "https://api.context.dev"),
     ("valyu", False, False, "VALYU_API_KEY", "https://api.valyu.ai"),
     ("apify", False, False, "APIFY_API_TOKEN", "https://web-search.apify.actor"),

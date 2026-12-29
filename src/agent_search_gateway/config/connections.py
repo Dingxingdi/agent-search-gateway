@@ -5,9 +5,6 @@ from dataclasses import dataclass, field, replace
 from inspect import Signature, signature
 from types import MappingProxyType
 from typing import cast
-from urllib.parse import urlsplit
-
-import httpx
 
 from ..contracts.instances import EndpointBinding, ProviderDefinition, Requirement
 from ..contracts.options import OptionError, prepare_options
@@ -27,6 +24,7 @@ from .validation import (
     _required_string,
     _unsupported_key,
     can_display_env_name,
+    http_hostname,
 )
 
 
@@ -92,18 +90,8 @@ def _query_fields(value: object, path: str, validation: Validation) -> tuple[str
 
 
 def _validate_http_url(value: object, label: str) -> str:
-    if isinstance(value, str) and value and not any(c.isspace() for c in value):
-        try:
-            parsed = urlsplit(value)
-            if (
-                parsed.scheme in {"http", "https"}
-                and parsed.hostname
-                and parsed.port != 0
-                and httpx.URL(value).host
-            ):
-                return value
-        except (ValueError, httpx.InvalidURL):
-            pass
+    if isinstance(value, str) and http_hostname(value):
+        return value
     raise _config_error(f"{label} must be a non-empty HTTP(S) URL")
 
 

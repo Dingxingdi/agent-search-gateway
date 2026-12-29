@@ -24,6 +24,84 @@ from tests.support.instance_config import (
 )
 
 
+def test_nimble_legacy_host_is_matched_as_a_hostname() -> None:
+    catalog = builtin_definitions()
+    env = runtime_environment()
+    row = {"name": "search", "interface": "web", "endpoint": "search", "enabled": False}
+    legacy = {"api_url": "https://SDK.NIMBLEWAY.COM:443/p"}
+    data = runtime_config(
+        {
+            "nimble": {
+                "instances": [row],
+                "credentials": [{"api_url": "https://gateway.test"}, legacy],
+            }
+        }
+    )
+    result = collect_config(data, catalog, env)
+    assert result.config is None
+    [issue] = result.issues
+    assert issue.path == "providers.nimble.credentials[1].api_url"
+    assert "https://api.nimbleway.com" in issue.message
+    assert ":443" not in issue.message and "/p" not in issue.message
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_config(data, catalog, env)
+    assert caught.value.message == issue.message
+
+    legacy["api_url"] = "https://sdk.nimbleway.com:8443/private?private_token=1"
+    data["retry"] = {"max_attempts": 0}
+    migration, retry = collect_config(data, catalog, env).issues
+    assert migration == issue and retry.path == "retry.max_attempts"
+
+
+@pytest.mark.parametrize(
+    ("provider", "base"),
+    [
+        ("nimble", "https://sdk.nimbleway.com.test"),
+        ("nimble", "https://other.sdk.nimbleway.com"),
+        ("nimble", "https://gateway.test/sdk.nimbleway.com"),
+        ("nimble", "https://gateway.test/?target=sdk.nimbleway.com"),
+        ("nimble", "https://gateway.test:8443/prefix/"),
+        ("tavily", "https://sdk.nimbleway.com"),
+    ],
+)
+def test_nimble_migration_leaves_other_bases_unchanged(provider: str, base: str) -> None:
+    data = runtime_config(
+        {
+            provider: {
+                "instances": [{"name": "search", "interface": "web", "endpoint": "search"}],
+                "credentials": [{"api_url": base, "api_key_env": "ENV_A"}],
+            }
+        }
+    )
+    config = resolve_config(data, builtin_definitions(), runtime_environment())
+    [member] = next(p for p in config.providers if p.name == provider).credentials
+    assert member.options["api_url"] == base
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        "https://sdk.nimbleway.com:invalid",
+        "https://sdk.nimbleway.com:65536",
+        "https://sdk.nimbleway.com:0",
+        "https://[sdk.nimbleway.com",
+        "ftp://sdk.nimbleway.com",
+    ],
+)
+def test_invalid_nimble_url_gets_only_the_normal_url_error(base: str) -> None:
+    data = runtime_config(
+        {
+            "nimble": {
+                "instances": [{"name": "web", "interface": "web", "endpoint": "search"}],
+                "credentials": [{"api_url": base, "api_key_env": "ENV_A"}],
+            }
+        }
+    )
+    [issue] = collect_config(data, builtin_definitions(), runtime_environment()).issues
+    assert issue.path == "providers.nimble.credentials[0].api_url"
+    assert issue.message == f"{issue.path} must be a non-empty HTTP(S) URL"
+
+
 async def test_context_search_reports_both_removed_fields_on_one_disabled_row(
     tmp_path: Path,
 ) -> None:
