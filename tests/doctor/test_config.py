@@ -19,6 +19,7 @@ from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.doctor._support import environment_name, write_instance_config
+from tests.support.agent_cli import fake_agent_path
 from tests.support.provider_option_cases import MIGRATIONS, MigrationCase
 from tests.support.template_config import stub_environment
 
@@ -33,6 +34,7 @@ async def test_doctor_matches_explicit_rows_without_rewriting_config(
     before = sha256(source).digest()
     raw = load_toml(paths.config_file)
     env = stub_environment(raw)
+    env["PATH"] = fake_agent_path(tmp_path)
     del env["UNPAYWALL_CONTACT_EMAIL"]
     forbidden = AsyncMock(side_effect=AssertionError("unexpected probe or runtime construction"))
     monkeypatch.setattr(httpx.AsyncClient, "send", forbidden)
@@ -154,7 +156,7 @@ async def test_doctor_rejects_mixed_search_defaults_before_runtime(
             f'[[search_{kind}.providers]]\nprovider = "primary"\nmodel = "private-marker"\n'
         )
     original = paths.config_file.read_bytes()
-    environ = {environment_name(): "fixture"}
+    environ = {environment_name(): "fixture", "PATH": fake_agent_path(tmp_path)}
     build = AsyncMock(side_effect=AssertionError("unexpected runtime construction"))
     monkeypatch.setattr("agent_search_gateway.daemon.server.Runtime.build", build)
 
@@ -231,7 +233,7 @@ async def test_incomplete_defaults_prevent_startup(
     original = paths.config_file.read_bytes()
     build = AsyncMock(side_effect=AssertionError("unexpected provider construction"))
     monkeypatch.setattr("agent_search_gateway.daemon.server.Runtime.build", build)
-    environ = {environment_name(): "fixture"}
+    environ = {environment_name(): "fixture", "PATH": fake_agent_path(tmp_path)}
     daemon = ForegroundDaemon(paths, environ=environ)
     with pytest.raises(ConfigFailure) as caught:
         await daemon.start()

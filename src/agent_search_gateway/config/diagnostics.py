@@ -1,7 +1,7 @@
 """Safe configuration diagnostics shared by startup and doctor."""
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, ParamSpec, TypeVar
 
 from ..errors import ConfigFailure, ErrorCode
@@ -13,6 +13,19 @@ _T = TypeVar("_T")
 def diagnostic_text(text: str) -> str:
     """Keep printable names intact and escape controls only at the display boundary."""
     return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in text)
+
+
+@dataclass(frozen=True, slots=True)
+class AgentCommandTarget:
+    """A validated entry, even if another field prevented binding its credential."""
+
+    provider: str
+    index: int
+    command: str = field(repr=False)
+
+    @property
+    def path(self) -> str:
+        return f"providers.{self.provider}.credentials[{self.index}].command"
 
 
 @dataclass(frozen=True, slots=True)

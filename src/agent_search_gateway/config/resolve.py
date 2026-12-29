@@ -5,9 +5,9 @@ from dataclasses import dataclass
 
 from ..contracts.instances import InstanceKey, ProviderDefinition
 from ..credentials.retry import RetryPolicy
-from .connections import ResolvedProvider, validate_connections
+from .connections import AgentCredential, ResolvedProvider, validate_connections
 from .declarations import check_migrations, validate_provider_tables, validate_public_capability
-from .diagnostics import ConfigIssue, Validation
+from .diagnostics import AgentCommandTarget, ConfigIssue, Validation
 from .loader import ResolvedInputLimits, validate_globals
 from .references import ResolvedFetchLLM, validate_fetch_order, validate_processing_pools
 
@@ -26,6 +26,22 @@ class DependencyTargets:
     """Locally checkable dependencies from validated portions of the configuration."""
 
     http_modes: tuple[bool, ...] = ()  # Distinct use_proxy values in declaration order.
+    commands: tuple[AgentCommandTarget, ...] = ()
+
+    @classmethod
+    def from_config(cls, config: ResolvedConfig) -> "DependencyTargets":
+        modes: dict[bool, None] = {}
+        commands = []
+        for provider in config.providers:
+            if not provider.active:
+                continue
+            if provider.kind != "agent":
+                modes[provider.use_proxy] = None
+                continue
+            for index, member in enumerate(provider.credentials):
+                assert isinstance(member, AgentCredential)
+                commands.append(AgentCommandTarget(provider.name, index, member.command))
+        return cls(tuple(modes), tuple(commands))
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,7 +84,7 @@ def _validate(
     pools = validate_processing_pools(data, facts, validation)
     if not facts.providers_readable:
         return ValidationResult(validation.issues, None)
-    providers, modes = validate_connections(
+    providers, modes, commands = validate_connections(
         data,
         facts.providers,
         catalog,
@@ -76,7 +92,7 @@ def _validate(
         validation,
         enabled_providers=facts.enabled_providers,
     )
-    targets = DependencyTargets(http_modes=modes)
+    targets = DependencyTargets(http_modes=modes, commands=commands)
     if validation.issues:
         return ValidationResult(validation.issues, None, targets)
     assert retry is not None and limits is not None

@@ -14,8 +14,9 @@ from typing import Protocol
 
 from ..concurrency import join_cleanup
 from ..config.connections import ResolvedCredential
+from ..config.diagnostics import Validation
 from ..config.loader import load_toml
-from ..config.resolve import resolve_config
+from ..config.resolve import DependencyTargets, resolve_config
 from ..contracts.inventory import PublicInventory, encode_inventory
 from ..contracts.requests import (
     Request,
@@ -35,6 +36,7 @@ from ..observability.request_ids import (
 )
 from ..providers.native.registry import builtin_definitions
 from ..runtime.assembly import Runtime
+from ..runtime.preflight import prepare_local, startup_cwd
 from ..runtime.privacy import OptionPrivacy
 from ..storage.paths import RuntimePaths
 from .protocol import NDJSONDecoder, encode_daemon_response
@@ -259,7 +261,13 @@ class ForegroundDaemon:
                     for secret in (credential.api_key, credential.contact_email)
                     if secret is not None
                 )
-            return await Runtime.build(config, self.paths)
+            prepared = await prepare_local(
+                DependencyTargets.from_config(config),
+                self._environ,
+                startup_cwd(),
+                Validation("first"),
+            )
+            return await Runtime.build(config, self.paths, prepared=prepared)
         except ConfigFailure:
             raise
         except Exception as exc:

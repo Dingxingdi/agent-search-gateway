@@ -11,6 +11,7 @@ from agent_search_gateway.doctor import DoctorStatus, run_doctor
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.storage.paths import RuntimePaths
+from tests.support.agent_cli import fake_agent_path
 from tests.support.instance_config import EXAMPLE_ENV, EXAMPLE_TOML
 
 
@@ -18,17 +19,18 @@ async def _failures(tmp_path: Path, source: str) -> list[str]:
     paths = RuntimePaths.from_home(tmp_path)
     paths.config_file.parent.mkdir(parents=True, exist_ok=True)
     paths.config_file.write_text(source)
-    report = await run_doctor(paths, environ=EXAMPLE_ENV)
+    env = {**EXAMPLE_ENV, "PATH": fake_agent_path(tmp_path)}
+    report = await run_doctor(paths, environ=env)
     assert report.exit_code == 1
     failures = [
         check.message.removeprefix("configuration invalid: ")
         for check in report.checks
         if check.status is DoctorStatus.FAIL
     ]
-    result = collect_config(tomllib.loads(source), builtin_definitions(), EXAMPLE_ENV)
+    result = collect_config(tomllib.loads(source), builtin_definitions(), env)
     assert result.config is None
     assert [issue.message for issue in result.issues] == failures
-    daemon = ForegroundDaemon(paths, environ=EXAMPLE_ENV)
+    daemon = ForegroundDaemon(paths, environ=env)
     with pytest.raises(ConfigFailure) as failure:
         await daemon.start()
     assert failure.value.code is ErrorCode.CONFIG_ERROR

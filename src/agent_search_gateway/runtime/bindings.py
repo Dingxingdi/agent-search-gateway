@@ -21,6 +21,7 @@ from ..fetch.processing import ProcessingCandidate, ProcessingPool, ProcessingSc
 from ..providers.agent.runner import AntigravityRunner
 from ..providers.llm.pooled import PooledLLMClient
 from ..providers.native.pooled import PooledAcademicProvider, PooledOAResolver, PooledWebProvider
+from .preflight import PreparedDependencies
 from .resources import (
     HttpClientFactory,
     HTTPPoolBuilder,
@@ -160,7 +161,10 @@ def _bind_instance(shared: ProviderResources, item: ResolvedInstance) -> BoundIn
 
 
 async def build_bindings(
-    config: ResolvedConfig, *, http_client_factory: HttpClientFactory = httpx.AsyncClient
+    config: ResolvedConfig,
+    *,
+    prepared: PreparedDependencies | None = None,
+    http_client_factory: HttpClientFactory = httpx.AsyncClient,
 ) -> RuntimeBindings:
     """Own all transport state for one assembly, including a fresh quota index."""
     resources = RuntimeResources()
@@ -172,7 +176,7 @@ async def build_bindings(
         directory: dict[InstanceKey, BoundInstance] = {}
         resolver = None
         for provider in active:
-            shared = await ProviderResources.build(provider, builder, config.input_limits)
+            shared = await ProviderResources.build(provider, builder, config.input_limits, prepared)
             for item in provider.instances:
                 if not item.enabled:
                     continue

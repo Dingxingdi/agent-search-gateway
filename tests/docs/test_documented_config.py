@@ -37,6 +37,7 @@ from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime.assembly import Runtime as InstanceRuntime
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
+from tests.support.agent_cli import fake_agent_path
 from tests.support.alphaxiv import AlphaXivRecorder
 from tests.support.endpoint_cases import BINDING_KEYS, ENDPOINT_CASES, CaseKey
 from tests.support.provider_default_cases import V9_FIELDS
@@ -536,7 +537,9 @@ async def test_example_config_resolves_each_credential_with_stub_secrets(
     monkeypatch.setattr(
         httpx, "AsyncClient", partial(httpx.AsyncClient, transport=httpx.MockTransport(health))
     )
-    report = await run_doctor(paths, environ=_stub_environment(load_toml(paths.config_file)))
+    env = _stub_environment(load_toml(paths.config_file))
+    env["PATH"] = fake_agent_path(tmp_path)
+    report = await run_doctor(paths, environ=env)
     assert report.exit_code == 0
     assert len(observed) == int(enable_templates)
     assert all(request.url.path == "/health" for request in observed)
@@ -676,7 +679,8 @@ async def test_migration_warns_before_restart_and_preserves_processing_keys(tmp_
     assert migrated["fetch_llm"] == legacy["fetch_llm"]
     assert migrated["fetch"] == legacy["fetch"]
     paths.config_file.write_bytes((fixtures / "unified.toml").read_bytes())
-    assert (await run_doctor(paths, environ=EXAMPLE_ENV)).exit_code == 0
+    env = {**EXAMPLE_ENV, "PATH": fake_agent_path(tmp_path)}
+    assert (await run_doctor(paths, environ=env)).exit_code == 0
 
 
 async def test_mixed_protocol_migration_example(tmp_path: Path) -> None:
@@ -2664,6 +2668,7 @@ async def test_documented_youcom_mcp_example_builds_without_credentials(
     else:
         environment.pop("YDC_API_KEY", None)
     resolved = resolve_instances(data, builtin_definitions(), environment)
+    environment["PATH"] = fake_agent_path(tmp_path)
     assert (await run_doctor(paths, environ=environment)).exit_code == 0
     configured = _configured(resolved, "youcom")
     assert configured.name == "youcom"

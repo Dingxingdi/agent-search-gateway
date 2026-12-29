@@ -21,6 +21,12 @@ def write_fake_cli(directory: Path, body: str, *, name: str = "agy") -> Path:
     return target
 
 
+def fake_agent_path(home: Path) -> str:
+    """Supply only a test-owned default entry to configuration and startup checks."""
+    command = write_fake_cli(home / "bin", 'raise AssertionError("unexpected Agent launch")')
+    return str(command.parent)
+
+
 async def wait_for_json(path: Path) -> dict[str, object]:
     last_error: FileNotFoundError | json.JSONDecodeError | None = None
     try:

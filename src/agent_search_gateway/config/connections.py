@@ -15,7 +15,7 @@ from ..errors import ConfigFailure
 from ..observability import SecretValue
 from ..providers.agent.options import is_safe_agent_command
 from .declarations import ProviderDeclaration, ResolvedInstance, _config_policy
-from .diagnostics import ConfigIssue, Validation
+from .diagnostics import AgentCommandTarget, ConfigIssue, Validation
 from .validation import (
     _AGENT_FIELDS,
     _LIMIT_FIELDS,
@@ -440,10 +440,10 @@ def _bind_instance(
 
 def _agent_member(
     member: Mapping[str, object], path: str, validation: Validation
-) -> AgentCredential | None:
+) -> tuple[str | None, AgentCredential | None]:
     before = validation.issue_count
     limits = CredentialLimits()
-    command = "agy"
+    command: str | None = "agy"
     timeout: float | None = 300.0
     pass_env: tuple[str, ...] = ()
     for position, (key, value) in enumerate(member.items()):
@@ -454,6 +454,7 @@ def _agent_member(
             if is_safe_agent_command(value):
                 command = value
             else:
+                command = None
                 reason = f"{label} must be one executable name or path without flags"
                 validation.add(ConfigIssue(label, "command", reason))
         elif key == "timeout_seconds":
@@ -468,15 +469,17 @@ def _agent_member(
                 validation.add(ConfigIssue(label, "pass_env", reason))
         else:
             _unsupported_key(member, key, path, position, validation, credential=True)
-    if validation.issue_count != before or path in validation.explained or timeout is None:
-        return None
-    return AgentCredential(command, timeout, pass_env, limits.capacity, limits.policy)
+    if validation.issue_count != before or path in validation.explained:
+        return command, None
+    assert timeout is not None and command is not None
+    return command, AgentCredential(command, timeout, pass_env, limits.capacity, limits.policy)
 
 
 def _bind_agent(
     declaration: ProviderDeclaration,
     table: Mapping[str, object],
     validation: Validation,
+    commands: list[AgentCommandTarget],
     *,
     active: bool,
 ) -> ResolvedProvider | None:
@@ -495,7 +498,9 @@ def _bind_agent(
         member_path = f"{path}[{index}]"
         member = validation.check(member_path, "table", _require_mapping, raw, member_path)
         if member is not None:
-            credential = _agent_member(member, member_path, validation)
+            command, credential = _agent_member(member, member_path, validation)
+            if active and command is not None:
+                commands.append(AgentCommandTarget(declaration.name, index, command))
             if credential is not None:
                 members.append(credential)
     if validation.issue_count != before or strategy is None:
@@ -517,11 +522,12 @@ def _bind_provider(
     quotas: QuotaIndex,
     validation: Validation,
     modes: dict[bool, None],
+    commands: list[AgentCommandTarget],
     *,
     active: bool,
 ) -> ResolvedProvider | None:
     if declaration.kind == "agent":
-        return _bind_agent(declaration, table, validation, active=active)
+        return _bind_agent(declaration, table, validation, commands, active=active)
     before = validation.issue_count
     use_proxy, strategy, options = _provider_settings(
         declaration.name, table, definition, validation
@@ -556,10 +562,11 @@ def validate_connections(
     validation: Validation,
     *,
     enabled_providers: set[str] | None = None,
-) -> tuple[tuple[ResolvedProvider, ...], tuple[bool, ...]]:
+) -> tuple[tuple[ResolvedProvider, ...], tuple[bool, ...], tuple[AgentCommandTarget, ...]]:
     """Bind a single snapshot. No adapters or network clients are constructed."""
     providers = _require_mapping(data.get("providers", {}), "providers")
     modes: dict[bool, None] = {}
+    commands: list[AgentCommandTarget] = []
     resolved = []
     with QuotaIndex() as quotas:
         for declaration in declarations:
@@ -571,6 +578,7 @@ def validate_connections(
                 quotas,
                 validation,
                 modes,
+                commands,
                 active=(
                     declaration.name in enabled_providers
                     if enabled_providers is not None
@@ -579,7 +587,7 @@ def validate_connections(
             )
             if provider is not None:
                 resolved.append(provider)
-    return tuple(resolved) if not validation.issues else (), tuple(modes)
+    return tuple(resolved) if not validation.issues else (), tuple(modes), tuple(commands)
 
 
 def bind_connections(
@@ -588,5 +596,7 @@ def bind_connections(
     catalog: Mapping[str, ProviderDefinition],
     environ: Mapping[str, str],
 ) -> tuple[ResolvedProvider, ...]:
-    providers, _ = validate_connections(data, declarations, catalog, environ, Validation("first"))
+    providers, _, _ = validate_connections(
+        data, declarations, catalog, environ, Validation("first")
+    )
     return providers

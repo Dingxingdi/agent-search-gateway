@@ -8,6 +8,7 @@ from agent_search_gateway.doctor import checks as doctor
 from agent_search_gateway.doctor.checks import run_doctor
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.doctor._support import environment_name, write_instance_config
+from tests.support.agent_cli import fake_agent_path
 
 
 async def test_doctor_reports_configured_and_unlimited_credential_limits(
@@ -70,7 +71,8 @@ async def test_doctor_bounds_oversized_credential_counts(
             f"rate_limits = [{{ requests = {requests}, period_seconds = 2 }}]\n"
         )
 
-    report = await run_doctor(paths, environ={environment_name(): "present"})
+    env = {environment_name(): "present", "PATH": fake_agent_path(tmp_path)}
+    report = await run_doctor(paths, environ=env)
 
     assert report.exit_code == 0
     shown_capacity = "<too large to display>" if field == "max_concurrency" else "2"

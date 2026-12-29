@@ -32,6 +32,7 @@ from ..providers.llm.gemini_interactions import GeminiInteractionsClient
 from ..providers.llm.openai_chat import OpenAIChatCompletionsClient
 from ..providers.llm.openai_responses import OpenAIResponsesClient
 from ..providers.llm.pooled import PooledLLMClient
+from .preflight import PreparedDependencies
 
 HttpClientFactory = Callable[..., httpx.AsyncClient]
 
@@ -130,16 +131,22 @@ def build_agent(
     provider: ResolvedProvider,
     retry: RetryPolicy,
     prompt_max_bytes: int,
+    prepared: PreparedDependencies | None = None,
 ) -> AntigravityRunner:
     if provider.kind != "agent" or provider.name != ANTIGRAVITY:
         raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Unsupported Agent harness")
     members: list[CredentialMember[AgentLaunch]] = []
-    for credential in provider.credentials:
+    for index, credential in enumerate(provider.credentials):
         if not isinstance(credential, AgentCredential):
             raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Invalid Agent credential")
-        command = credential.command
+        if prepared is not None:
+            command = prepared.commands[provider.name, index]
+        else:
+            command = credential.command
+            if "/" in command:
+                command = os.path.abspath(command)
         launch = AgentLaunch(
-            command=os.path.abspath(command) if "/" in command else command,
+            command=command,
             timeout_seconds=credential.timeout_seconds,
             pass_env=credential.pass_env,
             rate=make_rate_gate(credential.rate_policy),
@@ -349,12 +356,16 @@ class ProviderResources:
 
     @classmethod
     async def build(
-        cls, provider: ResolvedProvider, builder: HTTPPoolBuilder, limits: ResolvedInputLimits
+        cls,
+        provider: ResolvedProvider,
+        builder: HTTPPoolBuilder,
+        limits: ResolvedInputLimits,
+        prepared: PreparedDependencies | None = None,
     ) -> "ProviderResources":
         if provider.kind == "llm":
             return cls(await builder.build_llm(provider, limits.llm_request_body_bytes))
         if provider.kind == "agent":
-            return cls(build_agent(provider, builder.retry, limits.agent_prompt_bytes))
+            return cls(build_agent(provider, builder.retry, limits.agent_prompt_bytes, prepared))
 
         bindings: dict[AdapterKey, EndpointBinding] = {}
         for item in provider.instances:

@@ -32,12 +32,14 @@ from agent_search_gateway.observability import SecretValue, configure_debug_logg
 from agent_search_gateway.providers.native.pooled import PooledWebProvider
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.runtime.preflight import PreparedDependencies
 from agent_search_gateway.runtime.privacy import OptionPrivacy
 from agent_search_gateway.search.selection import SelectionIndex
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.runtime.test_academic_runtime_assembly import build_oa_runtime
 from tests.runtime.test_provider_options import _config
+from tests.support.agent_cli import fake_agent_path
 
 
 class _Search:
@@ -156,15 +158,22 @@ async def test_default_runtime_registers_resolved_secrets_before_runtime_build(
     ) -> ResolvedCredential:
         return ResolvedCredential({}, api_key=key, contact_email=email)
 
+    def http_provider(*credentials: ResolvedCredential) -> SimpleNamespace:
+        return SimpleNamespace(active=True, kind="native", use_proxy=True, credentials=credentials)
+
+    command_path = fake_agent_path(tmp_path)
     config = SimpleNamespace(
         providers=(
-            SimpleNamespace(active=True, credentials=(member(), member(first_secret), member())),
-            SimpleNamespace(active=True, credentials=(AgentCredential(), AgentCredential())),
-            SimpleNamespace(active=True, credentials=(member(), member(second_secret))),
-            SimpleNamespace(active=True, credentials=(member(), member(third_secret))),
+            http_provider(member(), member(first_secret), member()),
             SimpleNamespace(
-                active=True, credentials=(member(), member(), member(email=fourth_secret))
+                active=True,
+                kind="agent",
+                name="antigravity",
+                credentials=(AgentCredential(), AgentCredential()),
             ),
+            http_provider(member(), member(second_secret)),
+            http_provider(member(), member(third_secret)),
+            http_provider(member(), member(), member(email=fourth_secret)),
         ),
     )
     registry = object()
@@ -186,8 +195,13 @@ async def test_default_runtime_registers_resolved_secrets_before_runtime_build(
     async def fake_build(
         config_value: object,
         runtime_paths: RuntimePaths,
+        *,
+        prepared: PreparedDependencies,
     ) -> _Runtime:
         assert config_value is config and runtime_paths is paths
+        assert prepared.commands == {
+            ("antigravity", index): str(Path(command_path) / "agy") for index in (0, 1)
+        }
         log_event(
             logging.getLogger("agent_search_gateway.runtime"),
             logging.DEBUG,
@@ -201,7 +215,9 @@ async def test_default_runtime_registers_resolved_secrets_before_runtime_build(
 
     monkeypatch.setattr(Runtime, "build", staticmethod(fake_build))
     session = configure_debug_logging(paths.debug_log_file, stderr=StringIO())
-    daemon = ForegroundDaemon(paths, debug=True, logging_session=session, environ={})
+    daemon = ForegroundDaemon(
+        paths, debug=True, logging_session=session, environ={"PATH": command_path}
+    )
     try:
         async with asyncio.timeout(5), asyncio.TaskGroup() as group:
             group.create_task(daemon.start())

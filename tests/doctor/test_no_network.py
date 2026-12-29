@@ -104,8 +104,10 @@ async def test_doctor_agent_default_model_and_missing_command_stay_local(
     monkeypatch.setattr(asyncio, "create_subprocess_shell", forbidden)
     monkeypatch.setattr(subprocess, "Popen", forbidden)
     report = await run_doctor(paths, environ={environment_name(): "[REDACTED_SECRET]"})
-    assert report.exit_code == 0
+    assert report.exit_code == 1
     assert report.checks[0].message == "configuration valid"
+    assert any("providers.antigravity.credentials[0].command" in c.message for c in report.checks)
+    assert "/missing/agy" not in repr(report)
     assert not paths.socket_file.exists() and not paths.results_dir.exists()
 
 

@@ -5,11 +5,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..config.connections import AgentCredential, ResolvedCredential
+from ..config.diagnostics import Validation
 from ..config.loader import load_toml
-from ..config.resolve import collect_config
+from ..config.resolve import DependencyTargets, collect_config
 from ..config.validation import can_display_env_name, diagnostic_text
 from ..errors import ConfigFailure
 from ..providers.native.registry import builtin_definitions
+from ..runtime.preflight import prepare_local, startup_cwd
 from ..storage.paths import RuntimePaths
 from .filesystem import DirectoryProbe, probe_directory_writable
 from .health import _probe_open_websearch_health
@@ -20,6 +22,7 @@ from .report import DoctorCheck, DoctorReport, DoctorStatus
 class _DoctorConfiguration:
     checks: tuple[DoctorCheck, ...]
     open_websearch: tuple[ResolvedCredential, ...] = ()
+    targets: DependencyTargets = DependencyTargets()
 
 
 async def run_doctor(
@@ -30,6 +33,9 @@ async def run_doctor(
 ) -> DoctorReport:
     config = _configuration_checks(paths.config_file, environ)
     checks = list(config.checks)
+    validation = Validation("collect")
+    await prepare_local(config.targets, environ, startup_cwd(), validation)
+    checks.extend(DoctorCheck(DoctorStatus.FAIL, issue.message) for issue in validation.issues)
     for directory in (paths.socket_file.parent, paths.results_dir, paths.logs_dir):
         checks.append(directory_probe(directory))
     for index, credential in enumerate(config.open_websearch):
@@ -76,7 +82,8 @@ def _configuration_checks(config_file: Path, environ: Mapping[str, str]) -> _Doc
             tuple(
                 DoctorCheck(DoctorStatus.FAIL, f"configuration invalid: {issue.message}")
                 for issue in result.issues
-            )
+            ),
+            targets=result.targets,
         )
 
     checks = [DoctorCheck(DoctorStatus.OK, "configuration valid")]
@@ -120,4 +127,4 @@ def _configuration_checks(config_file: Path, environ: Mapping[str, str]) -> _Doc
         DoctorCheck(DoctorStatus.OK, f"environment variable {name} is set")
         for name in sorted(env_names)
     )
-    return _DoctorConfiguration(tuple(checks), open_websearch)
+    return _DoctorConfiguration(tuple(checks), open_websearch, result.targets)
