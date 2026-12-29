@@ -38,6 +38,8 @@ async def run_doctor(
     checks.extend(DoctorCheck(DoctorStatus.FAIL, issue.message) for issue in validation.issues)
     for directory in (paths.socket_file.parent, paths.results_dir, paths.logs_dir):
         checks.append(directory_probe(directory))
+    if validation.issues:
+        return DoctorReport(tuple(checks))
     for index, credential in enumerate(config.open_websearch):
         api_url = credential.options.get("api_url", "http://127.0.0.1:3210")
         health = await _probe_open_websearch_health(api_url)

@@ -141,9 +141,7 @@ def test_doctor_directory_probe_cleanup_failure_is_reported(
 
         assert check.status is DoctorStatus.FAIL
         prefix = f"directory probe cleanup failed: {directory}: "
-        assert check.message.startswith(prefix + "synthetic cleanup failure ")
-        assert "\n" not in check.message and "\t" not in check.message
-        assert len(check.message.removeprefix(prefix)) <= 300
+        assert check.message == prefix + "permission denied"
         (probe,) = owned_probes
         assert probe.read_bytes() == b"probe"
     finally:
@@ -168,6 +166,7 @@ def test_probe_leaves_replaced_entry_intact(
         guard.setattr(os, "write", replace_probe)
         check = probe_directory_writable(tmp_path)
     assert check.status is DoctorStatus.FAIL
+    assert "probe file was replaced" in check.message
     (preserved,) = tmp_path.iterdir()
     assert preserved.read_bytes() == b"foreign file"
 
@@ -179,4 +178,52 @@ def test_probe_detects_failed_readback_and_cleans_up(
         guard.setattr(os, "read", lambda fd, size: b"")
         check = probe_directory_writable(tmp_path)
     assert check.status is DoctorStatus.FAIL
+    assert "readback failed" in check.message
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_probe_keeps_existing_file_on_name_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    existing = tmp_path / ".agent-search-gateway-doctor-collision"
+    existing.write_bytes(b"foreign file")
+    monkeypatch.setattr(
+        "agent_search_gateway.doctor.filesystem.secrets.token_hex", lambda n: "collision"
+    )
+
+    check = probe_directory_writable(tmp_path / "missing" / "nested")
+
+    assert check.status is DoctorStatus.FAIL
+    assert "creation failed" in check.message and "EEXIST" in check.message
+    assert list(tmp_path.iterdir()) == [existing]
+    assert existing.read_bytes() == b"foreign file"
+
+
+@pytest.mark.parametrize("operation", ["write", "read"])
+def test_probe_reports_safe_operation_failures_and_cleans_up(
+    tmp_path: Path, operation: str
+) -> None:
+    with patch.object(os, operation, side_effect=OSError("private-reason")):
+        check = probe_directory_writable(tmp_path)
+    stage = "write" if operation == "write" else "readback"
+    assert check == DoctorCheck(
+        DoctorStatus.FAIL, f"directory probe {stage} failed: {tmp_path}: OS error"
+    )
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_probe_detects_short_write_and_cleans_up(tmp_path: Path) -> None:
+    with patch.object(os, "write", return_value=1):
+        check = probe_directory_writable(tmp_path)
+    assert check.status is DoctorStatus.FAIL
+    assert "write failed" in check.message
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_probe_handles_failure_inspecting_directory_type(tmp_path: Path) -> None:
+    with patch.object(Path, "is_dir", side_effect=PermissionError("private-reason")):
+        check = probe_directory_writable(tmp_path)
+    assert check == DoctorCheck(
+        DoctorStatus.FAIL, f"unable to inspect directory path: {tmp_path}: permission denied"
+    )
     assert list(tmp_path.iterdir()) == []

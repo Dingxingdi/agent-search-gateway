@@ -12,7 +12,13 @@ import httpx
 import pytest
 
 from agent_search_gateway.config import load_toml
-from agent_search_gateway.doctor import DoctorCheck, DoctorStatus, health, render_doctor
+from agent_search_gateway.doctor import (
+    DoctorCheck,
+    DoctorStatus,
+    health,
+    probe_directory_writable,
+    render_doctor,
+)
 from agent_search_gateway.doctor import checks as doctor
 from agent_search_gateway.doctor.health import _probe_open_websearch_health
 from agent_search_gateway.storage.paths import RuntimePaths
@@ -32,6 +38,91 @@ def _record_clients(
 
     monkeypatch.setattr(httpx, "AsyncClient", create_client)
     return clients
+
+
+async def test_invalid_shared_preflight_skips_health_but_checks_each_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    write_instance_config(paths.config_file)
+    with paths.config_file.open("a") as config:
+        config.write(
+            """
+[providers.open_websearch]
+credentials = [{}, {api_url = "https://second.test/base"}]
+[[providers.open_websearch.instances]]
+name = "first"
+interface = "web"
+endpoint = "search"
+enabled = true
+[[providers.open_websearch.instances]]
+name = "second"
+interface = "web"
+endpoint = "search"
+enabled = true
+[[providers.antigravity.credentials]]
+command = "agy"
+[[providers.antigravity.instances]]
+name = "web"
+interface = "web"
+enabled = true
+"""
+        )
+    env = {environment_name(): "present", "PATH": str(tmp_path)}
+    requests: list[tuple[str, str]] = []
+    inspected: list[Path] = []
+    directories = [paths.socket_file.parent, paths.results_dir, paths.logs_dir]
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert not {"authorization", "proxy-authorization", "cookie"}.intersection(request.headers)
+        assert request.content == b""
+        requests.append((request.method, str(request.url)))
+        if request.url.host == "127.0.0.1":
+            return httpx.Response(503, text="private-response")
+        return httpx.Response(200, json={"status": "ok", "data": {"daemon": "running"}})
+
+    def inspect(path: Path) -> DoctorCheck:
+        inspected.append(path)
+        if path == paths.results_dir:
+            with monkeypatch.context() as guard:
+                guard.setattr(Path, "lstat", Mock(side_effect=PermissionError("private-reason")))
+                return probe_directory_writable(path)
+        return probe_directory_writable(path)
+
+    _record_clients(monkeypatch, respond)
+    invalid = await doctor.run_doctor(paths, environ=env, directory_probe=inspect)
+    assert invalid.exit_code == 1
+    assert any("providers.antigravity.credentials[0].command" in c.message for c in invalid.checks)
+    assert inspected == directories
+    assert requests == []
+
+    inspected.clear()
+    command = tmp_path / "agy"
+    command.touch(mode=0o700)
+    report = await doctor.run_doctor(paths, environ=env, directory_probe=inspect)
+    assert inspected == directories
+    assert requests == [
+        ("GET", "http://127.0.0.1:3210/health"),
+        ("GET", "https://second.test/base/health"),
+    ]
+    assert report.exit_code == 1
+    assert report.checks[-2:] == (
+        DoctorCheck(
+            DoctorStatus.FAIL,
+            "providers.open_websearch.credentials[0]: open-webSearch daemon unhealthy (503)",
+        ),
+        DoctorCheck(
+            DoctorStatus.OK,
+            "providers.open_websearch.credentials[1]: open-webSearch daemon healthy",
+        ),
+    )
+    for result in (invalid, report):
+        assert any(
+            c.status is DoctorStatus.FAIL and str(paths.results_dir) in c.message
+            for c in result.checks
+        )
+        assert "private-reason" not in repr(result)
+        assert "private-response" not in repr(result)
 
 
 async def test_multiple_instances_probe_each_member_once(
@@ -403,9 +494,10 @@ async def test_health_requires_exact_success_envelope(
     )
 
 
+@pytest.mark.parametrize("compressed", [False, True], ids=["plain", "gzip"])
 @pytest.mark.parametrize("extra", [0, 1], ids=["at-limit", "over-limit"])
 async def test_doctor_limits_decoded_health_body_and_finishes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: int, compressed: bool
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
     write_instance_config(paths.config_file)
@@ -417,18 +509,20 @@ async def test_doctor_limits_decoded_health_body_and_finishes(
         )
 
     envelope = b'{"status":"ok","data":{"daemon":"running"}}'
-    compressed = gzip.compress(envelope.ljust(64 * 1024 + extra))
+    body = envelope.ljust(64 * 1024 + extra)
+    wire = gzip.compress(body) if compressed else body
+    headers = {"Content-Encoding": "gzip"} if compressed else {}
     consumed_tail = False
 
     class Chunks(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
             nonlocal consumed_tail
-            yield compressed[:10]
-            yield compressed[10:]
+            yield wire[:10]
+            yield wire[10:]
             consumed_tail = True
             yield b""
 
-    response = httpx.Response(200, headers={"Content-Encoding": "gzip"}, stream=Chunks())
+    response = httpx.Response(200, headers=headers, stream=Chunks())
     clients = _record_clients(monkeypatch, lambda request: response)
     report = await doctor.run_doctor(paths, environ={environment_name(): "present"})
 
@@ -559,6 +653,34 @@ async def test_health_cancellation_propagates_and_closes_client(
 
     assert len(requests) == 1
     assert client.is_closed
+
+
+async def test_health_cancellation_while_reading_closes_stream_and_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reading = asyncio.Event()
+    closed = asyncio.Event()
+
+    class BlockedBody(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"{"
+            reading.set()
+            await asyncio.Event().wait()
+
+        async def aclose(self) -> None:
+            closed.set()
+
+    response = httpx.Response(200, stream=BlockedBody())
+    clients = _record_clients(monkeypatch, lambda request: response)
+    async with asyncio.timeout(1):
+        task = asyncio.create_task(_probe_open_websearch_health("https://example.test"))
+        await reading.wait()
+        task.cancel("cancel-body")
+        with pytest.raises(asyncio.CancelledError, match="cancel-body"):
+            await task
+
+    (client,) = clients
+    assert closed.is_set() and response.is_closed and client.is_closed
 
 
 async def test_doctor_checks_each_open_websearch_endpoint(
