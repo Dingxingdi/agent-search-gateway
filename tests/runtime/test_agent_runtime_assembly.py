@@ -1160,7 +1160,7 @@ async def test_agent_fetch_validates_url_prompt_before_charging_and_releases_bef
 
 @pytest.mark.parametrize("cancel", [True, False])
 async def test_agent_fetch_launch_race_preserves_remaining_wait_budget_and_capacity(
-    tmp_path: Path, cancel: bool
+    tmp_path: Path, cancel: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     command = write_fake_cli(
         tmp_path,
@@ -1174,6 +1174,11 @@ async def test_agent_fetch_launch_race_preserves_remaining_wait_budget_and_capac
     assert ticket is not None
     # Another invocation starts after the preview but before hand-off to the launcher.
     await provider.fetch(url)
+
+    async def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("the losing launch cannot start another CLI")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden)
     budget = SelectionBudget(5)
     budget.charge_wait(3)
     async with asyncio.timeout(2):
@@ -1187,16 +1192,53 @@ async def test_agent_fetch_launch_race_preserves_remaining_wait_budget_and_capac
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            assert budget.remaining_seconds == 1
+            assert budget == SelectionBudget(1, 4)
         else:
             await clock.advance_to(2)
             with pytest.raises(ExecutionFailure) as failure:
                 await task
             assert failure.value.reason == "rate_limit_wait_timeout"
-            assert budget.remaining_seconds == 0
+            assert budget == SelectionBudget(0, 5)
     assert not clock.sleepers and gate.in_use == 0
     await clock.advance_to(10)
     replacement = await provider.try_reserve_fetch()
     assert replacement is not None
     await replacement.release()
     assert gate.in_use == 0
+
+
+async def test_failed_agent_creation_charges_one_permit_on_the_spawn_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = ManualClock()
+    capacity = CapacityGate(1)
+    provider = _agent_fetch(tmp_path / "missing", capacity, clock=clock)
+    ticket = await provider.try_reserve_fetch()
+    assert ticket is not None
+    (member,) = provider._runner._pool._members
+    rate = member.adapter.rate
+    permit = rate.permit
+    create = asyncio.create_subprocess_exec
+    events: list[str] = []
+
+    async def acquire(**kwargs: Any) -> float:
+        waited = await permit(**kwargs)
+        events.append("permit")
+        asyncio.get_running_loop().call_soon(events.append, "next turn")
+        return waited
+
+    async def spawn(*args: str, **kwargs: Any) -> asyncio.subprocess.Process:
+        assert capacity.in_use == 1 and rate.next_available_in_seconds() == 10
+        events.append("spawn")
+        return await create(*args, **kwargs)
+
+    monkeypatch.setattr(rate, "permit", acquire)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    budget = SelectionBudget(0, 5)
+    with pytest.raises(ExecutionFailure) as failure:
+        await provider.fetch_reserved(normalize_url("https://example.test"), ticket, budget)
+    assert failure.value.reason == "spawn_failure"
+    assert events == ["permit", "spawn", "next turn"]
+    assert budget == SelectionBudget(0, 5) and not clock.sleepers
+    assert capacity.in_use == 0 and rate.next_available_in_seconds() == 10
+    assert await provider.try_reserve_fetch() is None

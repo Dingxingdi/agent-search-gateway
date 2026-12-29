@@ -6,17 +6,25 @@ import tomllib
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.config.resolve import resolve_config
+from agent_search_gateway.contracts.execution import AgentInvocation
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest
-from agent_search_gateway.credentials.rate_limit import RateGate, ResolvedRatePolicy
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.rate_limit import (
+    RateGate,
+    ResolvedRatePolicy,
+    SelectionBudget,
+)
 from agent_search_gateway.errors import ExecutionFailure
-from agent_search_gateway.providers.agent.runner import AntigravityRunner
+from agent_search_gateway.fetch.generated import AgentFetchProvider
+from agent_search_gateway.providers.agent.runner import AgentLaunch, AntigravityRunner
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime.assembly import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
@@ -291,3 +299,198 @@ async def test_equal_commands_charge_independent_rate_windows_on_launch(
         ("A", FETCH),
         shared_command=True,
     )
+
+
+def _timed_fetch(commands: Path, clock: ManualClock) -> AgentFetchProvider:
+    members = []
+    for name, slots, timeout in (("A", 1, 11), ("B", 2, 17)):
+        rate = RateGate(
+            ResolvedRatePolicy(min_interval_seconds=10),
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+        )
+        launch = AgentLaunch(str(commands / name), timeout, (f"ASG_TEST_{name}",), rate)
+        members.append(CredentialMember(launch, CapacityGate(slots), rate))
+    pool = CredentialPool(
+        "agent", "antigravity", members, monotonic=clock.monotonic, sleep=clock.sleep
+    )
+    runner = AntigravityRunner(pool, request_timeout_seconds=5, prompt_max_bytes=4096)
+    return AgentFetchProvider(runner, AgentInvocation("antigravity", "reader"), key=FETCH)
+
+
+async def _wake_at(clock: ManualClock, deadline: float) -> None:
+    while not clock.sleepers:
+        await asyncio.sleep(0)
+    assert list(clock.sleepers.values()) == [deadline]
+    await clock.advance_to(deadline)
+
+
+async def test_lost_launch_race_keeps_the_prior_execution_failure(
+    commands: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = ManualClock()
+    provider = _timed_fetch(commands, clock)
+    runner = provider._runner
+    first, second = runner._pool._members
+    first.adapter.rate.defer_until(3)
+    second.adapter.rate.defer_until(3)
+    budget = SelectionBudget(5)
+    (commands / "fail-A").touch()
+    permit = second.adapter.rate.permit
+
+    async def compete(*, timeout_seconds: float, budget: SelectionBudget) -> float:
+        # A separate invocation takes B's other slot and the last permit after reservation.
+        monkeypatch.setattr(second.adapter.rate, "permit", permit)
+        assert first.capacity is not None and first.capacity.in_use == 0
+        assert second.capacity is not None and second.capacity.in_use == 1
+        assert await runner("papers", []) == VALID_BLOCK
+        return await permit(timeout_seconds=timeout_seconds, budget=budget)
+
+    monkeypatch.setattr(second.adapter.rate, "permit", compete)
+    baseline = asyncio.all_tasks()
+    async with asyncio.timeout(8), asyncio.TaskGroup() as group:
+        group.create_task(_wake_at(clock, 3))
+        await provider.wait_fetch_available(budget)
+        assert budget == SelectionBudget(2, 3)
+        ticket = await provider.try_reserve_fetch()
+        assert ticket is not None
+        group.create_task(_wake_at(clock, 5))
+        with pytest.raises(ExecutionFailure) as failure:
+            await provider.fetch_reserved(normalize_url("https://example.test"), ticket, budget)
+
+    assert failure.value.reason == "nonzero_exit"
+    assert budget == SelectionBudget(0, 5) and clock.now == 5
+    assert second.adapter.rate.next_available_in_seconds() == 8
+    assert second.capacity is not None and second.capacity.in_use == 0
+    assert not clock.sleepers and asyncio.all_tasks() == baseline
+    _check_calls(commands, ("A", FETCH), ("B", ACADEMIC))
+
+
+@pytest.mark.parametrize("release_at", [None, 4.875, 5.0])
+async def test_full_agent_pool_spends_one_wait_and_joins_both_watchers(
+    commands: Path, release_at: float | None
+) -> None:
+    clock = ManualClock()
+    provider = _timed_fetch(commands, clock)
+    first, second = provider._runner._pool._members
+    assert first.capacity is not None and second.capacity is not None
+    baseline = asyncio.all_tasks()
+    budget = SelectionBudget(5)
+    async with (
+        asyncio.timeout(8),
+        first.capacity.lease(),
+        second.capacity.lease(),
+        second.capacity.lease() as held,
+        asyncio.TaskGroup() as group,
+    ):
+        assert await provider.try_reserve_fetch() is None
+        if release_at is None:
+            group.create_task(_wake_at(clock, 5))
+            with pytest.raises(ExecutionFailure) as failure:
+                await provider.wait_fetch_available(budget)
+            assert failure.value.reason == "rate_limit_wait_timeout"
+            assert budget == SelectionBudget(0, 5)
+            # A recheck with no time left must not arm another timer.
+            with pytest.raises(ExecutionFailure) as exhausted:
+                await provider.wait_fetch_available(budget)
+            assert exhausted.value.reason == "rate_limit_wait_timeout"
+            _check_calls(commands)
+        else:
+            waiting = group.create_task(provider.wait_fetch_available(budget))
+            while not clock.sleepers:
+                await asyncio.sleep(0)
+            assert list(clock.sleepers.values()) == [5]
+            await clock.advance_to(release_at)
+            await held.release()
+            await waiting
+            ticket = await provider.try_reserve_fetch()
+            assert ticket is not None
+            url = normalize_url("https://example.test")
+            assert (await provider.fetch_reserved(url, ticket, budget)).raw_content == "body"
+            assert budget == SelectionBudget(5 - release_at, release_at)
+            _check_calls(commands, ("B", FETCH))
+    assert not clock.sleepers and asyncio.all_tasks() == baseline
+    assert first.capacity.in_use == second.capacity.in_use == 0
+
+
+async def test_each_cli_has_its_full_timeout_after_the_last_permit_wait(
+    commands: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = ManualClock()
+    provider = _timed_fetch(commands, clock)
+    first, second = provider._runner._pool._members
+    ticket = await provider.try_reserve_fetch()
+    assert ticket is not None
+    first.adapter.rate.defer_until(5)
+    budget = SelectionBudget(5)
+    for marker in ("hold-A", "fail-A", "hold-B"):
+        (commands / marker).touch()
+
+    loop = asyncio.get_running_loop()
+    permit, create, timeout_at = RateGate.permit, asyncio.create_subprocess_exec, asyncio.timeout_at
+    permits: list[float] = []
+    starts: list[float] = []
+    deadlines: list[float] = []
+
+    async def acquire(gate: RateGate, **kwargs: Any) -> float:
+        waited = await permit(gate, **kwargs)
+        permits.append(loop.time())
+        return waited
+
+    async def spawn(*args: str, **kwargs: Any) -> asyncio.subprocess.Process:
+        starts.append(loop.time())
+        return await create(*args, **kwargs)
+
+    def timeout(when: float) -> asyncio.Timeout:
+        deadlines.append(when)
+        return timeout_at(when)
+
+    monkeypatch.setattr(RateGate, "permit", acquire)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(asyncio, "timeout_at", timeout)
+    url = normalize_url("https://example.test")
+    async with asyncio.timeout(8), asyncio.TaskGroup() as group:
+        result = group.create_task(provider.fetch_reserved(url, ticket, budget))
+        await _wake_at(clock, 5)
+        # Each CLI outlives the entire wait allowance on the selection clock.
+        for index, finish in enumerate((11, 19), 1):
+            event = await wait_for_cli_start(commands, index)
+            await clock.advance_to(finish)
+            assert budget == SelectionBudget(0, 5) and not result.done()
+            (commands / str(event.pid)).touch()
+
+    assert result.result().raw_content == "body"
+    assert budget == SelectionBudget(0, 5) and not clock.sleepers
+    assert second.capacity is not None and second.capacity.in_use == 0
+    _check_calls(commands, ("A", FETCH), ("B", FETCH))
+    # The hard deadline is based on the instant between permit and spawn, even for B.
+    for ready, start, deadline, limit in zip(permits, starts, deadlines, (16, 22), strict=True):
+        assert ready + limit <= deadline <= start + limit
+
+
+async def test_search_fallback_wait_excludes_failed_cli_runtime(commands: Path) -> None:
+    clock = ManualClock()
+    runner = _timed_fetch(commands, clock)._runner
+    first, second = runner._pool._members
+    first.adapter.rate.defer_until(3)
+    second.adapter.rate.defer_until(30)
+    (commands / "fail-A").touch()
+    (commands / "hold-A").touch()
+
+    async def drive() -> None:
+        await _wake_at(clock, 3)
+        event = await wait_for_cli_start(commands, 1)
+        await clock.advance_to(9)
+        (commands / str(event.pid)).touch()
+        # The original five seconds included three of waiting, but none of A's six.
+        await _wake_at(clock, 11)
+
+    baseline = asyncio.all_tasks()
+    async with asyncio.timeout(8), asyncio.TaskGroup() as group:
+        group.create_task(drive())
+        with pytest.raises(ExecutionFailure) as failure:
+            await runner("papers", [])
+    assert failure.value.reason == "nonzero_exit"
+    assert first.capacity is not None and first.capacity.in_use == 0
+    assert not clock.sleepers and asyncio.all_tasks() == baseline
+    _check_calls(commands, ("A", ACADEMIC))
