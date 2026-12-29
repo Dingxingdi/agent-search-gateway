@@ -1,10 +1,12 @@
 """Exercise Agent credential selection through real offline CLI launches."""
 
 import asyncio
+import errno
 import json
+import logging
 import tomllib
 from collections.abc import AsyncIterator
-from contextlib import aclosing, asynccontextmanager
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -22,16 +24,20 @@ from agent_search_gateway.credentials.rate_limit import (
     ResolvedRatePolicy,
     SelectionBudget,
 )
-from agent_search_gateway.errors import ExecutionFailure
+from agent_search_gateway.errors import ExecutionFailure, ParserFailure
 from agent_search_gateway.fetch.generated import AgentFetchProvider
+from agent_search_gateway.fetch.parser import FetchUnavailable
+from agent_search_gateway.providers.agent import antigravity_cli as adapter
 from agent_search_gateway.providers.agent.runner import AgentLaunch, AntigravityRunner
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime.assembly import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
+from tests.providers.agent.test_antigravity_lifecycle import assert_pipes_drained
 from tests.support.agent_cli import (
     read_cli_events,
     wait_for_cli_start,
+    write_fake_cli,
     write_recording_cli,
 )
 from tests.support.controlled import ManualClock
@@ -71,9 +77,14 @@ def _gates(runtime: Runtime) -> tuple[CapacityGate, CapacityGate]:
 
 @asynccontextmanager
 async def _runtime(
-    commands: Path, strategy: str = "round_robin", *, rate_limits: bool = False
+    commands: Path,
+    strategy: str = "round_robin",
+    *,
+    rate_limits: bool = False,
+    single: bool = False,
 ) -> AsyncIterator[Runtime]:
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["retry"] = {"max_attempts": 3}
     data["providers"]["antigravity"] = {
         "credential_strategy": strategy,
         "instances": [
@@ -91,6 +102,8 @@ async def _runtime(
             for name, slots, timeout in (("A", 1, 11), ("B", 2, 17))
         ],
     }
+    if single:
+        data["providers"]["antigravity"]["credentials"].pop()
     if rate_limits:
         first, second = data["providers"]["antigravity"]["credentials"]
         first["rate_limits"] = [{"requests": 2, "period_seconds": 10}]
@@ -102,7 +115,8 @@ async def _runtime(
     )
     async with asyncio.timeout(8), aclosing(runtime):
         yield runtime
-        assert [gate.in_use for gate in _gates(runtime)] == [0, 0]
+        for member in _runner(runtime)._pool._members:
+            assert member.capacity is not None and member.capacity.in_use == 0
 
 
 async def _call(runtime: Runtime, key: InstanceKey) -> None:
@@ -494,3 +508,199 @@ async def test_search_fallback_wait_excludes_failed_cli_runtime(commands: Path) 
     assert first.capacity is not None and first.capacity.in_use == 0
     assert not clock.sleepers and asyncio.all_tasks() == baseline
     _check_calls(commands, ("A", ACADEMIC))
+
+
+async def test_cancel_between_members_finishes_cleanup_without_starting_b(
+    commands: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (commands / "fail-A").touch()
+    draining, release = asyncio.Event(), asyncio.Event()
+    wait = asyncio.subprocess.Process.wait
+    processes: list[asyncio.subprocess.Process] = []
+
+    async def pause_reap(process: asyncio.subprocess.Process) -> int:
+        if process in processes and process.returncode == 1:
+            # The CLI exited unsuccessfully. Hold the final reap during pipe cleanup.
+            draining.set()
+            await release.wait()
+        else:
+            processes.append(process)
+        return await wait(process)
+
+    monkeypatch.setattr(asyncio.subprocess.Process, "wait", pause_reap)
+    async with _runtime(commands) as runtime:
+        first, second = _gates(runtime)
+        baseline = asyncio.all_tasks()
+        async with asyncio.TaskGroup() as group:
+            task = group.create_task(_runner(runtime)(None, []))
+            try:
+                await draining.wait()
+                task.cancel("stop before fallback")
+                await asyncio.sleep(0)
+                assert not task.done() and first.in_use == 1 and second.in_use == 0
+            finally:
+                release.set()
+            with pytest.raises(asyncio.CancelledError, match="stop before fallback"):
+                await task
+        _check_calls(commands, ("A", WEB))
+        assert_pipes_drained(processes)
+        assert second.max_observed_in_use == 0 and asyncio.all_tasks() == baseline
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("missing", "spawn_failure"),
+        ("denied", "spawn_failure"),
+        ("e2big", "argument_limit"),
+        ("nonzero", "nonzero_exit"),
+        ("status", "terminal_status_failure"),
+        ("corrupt", "invalid_json"),
+        ("blank", "empty_response"),
+        ("oversize", "output_limit"),
+        ("hang", "timeout"),
+    ],
+)
+async def test_execution_failure_switches_once_and_next_request_can_reuse_a(
+    commands: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    fault: str,
+    reason: str,
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=adapter.__name__)
+    create = asyncio.create_subprocess_exec
+    attempts: list[str] = []
+    processes: list[asyncio.subprocess.Process] = []
+    async with _runtime(commands, "fill_first") as runtime:
+        first, second = _gates(runtime)
+        runner = _runner(runtime)
+        entry = commands / "A"
+        saved = entry.rename(commands / "original")
+        if fault == "denied":
+            entry.touch()  # Exists but has no execute bit.
+        elif fault not in {"missing", "e2big"}:
+            bodies = {
+                "nonzero": "sys.exit(7)",
+                "status": 'print(\'{"status":"ERROR","error":{"message":"429 Retry-After: 60"}}\')',
+                "corrupt": 'print("{")',
+                "blank": 'print(\'{"status":"SUCCESS","response":" "} \')',
+                "oversize": 'print("x" * (256 * 1024 + 1), file=sys.stderr)',
+                "hang": "time.sleep(10)",
+            }
+            write_fake_cli(commands, bodies[fault], name="A")
+
+        async def observe(command: str, *args: str, **kwargs: Any) -> asyncio.subprocess.Process:
+            name = Path(command).name
+            attempts.append(name)
+            if name == "B":
+                assert first.in_use == 0 and second.in_use == 1
+                if processes:
+                    assert_pipes_drained(processes)
+            elif fault == "e2big" and len(attempts) == 1:
+                raise OSError(errno.E2BIG, "argument list too long")
+            process = await create(command, *args, **kwargs)
+            processes.append(process)
+            return process
+
+        if fault == "hang":
+            timeout_at = asyncio.timeout_at
+
+            def shorten_first(when: float) -> asyncio.Timeout:
+                if attempts == ["A"]:
+                    when = asyncio.get_running_loop().time() + 0.2
+                return timeout_at(when)
+
+            monkeypatch.setattr(asyncio, "timeout_at", shorten_first)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", observe)
+        baseline = asyncio.all_tasks()
+        assert await runner(None, []) == web_markdown()
+        assert attempts == ["A", "B"]
+        saved.replace(entry)
+        assert await runner(None, []) == web_markdown()
+        assert attempts == ["A", "B", "A"]
+        assert asyncio.all_tasks() == baseline
+        for process in processes:
+            assert_pipes_drained([process])
+        outcomes = [
+            vars(record)["gateway_fields"]["reason"]
+            for record in caplog.records
+            if getattr(record, "gateway_event", None) == "agent_process_diagnostic"
+        ]
+        assert outcomes == [reason, "success", "success"]
+
+
+@pytest.mark.parametrize("members", [("A",), ("A", "B")])
+async def test_all_members_fail_once_and_next_request_starts_fresh(
+    commands: Path, members: tuple[str, ...]
+) -> None:
+    for name in members:
+        (commands / f"fail-{name}").touch()
+    calls = [(name, FETCH) for name in members]
+    async with _runtime(commands, single=len(members) == 1) as runtime:
+        with pytest.raises(ExecutionFailure) as failed:
+            await _call(runtime, FETCH)
+        assert failed.value.reason == "nonzero_exit"
+        _check_calls(commands, *calls)
+        (commands / "fail-A").unlink()
+        await _call(runtime, FETCH)
+        _check_calls(commands, *calls, ("A", FETCH))
+
+
+@pytest.mark.parametrize(
+    ("key", "text", "error"),
+    [
+        (WEB, "malformed", ExecutionFailure),
+        (FETCH, "malformed", ParserFailure),
+        (FETCH, "## Unavailable", FetchUnavailable),
+    ],
+)
+async def test_successful_terminal_result_ends_selection_before_business_validation(
+    commands: Path, key: InstanceKey, text: str, error: type[Exception]
+) -> None:
+    write_recording_cli(commands, "A", {"": text, "reader": text}, ("ASG_TEST_A",))
+    async with _runtime(commands) as runtime:
+        with pytest.raises(error):
+            await _call(runtime, key)
+        _check_calls(commands, ("A", key))
+
+
+@pytest.mark.parametrize("stage", ["capacity", "reserved", "permit"])
+async def test_cancel_before_launch_releases_only_owned_slots_and_waiters(
+    commands: Path, stage: str
+) -> None:
+    clock = ManualClock()
+    provider = _timed_fetch(commands, clock)
+    first, second = provider._runner._pool._members
+    assert first.capacity is not None and second.capacity is not None
+    url = normalize_url("https://example.test")
+    baseline = asyncio.all_tasks()
+    async with asyncio.timeout(5), AsyncExitStack() as held, asyncio.TaskGroup() as group:
+        if stage == "capacity":
+            for gate in (first.capacity, second.capacity, second.capacity):
+                await held.enter_async_context(gate.lease())
+            task = group.create_task(provider.fetch(url))
+        else:
+            ticket = await provider.try_reserve_fetch()
+            assert ticket is not None and first.capacity.in_use == 1
+            if stage == "permit":
+                first.adapter.rate.defer_until(3)
+            task = group.create_task(provider.fetch_reserved(url, ticket, SelectionBudget(5)))
+        if stage == "reserved":
+            # Let the runner take ownership and reach the pool's first cancellation point.
+            await asyncio.sleep(0)
+            assert not clock.sleepers
+        else:
+            while not clock.sleepers:
+                await asyncio.sleep(0)
+            assert list(clock.sleepers.values()) == [5 if stage == "capacity" else 3]
+        task.cancel(stage)
+        with pytest.raises(asyncio.CancelledError, match=stage):
+            await task
+        if stage == "capacity":
+            assert first.capacity.in_use == 1 and second.capacity.in_use == 2
+        assert first.adapter.rate.next_available_in_seconds() == (3 if stage == "permit" else 0)
+        assert second.adapter.rate.next_available_in_seconds() == 0
+    assert first.capacity.in_use == second.capacity.in_use == 0
+    assert not clock.sleepers and asyncio.all_tasks() == baseline
+    _check_calls(commands)

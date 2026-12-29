@@ -22,6 +22,7 @@ from agent_search_gateway.credentials.rate_limit import (
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
 from agent_search_gateway.observability import agent_model_context, configure_debug_logging
 from agent_search_gateway.providers.agent import antigravity_cli as adapter
+from agent_search_gateway.providers.agent.runner import AgentLaunch, AntigravityRunner
 from tests.support.agent_cli import force_cleanup, process_is_alive, wait_for_json, write_fake_cli
 from tests.support.controlled import ManualClock
 
@@ -448,9 +449,9 @@ def hanging_cli(
         target = Path({str(ready)!r})
         pending = target.with_suffix(".tmp")
         pending.write_text(json.dumps(state))
-        pending.replace(target)
         if {ignore_term!r}:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        pending.replace(target)
         if {terminal!r} is not None:
             print({terminal!r}, flush=True)
         if {terminal!r} == "nonzero":
@@ -1525,3 +1526,100 @@ async def test_stderr_reader_counts_bytes_without_retaining_content() -> None:
     counter = adapter._ByteCount()
     await adapter._read_stream(stream, capture=None, limit=4096, counter=counter)
     assert counter.observed == len(b"STDERR_SENTINEL" * 100)
+
+
+@pytest.mark.parametrize("stage", ["spawn", "running", "timeout", "uncertain"])
+async def test_pool_waits_for_the_owned_group_and_pipes_before_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, stage: str
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(adapter, "_TERMINATE_GRACE_SECONDS", 0.05)
+    caplog.set_level(logging.DEBUG, logger=adapter.__name__)
+    command, ready = hanging_cli(tmp_path, ignore_term=True)
+    backup = write_fake_cli(tmp_path, """print('{"status":"SUCCESS","response":"B"}')""", name="B")
+    first, second = CapacityGate(1), CapacityGate(1)
+    members = []
+    for path, capacity in ((command, first), (backup, second)):
+        rate = RateGate(ResolvedRatePolicy())
+        members.append(CredentialMember(AgentLaunch(str(path), 10, (), rate), capacity, rate))
+    runner = AntigravityRunner(
+        CredentialPool("agent", "agy", members), request_timeout_seconds=5, prompt_max_bytes=4096
+    )
+    processes = track_processes(monkeypatch)
+    create, timeout_at = asyncio.create_subprocess_exec, asyncio.timeout_at
+    entered, release = asyncio.Event(), asyncio.Event()
+    deadlines: list[asyncio.Timeout] = []
+    state: dict[str, object] = {}
+
+    async def observe(path: str, *args: str, **kwargs: Any) -> asyncio.subprocess.Process:
+        if path == str(backup):
+            assert_clean(state, first)
+            assert_pipes_drained(processes)
+        process = await create(path, *args, **kwargs)
+        if stage == "spawn":
+            entered.set()
+            await release.wait()
+        return process
+
+    wait = asyncio.subprocess.Process.wait
+
+    async def observe_wait(process: asyncio.subprocess.Process) -> int:
+        entered.set()
+        return await wait(process)
+
+    def deadline(when: float) -> asyncio.Timeout:
+        timer = timeout_at(when)
+        deadlines.append(timer)
+        return timer
+
+    killpg = os.killpg
+
+    def deny_term(pid: int, sig: int) -> None:
+        if pid == state["pid"] and sig == signal.SIGTERM:
+            raise PermissionError("private-os-failure")
+        killpg(pid, sig)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", observe)
+    baseline = asyncio.all_tasks()
+    async with asyncio.timeout(6):
+        monkeypatch.setattr(asyncio, "timeout_at", deadline)
+        monkeypatch.setattr(asyncio.subprocess.Process, "wait", observe_wait)
+        task = asyncio.create_task(runner(None, []))
+        try:
+            state = await wait_for_json(ready)
+            await entered.wait()
+            assert first.in_use == 1 and second.in_use == 0
+            if stage in {"spawn", "running"}:
+                task.cancel(stage)
+                await asyncio.sleep(0)
+                assert not task.done() and first.in_use == 1
+                release.set()
+                with pytest.raises(asyncio.CancelledError, match=stage):
+                    await task
+            else:
+                # Expire A only once both it and its pipe-holding child are running.
+                if stage == "uncertain":
+                    monkeypatch.setattr(os, "killpg", deny_term)
+                deadlines[0].reschedule(asyncio.get_running_loop().time())
+                if stage == "uncertain":
+                    with pytest.raises(ExecutionFailure) as error:
+                        await task
+                    assert error.value.reason == "timeout"
+                    assert "private-os-failure" not in str(error.value)
+                    assert any(
+                        getattr(record, "gateway_event", None) == "agent_cleanup_failed"
+                        for record in caplog.records
+                    )
+                else:
+                    assert await task == "B"
+            assert len(processes) == (2 if stage == "timeout" else 1)
+            assert processes[0].returncode == -signal.SIGKILL
+            for process in processes:
+                assert_pipes_drained([process])
+            assert_clean(state, first)
+            assert second.in_use == 0 and asyncio.all_tasks() == baseline
+        finally:
+            release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            force_cleanup(state)
