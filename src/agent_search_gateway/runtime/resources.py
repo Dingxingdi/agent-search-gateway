@@ -1,5 +1,7 @@
 """Runtime-local HTTP clients, Agent runners and shared quota gates."""
 
+from __future__ import annotations
+
 import asyncio
 import logging
 import os
@@ -8,13 +10,13 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 import httpx
 
 from ..concurrency import CapacityGate, join_cleanup, make_capacity_gate
-from ..config.connections import ResolvedCredential, ResolvedProvider
-from ..config.declarations import AgentProviderConfig, ResolvedInstance
+from ..config.connections import AgentCredential, ResolvedCredential, ResolvedProvider
+from ..config.declarations import ANTIGRAVITY, ResolvedInstance
 from ..config.loader import ResolvedInputLimits
 from ..contracts.execution import LLMAdapters, LLMPair, NativeAdapters
 from ..contracts.instances import AdapterKey, EndpointBinding, NativeAdapter, NativeInterface
@@ -24,7 +26,7 @@ from ..credentials.rate_limit import RateGate, make_rate_gate
 from ..credentials.retry import RetryPolicy
 from ..errors import ConfigFailure, ErrorCode
 from ..observability import log_event
-from ..providers.agent.runner import AntigravityRunner
+from ..providers.agent.runner import AgentLaunch, AntigravityRunner
 from ..providers.http import HttpExecutor
 from ..providers.llm.anthropic_messages import AnthropicMessagesClient
 from ..providers.llm.common import ProtocolLLMClient
@@ -32,6 +34,9 @@ from ..providers.llm.gemini_interactions import GeminiInteractionsClient
 from ..providers.llm.openai_chat import OpenAIChatCompletionsClient
 from ..providers.llm.openai_responses import OpenAIResponsesClient
 from ..providers.llm.pooled import PooledLLMClient
+
+if TYPE_CHECKING:
+    from .preflight import PreparedDependencies
 
 HttpClientFactory = Callable[..., httpx.AsyncClient]
 
@@ -127,16 +132,45 @@ class RuntimeResources:
 
 
 def build_agent(
-    agent: AgentProviderConfig,
-    capacity: CapacityGate | None,
+    provider: ResolvedProvider,
     retry: RetryPolicy,
     prompt_max_bytes: int,
+    prepared: PreparedDependencies | None = None,
 ) -> AntigravityRunner:
-    if agent.harness != "antigravity":
+    if provider.kind != "agent" or provider.name != ANTIGRAVITY:
         raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Unsupported Agent harness")
+    members: list[CredentialMember[AgentLaunch]] = []
+    for index, credential in enumerate(provider.credentials):
+        if not isinstance(credential, AgentCredential):
+            raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Invalid Agent credential")
+        if prepared is not None:
+            command = prepared.commands[provider.name, index]
+        else:
+            command = credential.command
+            if "/" in command:
+                command = os.path.abspath(command)
+        launch = AgentLaunch(
+            command=command,
+            timeout_seconds=credential.timeout_seconds,
+            pass_env=credential.pass_env,
+            rate=make_rate_gate(credential.rate_policy),
+        )
+        capacity = make_capacity_gate(
+            credential.max_concurrency, logger=logging.getLogger(__package__)
+        )
+        members.append(CredentialMember(adapter=launch, capacity=capacity, rate=launch.rate))
+    if not members:
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Missing Agent credentials")
+    pool = CredentialPool(
+        "agent",
+        provider.name,
+        members,
+        strategy=provider.credential_strategy,
+        request_timeout_seconds=retry.request_timeout_seconds,
+        error_code=ErrorCode.ALL_PROVIDERS_FAILED,
+    )
     return AntigravityRunner(
-        agent,
-        capacity,
+        pool,
         request_timeout_seconds=retry.request_timeout_seconds,
         prompt_max_bytes=prompt_max_bytes,
     )
@@ -182,7 +216,7 @@ class HTTPPoolBuilder:
             ErrorCode.LLM_STAGE_FAILED if namespace == "llm" else ErrorCode.ALL_PROVIDERS_FAILED
         )
         members: list[CredentialMember[Adapter]] = []
-        for credential in provider.credentials:
+        for credential in provider.http_credentials:
             state = self._quota(credential)
             client = self.resources.register(
                 _create_http_client(
@@ -319,30 +353,23 @@ def _create_adapter(
 
 @dataclass(frozen=True, slots=True)
 class ProviderResources:
-    """Allocate one pool or process runner for all enabled instances of a provider."""
+    """Share one credential pool across all enabled instances of a provider."""
 
     target: CredentialPool[NativeAdapters] | Mapping[LLMPair, PooledLLMClient] | AntigravityRunner
     transport_kinds: tuple[str, ...] = ()
 
     @classmethod
     async def build(
-        cls, provider: ResolvedProvider, builder: HTTPPoolBuilder, limits: ResolvedInputLimits
-    ) -> "ProviderResources":
+        cls,
+        provider: ResolvedProvider,
+        builder: HTTPPoolBuilder,
+        limits: ResolvedInputLimits,
+        prepared: PreparedDependencies | None = None,
+    ) -> ProviderResources:
         if provider.kind == "llm":
             return cls(await builder.build_llm(provider, limits.llm_request_body_bytes))
         if provider.kind == "agent":
-            agent = provider.agent
-            assert agent is not None
-            capacity = (
-                CapacityGate(
-                    agent.max_concurrency,
-                    agent_name=agent.name,
-                    logger=logging.getLogger(__package__),
-                )
-                if agent.max_concurrency is not None
-                else None
-            )
-            return cls(build_agent(agent, capacity, builder.retry, limits.agent_prompt_bytes))
+            return cls(build_agent(provider, builder.retry, limits.agent_prompt_bytes, prepared))
 
         bindings: dict[AdapterKey, EndpointBinding] = {}
         for item in provider.instances:

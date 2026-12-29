@@ -63,7 +63,7 @@ from agent_search_gateway.providers.native.pooled import (
 )
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.providers.native.yuanbao.search_pro import YuanbaoAdapter
-from agent_search_gateway.providers.native.zenrows.scrape import ZenRowsFetch, ZenRowsSearch
+from agent_search_gateway.providers.native.zenrows.fetch import ZenRowsFetch, ZenRowsSearch
 from agent_search_gateway.providers.native.zhihu.zhihu_search import ZhihuSearch
 from agent_search_gateway.runtime.assembly import Runtime
 from agent_search_gateway.runtime.bindings import bind_processing, build_bindings
@@ -81,6 +81,7 @@ from tests.support.instance_config import (
     PUBLIC_POOL_TOML,
     runtime_config,
     runtime_environment,
+    unused_web,
 )
 from tests.support.instance_gateway import CountingAsyncClient, example_runtime
 from tests.support.logging import structured_test_logger
@@ -229,11 +230,12 @@ async def test_runtime_selects_one_search_and_processes_ordered_fetch_fallbacks(
         ("gemini", "interactions", "/v1beta/interactions"),
     ],
 )
-async def test_processing_only_binds_protocol_without_probing(
+async def test_processing_binds_protocol_without_probing(
     protocol: str, endpoint: str, path: str
 ) -> None:
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     local = data["providers"]["local"]
+    local["instances"].append(unused_web())
     local["instances"][0].update(protocol=protocol, endpoint=endpoint)
     if protocol == "anthropic":
         local["instances"][0]["extra_body"] = {"max_tokens": 64}
@@ -248,8 +250,10 @@ async def test_processing_only_binds_protocol_without_probing(
         await build_bindings(config, http_client_factory=partial(CountingAsyncClient, respond))
     ) as views:
         key = InstanceKey("local", "A")
-        assert tuple(views.directory) == (key,)
-        assert not views.search_view and not views.fetch_view and not requests
+        public = InstanceKey("local", "unused-web")
+        assert tuple(views.directory) == (key, public)
+        assert tuple(views.search_view) == (public,)
+        assert not views.fetch_view and not requests
         bound = views.directory[key]
         assert (bound.resolved.protocol, bound.resolved.endpoint) == (protocol, endpoint)
         assert isinstance(bound.target, PooledLLMClient)
@@ -943,7 +947,7 @@ async def test_runtime_exhausted_web_rate_allows_separate_llm_and_agent(tmp_path
     providers.update(
         {
             "antigravity": {
-                "command": str(command),
+                "credentials": [{"command": str(command)}],
                 "instances": [{"interface": "web", "name": "web", "enabled": True}],
             }
         }
@@ -1194,7 +1198,7 @@ async def test_runtime_assembles_credentialless_jina_fetch_provider(
     )
     resolved = resolve_config(raw, registry, runtime_environment())
     [jina_config] = (p for p in resolved.providers if p.name == "jina")
-    assert jina_config.credentials[0].api_key is None
+    assert jina_config.http_credentials[0].api_key is None
     clients: list[CountingAsyncClient] = []
 
     def client_factory(**kwargs: object) -> httpx.AsyncClient:
@@ -1416,7 +1420,7 @@ async def test_parallel_pool_overrides_one_call_without_changing_defaults(tmp_pa
     config = resolve_config(runtime_config(), builtin_definitions(), runtime_environment())
     parallel = next(provider for provider in config.providers if provider.name == "parallel")
     assert {item.interface for item in parallel.instances} == {"web", "fetch"}
-    assert parallel.credentials[0].options == {"api_url": "https://parallel.example.test"}
+    assert parallel.http_credentials[0].options == {"api_url": "https://parallel.example.test"}
     runtime = await Runtime.build(
         config,
         RuntimePaths.from_home(tmp_path),
@@ -1477,7 +1481,7 @@ async def test_runtime_rejects_reserved_web_adapter_kwargs(
     if reserved_key == "secret":
         # Also verify the runtime guard when a custom registration supplies this option.
         first, *rest = resolved.providers
-        member = replace(first.credentials[0], options={reserved_key: "override"})
+        member = replace(first.http_credentials[0], options={reserved_key: "override"})
         resolved = replace(resolved, providers=(replace(first, credentials=(member,)), *rest))
 
     client = CountingAsyncClient()
@@ -1836,7 +1840,10 @@ async def test_runtime_rejects_unknown_resolved_llm_pair(tmp_path: Path) -> None
         ],
     }
     raw = {
-        "providers": {"ready": alias, "unknown": alias},
+        "providers": {
+            "ready": {**alias, "instances": [*alias["instances"], unused_web()]},
+            "unknown": alias,
+        },
         "fetch_llm": {
             "providers": [
                 {"provider": name, "instance": "processing"} for name in ("ready", "unknown")
@@ -1851,7 +1858,7 @@ async def test_runtime_rejects_unknown_resolved_llm_pair(tmp_path: Path) -> None
     clients: list[CountingAsyncClient] = []
 
     def factory(**kwargs: object) -> httpx.AsyncClient:
-        client = CountingAsyncClient()
+        client = CountingAsyncClient(lambda _: pytest.fail("unexpected upstream request"))
         clients.append(client)
         return client
 
@@ -1908,9 +1915,9 @@ async def test_runtime_search_reuses_members_across_entries_and_fetch(tmp_path: 
     providers.update(
         {
             "antigravity": {
-                "command": str(command),
-                "max_concurrency": 1,
-                "timeout_seconds": 10,
+                "credentials": [
+                    {"command": str(command), "max_concurrency": 1, "timeout_seconds": 10}
+                ],
                 "instances": [
                     {"interface": "web", "name": "web", "enabled": True, "model": "agent-model"}
                 ],
@@ -1993,8 +2000,7 @@ async def test_runtime_search_reuses_members_across_entries_and_fetch(tmp_path: 
         ]
         runner = views.search_view[InstanceKey("antigravity", "web")].target
         assert isinstance(runner, AntigravityRunner)
-        gate = runner._capacity
-        assert gate is not None and gate.max_observed_in_use == 1
+        assert configured_capacity(runner).max_observed_in_use == 1
         with pytest.raises(InputFailure) as caught:
             await search.search(
                 SearchRequest(question="q", providers={"primary": (SearchEntry("web"),)}),
@@ -2239,7 +2245,7 @@ async def test_runtime_rebuild_starts_fresh_fetch_cursor_and_shared_gates(
 
 def _native_endpoints(provider: str, *, search: bool, fetch: bool) -> dict[str, object]:
     web, page = {
-        "zenrows": ("scrape", "scrape"),
+        "zenrows": ("fetch", "fetch"),
         "decodo": ("search", "scrape"),
         "deepseek": ("search", "fetch"),
     }[provider]
@@ -2327,12 +2333,14 @@ async def test_runtime_native_enabled_adapters_share_logical_provider_and_close_
                 assert len(adapters) == int(search) + int(fetch)
                 if search:
                     if provider_name == "zenrows":
-                        assert isinstance(adapters[("scrape", "web")], ZenRowsSearch)
+                        assert isinstance(adapters[("fetch", "web")], ZenRowsSearch)
                     else:
                         assert isinstance(adapters[("search", "web")], DecodoSearch)
                 if fetch:
-                    expected = ZenRowsFetch if provider_name == "zenrows" else DecodoScrape
-                    assert isinstance(adapters[("scrape", "fetch")], expected)
+                    if provider_name == "zenrows":
+                        assert isinstance(adapters[("fetch", "fetch")], ZenRowsFetch)
+                    else:
+                        assert isinstance(adapters[("scrape", "fetch")], DecodoScrape)
                 for adapter in adapters.values():
                     assert isinstance(
                         adapter, ZenRowsSearch | ZenRowsFetch | DecodoSearch | DecodoScrape
@@ -2392,7 +2400,7 @@ async def test_runtime_native_missing_api_url_fails_at_startup_and_closes_client
     members[missing_member]["api_url"] = "https://valid.example.test"
     resolved = resolve_config(raw, registry, runtime_environment())
     first, *rest = resolved.providers
-    credentials = list(first.credentials)
+    credentials = list(first.http_credentials)
     credentials[missing_member] = replace(credentials[missing_member], options={})
     resolved = replace(resolved, providers=(replace(first, credentials=tuple(credentials)), *rest))
     assert len(resolved.providers[0].credentials) == 2
@@ -2573,27 +2581,30 @@ async def test_runtime_public_interfaces(tmp_path: Path, visible: bool) -> None:
                 {"provider": "MyModel", "instance": "processing"},
             ]
         }
+    else:
+        providers["primary"]["instances"].append(unused_web())
     config = resolve_config(
         raw, builtin_definitions(), {**runtime_environment(), "OA_CONTACT": "tester@example.test"}
     )
     runtime = await Runtime.build(
         config,
         RuntimePaths.from_home(tmp_path),
-        http_client_factory=lambda **_: CountingAsyncClient(),
+        http_client_factory=lambda **_: CountingAsyncClient(
+            lambda _: pytest.fail("unexpected upstream request")
+        ),
     )
     try:
         expected = (("alphaxiv", ("fetch",)), ("MyModel", ("web", "academic", "fetch")))
         assert tuple(
             (provider.name, tuple(item.interface for item in provider.instances))
             for provider in runtime.public_providers
-        ) == (expected if visible else ())
+        ) == (expected if visible else (("primary", ("web",)),))
         resolver = runtime.bindings.directory[InstanceKey("unpaywall", "doi")].target
         assert runtime.search_orchestrator._paper_resolver is runtime.bindings.resolver is resolver
         assert "MyModel" not in repr(runtime)
-        if runtime.public_providers:
-            with pytest.raises(AttributeError):
-                item = runtime.public_providers[0].instances[0]
-                item.interface = "web"  # type: ignore[misc]
+        with pytest.raises(AttributeError):
+            item = runtime.public_providers[0].instances[0]
+            item.interface = "web"  # type: ignore[misc]
         with pytest.raises(AttributeError):
             runtime.public_providers = ()  # type: ignore[misc]
     finally:

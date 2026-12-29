@@ -5,6 +5,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
@@ -15,23 +16,69 @@ from agent_search_gateway.observability import (
     SecretValue,
 )
 from agent_search_gateway.providers.http import HttpExecutor
-from agent_search_gateway.providers.native.context_dev import web_scrape, web_search
+from agent_search_gateway.providers.native.context_dev import search, web_scrape
+from agent_search_gateway.providers.native.pooled import PooledWebProvider
 from agent_search_gateway.providers.native.web_common import JsonRequester
 from agent_search_gateway.providers.response import ResponseContext
+from agent_search_gateway.runtime.bindings import build_bindings
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor
+from tests.support.live_config import provider_template
 from tests.support.logging import without_debug_body_previews
+from tests.support.native_config import resolve_with_postprocessor
 from tests.support.web_diagnostics import assert_safe_response_diagnostic
 
+# Synthetic POST /v1/search samples based on the Search API and web index examples:
+# https://docs.context.dev/api-reference/web-scraping/search.md
+# https://docs.context.dev/search/web
+# results[].url and title pass through, description supplies snippet. No body is cached.
 _FIXTURE = Path(__file__).parents[2] / "fixtures/providers/context_dev/search.json"
 _SCRAPE_FIXTURE = _FIXTURE.with_name("scrape.json")
 _TARGET = normalize_url("https://example.test/guide")
 
 
+async def test_search_posts_to_v1_search_with_the_original_selector() -> None:
+    key = InstanceKey("context_dev", "web_search")
+    provider = provider_template(key.provider)
+    for row in provider["instances"]:
+        row["enabled"] = True
+    token = "fixture"
+    config = resolve_with_postprocessor(
+        {"providers": {key.provider: provider}}, {"CONTEXT_DEV_API_KEY": token}
+    )
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, content=_FIXTURE.read_bytes())
+
+    bindings = await build_bindings(
+        config,
+        http_client_factory=lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    try:
+        bound = bindings.search_view[key]
+        assert isinstance(bound.target, PooledWebProvider)
+        hits = await bound.target.search("graph")
+        [request] = requests
+        assert str(request.url) == "https://api.context.dev/v1/search"
+        assert bound.resolved.endpoint == "search"
+        assert InstanceKey("context_dev", "web_scrape") in bindings.fetch_view
+        assert request.method == "POST"
+        assert request.headers["Authorization"] == f"Bearer {token}"
+        assert json.loads(request.content) == {"query": "graph"}
+        assert hits == [
+            KeywordSearchHit("https://example.test/first", "First", "First description"),
+            KeywordSearchHit("https://example.test/second", "Second", "Second description"),
+        ]
+    finally:
+        await bindings.aclose()
+
+
 def _search_adapter(
     executor: JsonRequester, base: str = "https://api.test"
-) -> web_search.ContextDevWebSearch:
-    return web_search.ContextDevWebSearch(
+) -> search.ContextDevWebSearch:
+    return search.ContextDevWebSearch(
         name="context_dev", api_url=base, secret=SecretValue("PRIVATE_AUTH"), http_executor=executor
     )
 
@@ -56,7 +103,7 @@ async def test_context_dev_search_posts_metadata_only_request(base: str) -> None
     [request] = executor.requests
     assert (request.method, request.url, request.stage) == (
         "POST",
-        base.rstrip("/") + "/v1/web/search",
+        base.rstrip("/") + "/v1/search",
         "search",
     )
     assert request.headers == {"Authorization": "Bearer PRIVATE_AUTH"}
@@ -151,14 +198,40 @@ async def test_context_dev_search_preserves_partial_hits_and_counts(
     ]
 
 
+@pytest.mark.parametrize(
+    ("failure", "attempts"), [(401, 1), (404, 1), ("timeout", 2), ("decode", 1)]
+)
+async def test_search_failures_never_fall_back_to_the_previous_route(
+    failure: int | str, attempts: int
+) -> None:
+    paths: list[str] = []
+
+    def fail(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if failure == "timeout":
+            raise httpx.ReadTimeout("unavailable", request=request)
+        if failure == "decode":
+            return httpx.Response(200, content=b"not JSON")
+        assert isinstance(failure, int)
+        return httpx.Response(failure)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail)) as client:
+        executor = HttpExecutor(client, RetryPolicy(2, 0, 0, 5), provider_name="context_dev")
+        with pytest.raises(ExecutionFailure):
+            await _search_adapter(executor, "https://api.test/prefix/").search("graph")
+    assert paths == ["/prefix/v1/search"] * attempts
+
+
 async def test_context_dev_search_rejects_explicit_business_error(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.DEBUG)
+    # https://docs.context.dev/optimization/troubleshooting.md
+    # Simulate the documented quota error in a 2xx envelope with misleading results.
     payload = {
-        "error_code": "INVALID_INPUT",
-        "message": "invalid input",
-        "request_id": "PRIVATE_ID",
+        "error_code": "USAGE_EXCEEDED",
+        "message": "usage exceeded",
+        "request_id": "00000000-0000-4000-8000-000000000002",
         "results": [{"url": "https://example.test/", "markdown": "PRIVATE_BODY"}],
     }
     response = httpx.Response(200, json=payload)
@@ -169,12 +242,13 @@ async def test_context_dev_search_rejects_explicit_business_error(
     assert caught.value.code == ErrorCode.ALL_PROVIDERS_FAILED
     code = caught.value.diagnostics["upstream_code"]
     assert isinstance(code, DiagnosticText)
-    assert code.text == "INVALID_INPUT"
+    assert code.text == "USAGE_EXCEEDED"
     selected = caught.value.diagnostics["upstream_message"]
     assert isinstance(selected, DiagnosticText)
-    assert selected.text == "invalid input"
+    assert selected.text == "usage exceeded"
     formatter = KeyValueFormatter(SecretRedactor([SecretValue("PRIVATE_AUTH")]))
     rendered = without_debug_body_previews("\n".join(formatter.format(r) for r in caplog.records))
+    assert str(payload["request_id"]) not in rendered
     assert "PRIVATE_" not in rendered
 
 
@@ -230,7 +304,7 @@ async def test_context_dev_search_diagnostic_exception_preserves_success(
     def unavailable(response: ResponseContext[object]) -> dict[str, object]:
         raise ValueError("diagnostics unavailable")
 
-    monkeypatch.setattr(web_search, "_search_response_diagnostics", unavailable)
+    monkeypatch.setattr(search, "_search_response_diagnostics", unavailable)
     url = "https://example.test/"
     response = httpx.Response(200, json={"results": [{"url": url}]})
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
@@ -244,7 +318,7 @@ async def test_context_dev_search_diagnostic_exception_preserves_business_failur
     def unavailable(root: object) -> dict[str, object]:
         raise ValueError("diagnostics unavailable")
 
-    monkeypatch.setattr(web_search, "_error_fields", unavailable)
+    monkeypatch.setattr(search, "_error_fields", unavailable)
     response = httpx.Response(200, json={"error_code": "INVALID_INPUT", "message": "wrong input"})
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as client:
         executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 5), provider_name="context_dev")

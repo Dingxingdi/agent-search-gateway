@@ -9,13 +9,17 @@ import httpx
 import pytest
 
 import agent_search_gateway
+from agent_search_gateway.config import AgentCredential
 from agent_search_gateway.config.loader import load_toml, resolve_retry_policy
 from agent_search_gateway.contracts.execution import KeywordSearchProvider
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.errors import ConfigFailure, ProtocolFailure
+from tests.integration import _live_nimble_context_valyu as probes
 from tests.integration import test_live_brightdata as brightdata
+from tests.integration import test_live_context_dev as context_dev
 from tests.integration import test_live_dblp as dblp
 from tests.integration import test_live_mixed_instance_protocols as mixed
+from tests.integration import test_live_nimble as nimble
 from tests.integration import test_live_rate_limits_and_inputs as academic
 from tests.integration import test_live_tavily_and_openai as tavily
 from tests.integration import test_live_zenrows_decodo as zenrows
@@ -83,18 +87,25 @@ def test_mixed_probe_preserves_one_provider_and_shared_credentials(
     source = path.read_text(encoding="utf-8")
     config = live.mixed_config(env, "openai")
     (provider,) = config.providers
-    assert [row.key.instance for row in provider.instances] == ["answer", "chat"]
+    answer, chat, web = provider.instances
+    assert [row.key.instance for row in (answer, chat)] == ["answer", "chat"]
+    assert config.fetch_llm.public_pool.keys == (answer.key, chat.key)
+    assert answer.interface == chat.interface == "processing"
+    assert web.enabled and web.interface == "web"
     assert provider.name == "gateway" and not provider.use_proxy
     assert provider.credential_strategy == "fill_first"
-    assert [member.api_key_env for member in provider.credentials] == ["MEMBER_A", "MEMBER_B"]
+    assert [member.api_key_env for member in provider.http_credentials] == ["MEMBER_A", "MEMBER_B"]
     assert [member.max_concurrency for member in provider.credentials] == [2, 3]
     assert config.retry == resolve_retry_policy(load_toml(live.TEMPLATE))
     assert config.input_limits.llm_request_body_bytes == 8192
     assert provider.credentials[0].rate_policy.windows[0].requests == 7
     cross = live.mixed_config(env, "cross")
     (other,) = cross.providers
-    assert [row.key.instance for row in other.instances] == ["answer", "other"]
-    assert other.instances[-1].defaults == {"max_tokens": 64}
+    answer, messages, web = other.instances
+    assert [row.key.instance for row in (answer, messages)] == ["answer", "other"]
+    assert cross.fetch_llm.public_pool.keys == (answer.key, messages.key)
+    assert messages.defaults == {"max_tokens": 64}
+    assert web.enabled and web.interface == "web"
     assert path.read_text(encoding="utf-8") == source
 
 
@@ -446,7 +457,7 @@ def test_uses_worktree_template_and_only_the_selected_member(
     selected, post = config.providers
     assert selected.name == "tavily" and [row.interface for row in selected.instances] == ["web"]
     assert [row.interface for row in post.instances] == ["processing"] and not config.fetch_order
-    (member,) = selected.credentials
+    (member,) = selected.http_credentials
     assert member.api_key_env == "OTHER_REF"
     assert member.options["api_url"] == "https://changed.example.test"
     assert member.rate_policy.windows[0].requests == 7
@@ -473,7 +484,7 @@ def test_anonymous_dblp_probe_removes_only_the_template_app() -> None:
         ] and not config.fetch_order
         assert config.retry.max_attempts == 1
         assert config.retry.request_timeout_seconds == 15
-        (member,) = provider.credentials
+        (member,) = provider.http_credentials
         assert member.options["api_url"] == "https://api.dblp.org/v1/search/publ/api"
         body = provider.instances[0].defaults
         policy = member.rate_policy
@@ -489,13 +500,46 @@ def test_anonymous_dblp_probe_removes_only_the_template_app() -> None:
             assert windows == [(20, 10), (120, 60)]
 
 
+@pytest.mark.parametrize(
+    ("case", "instance", "endpoint", "base"),
+    [
+        (nimble.SEARCH, "search", "search", "https://api.nimbleway.com"),
+        (nimble.FETCH, "extract", "extract", "https://api.nimbleway.com"),
+        (context_dev.SEARCH, "web_search", "search", "https://api.context.dev"),
+        (context_dev.FETCH, "web_scrape", "web_scrape", "https://api.context.dev"),
+    ],
+)
+def test_probe_selects_original_instance_and_checks_template_before_override(
+    case: probes.Case,
+    instance: str,
+    endpoint: str,
+    base: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ref = live.key_env(case.provider)
+    config = probes._resolved(case, None, ref, "fixture")
+    native, _ = config.providers
+    (row,) = native.instances
+    assert row.key == InstanceKey(case.provider, instance) and row.endpoint == endpoint
+    assert native.http_credentials[0].options["api_url"] == base
+    assert config.retry.max_attempts == 2 and config.retry.request_timeout_seconds == 15
+
+    provider = live.provider_template(case.provider)
+    provider["credentials"][0]["api_url"] = "https://wrong.test"
+    monkeypatch.setattr(live, "provider_template", lambda name: provider)
+    with pytest.raises(ConfigFailure, match="template base"):
+        probes._resolved(case, "https://mock.test", ref, "fixture")
+
+
 def test_one_probe_cannot_modify_the_next() -> None:
     before = live.provider_template("zenrows")
     config = zenrows._resolved("zenrows", "search", "fixture")
     assert config.retry.max_attempts == 1
+    assert config.providers[0].instances[0].endpoint == "fetch"
     assert config.providers[0].instances[0].defaults == {"mode": "auto"}
     fetch = zenrows._resolved("zenrows", "fetch", "fixture")
     assert [row.interface for row in fetch.providers[0].instances] == ["fetch"]
+    assert fetch.providers[0].instances[0].endpoint == "fetch"
     assert fetch.providers[0].instances[0].defaults == {}
     env = stub_environment(before)
     basic = live.build_live_config(InstanceKey("zenrows", "web"), env)
@@ -542,7 +586,8 @@ enabled = false
 def test_generated_probe_uses_the_selected_row_without_a_sibling_or_agent_key() -> None:
     agent = live.build_live_config(InstanceKey("antigravity", "web"), {})
     runner, _ = agent.providers
-    assert not runner.credentials
+    assert runner.credentials == (AgentCredential(max_concurrency=1),)
+    assert not runner.http_credentials
     assert [row.key for row in runner.instances] == [InstanceKey("antigravity", "web")]
     key = InstanceKey("openai_main", "web")
     llm = live.build_live_config(key, {live.key_env("openai_main"): "synthetic"})

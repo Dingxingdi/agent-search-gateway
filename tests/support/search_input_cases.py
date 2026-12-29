@@ -85,7 +85,7 @@ WEB_CASES = (
         _google(Q, bright=True),
     ),
     InputCase(("scrape_do", "google_search", "web"), {"q": K}, {"q": Q}, {"q": Q}),
-    InputCase(("zenrows", "scrape", "web"), _google(K), _google(Q), _google(Q)),
+    InputCase(("zenrows", "fetch", "web"), _google(K), _google(Q), _google(Q)),
     InputCase(("decodo", "search", "web"), _query(K), _query(Q), _query(Q)),
     InputCase(("scrapingdog", "google", "web"), _query(K), _query(Q), _query(Q)),
     InputCase(("scrapegraphai", "search", "web"), _query(K), _query(Q), _query(Q)),
@@ -127,7 +127,7 @@ WEB_CASES = (
     ),
     InputCase(("langsearch", "web_search", "web"), _query(K), _query(Q), _query(Q)),
     InputCase(("nimble", "search", "web"), _query(K), _query(Q), _query(Q)),
-    InputCase(("context_dev", "web_search", "web"), _query(K), _query(Q), _query(Q)),
+    InputCase(("context_dev", "search", "web"), _query(K), _query(Q), _query(Q)),
     InputCase(("valyu", "search", "web"), _query(K), _query(Q), _query(K), both_query=K),
     InputCase(("apify", "web_search", "web"), _query(K), _query(Q), _query(Q)),
     InputCase(
@@ -235,26 +235,39 @@ def assert_request(
     *,
     origin: str = "https://api.example.test",
 ) -> None:
-    assert request.method == case.method
-    assert request.url.copy_with(query=None) == origin + case.path
+    assert request.method == case.method, f"expected method {case.method}, got {request.method}"
+    url = request.url.copy_with(query=None)
+    assert url.copy_with(path="/") == httpx.URL(origin + "/"), f"expected origin {origin}"
+    # HTTP sends "/" for both an empty base path and an explicit root.
+    path = case.path or "/"
+    assert url.raw_path == path.encode("ascii"), f"expected path {path}, got {url.raw_path!r}"
     for name, value in case.headers.items():
-        assert request.headers.get_list(name) == [value]
-    if not case.headers or "X-No-Cache" in case.headers:
-        assert "authorization" not in request.headers
-        assert "x-api-key" not in request.headers
+        assert request.headers.get_list(name) == [value], f"incorrect or repeated header {name}"
+    auth_names = {"authorization", "x-api-key", "x-subscription-token", "sgai-apikey"}
+    expected_auth = auth_names.intersection(name.lower() for name in case.headers)
+    actual_auth = {
+        name
+        for name, value in request.headers.multi_items()
+        if name in auth_names or "PRIVATE_AUTH" in value
+    }
+    assert actual_auth == expected_auth, f"unexpected authentication headers: {actual_auth}"
     if case.method == "GET":
-        assert request.content == b""
-        assert request.url.params.multi_items() == list(expected.items())
-        assert request.url.query == urlencode(expected).encode("ascii")
+        assert request.content == b"", "unexpected GET body"
+        assert request.url.params.multi_items() == list(expected.items()), "wrong query items"
+        assert request.url.query == urlencode(expected).encode("ascii"), "wrong query encoding"
         return
-    assert not request.url.query
-    assert request.headers["content-type"] == "application/json"
+    assert not request.url.query, "unexpected POST query"
+    assert request.headers.get_list("content-type") == ["application/json"], "wrong body type"
     actual = json.loads(request.content, object_pairs_hook=unique_fields)
     # Python equality alone cannot tell false from zero or an integer from a float.
-    assert json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
+    assert json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True), (
+        f"wrong JSON values or types for {case.method} {path}"
+    )
 
 
-def assert_youcom_rpc(request: httpx.Request, tool: str, arguments: dict[str, object]) -> str:
+def assert_youcom_rpc(
+    request: httpx.Request, tool: str, arguments: dict[str, object], *, instance: str = "youcom"
+) -> str:
     assert request.method == "POST"
     assert str(request.url) == YOU_FREE
     assert request.headers.get_list("content-type") == ["application/json"]
@@ -264,6 +277,8 @@ def assert_youcom_rpc(request: httpx.Request, tool: str, arguments: dict[str, ob
     assert request.headers.get_list("mcp-name") == [tool]
     assert not {"authorization", "x-api-key", "cookie", "mcp-session-id"} & request.headers.keys()
     body = json.loads(request.content, object_pairs_hook=unique_fields)
+    actual_tool = body["params"]["name"]
+    assert actual_tool == tool, f"{instance} expected {tool}, got {actual_tool}"
     rpc_id = body["id"]
     assert isinstance(rpc_id, str) and rpc_id
     expected = {
@@ -308,3 +323,58 @@ def youcom_reply(
             headers={"content-type": "text/event-stream"},
         )
     return httpx.Response(200, json=envelope)
+
+
+def vercel_headers(key: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {key}",
+        "ai-gateway-auth-method": "api-key",
+        "ai-gateway-protocol-version": "0.0.1",
+        "ai-language-model-specification-version": "4",
+        "ai-language-model-id": "recursive/flint-v1.1",
+        "ai-language-model-streaming": "false",
+    }
+
+
+def vercel_body(tool: str, prompt: str, args: Fields) -> Fields:
+    return {
+        "prompt": [{"role": "user", "content": [{"type": "text", "text": prompt}]}],
+        "tools": [
+            {
+                "type": "provider",
+                "id": f"gateway.{tool}",
+                "name": tool,
+                "args": args,
+            }
+        ],
+        "toolChoice": {"type": "required"},
+        "maxOutputTokens": 3072,
+        "providerOptions": {
+            "gateway": {"has": ["tool-use"], "models": ["nvidia/nemotron-3.5-lightning-free"]}
+        },
+    }
+
+
+def vercel_reply(tool: str, inputs: dict[str, str], result: dict[str, object]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "content": [
+                {"type": "reasoning", "text": "IGNORE_REASONING"},
+                {
+                    "type": "tool-call",
+                    "toolName": tool,
+                    "toolCallId": "c1",
+                    "providerExecuted": True,
+                    "input": inputs,
+                },
+                {
+                    "type": "tool-result",
+                    "toolName": tool,
+                    "toolCallId": "c1",
+                    "result": result,
+                },
+                {"type": "text", "text": "IGNORE_ANSWER"},
+            ],
+        },
+    )

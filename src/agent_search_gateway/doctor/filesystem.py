@@ -1,11 +1,11 @@
 """Probe existing or creatable directories without leaving runtime artifacts."""
 
+import errno
 import os
 import secrets
 from collections.abc import Callable
 from pathlib import Path
 
-from ..observability import normalize_log_reason
 from .report import DoctorCheck, DoctorStatus
 
 DirectoryProbe = Callable[[Path], DoctorCheck]
@@ -16,6 +16,7 @@ def probe_directory_writable(path: Path) -> DoctorCheck:
     while True:
         try:
             candidate.lstat()
+            is_directory = candidate.is_dir()
         except FileNotFoundError:
             parent = candidate.parent
             if parent == candidate:
@@ -32,7 +33,7 @@ def probe_directory_writable(path: Path) -> DoctorCheck:
             )
         break
 
-    if not candidate.is_dir():
+    if not is_directory:
         if candidate == path:
             return DoctorCheck(
                 DoctorStatus.FAIL,
@@ -53,37 +54,48 @@ def probe_directory_writable(path: Path) -> DoctorCheck:
 
 def _probe_existing_directory(directory: Path, *, target: Path) -> DoctorCheck:
     probe_file = directory / f".agent-search-gateway-doctor-{secrets.token_hex(8)}"
-    identity: os.stat_result | None = None
-    result = DoctorCheck(DoctorStatus.OK, f"directory writable: {target}")
     try:
         descriptor = os.open(probe_file, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            identity = os.fstat(descriptor)
-            payload = b"probe"
-            if os.write(descriptor, payload) != len(payload):
-                raise OSError("incomplete probe write")
+    except OSError as exc:
+        return DoctorCheck(
+            DoctorStatus.FAIL, f"directory probe creation failed: {target}: {_safe_os_reason(exc)}"
+        )
+
+    failures: list[str] = []
+    try:
+        stage = "write"
+        payload = b"probe"
+        if os.write(descriptor, payload) != len(payload):
+            failures.append(f"directory probe write failed: {target}: incomplete write")
+        else:
+            stage = "readback"
             os.lseek(descriptor, 0, os.SEEK_SET)
             if os.read(descriptor, len(payload)) != payload:
-                raise OSError("probe readback failed")
-        finally:
-            os.close(descriptor)
+                failures.append(f"directory probe readback failed: {target}: content mismatch")
     except OSError as exc:
-        result = DoctorCheck(
-            DoctorStatus.FAIL,
-            f"directory is not writable: {target}: {_safe_os_reason(exc)}",
-        )
-    if identity is not None:
+        failures.append(f"directory probe {stage} failed: {target}: {_safe_os_reason(exc)}")
+    finally:
+        # Keep the inode alive until we have checked and removed our own entry.
         try:
-            if not os.path.samestat(identity, probe_file.lstat()):
-                raise OSError("probe file was replaced")
-            probe_file.unlink()
+            if os.path.samestat(os.fstat(descriptor), probe_file.lstat()):
+                probe_file.unlink()
+            else:
+                failures.append(
+                    f"directory probe cleanup failed: {target}: probe file was replaced"
+                )
         except OSError as exc:
-            return DoctorCheck(
-                DoctorStatus.FAIL,
-                f"directory probe cleanup failed: {target}: {_safe_os_reason(exc)}",
-            )
-    return result
+            failures.append(f"directory probe cleanup failed: {target}: {_safe_os_reason(exc)}")
+        finally:
+            try:
+                os.close(descriptor)
+            except OSError as exc:
+                failures.append(f"directory probe close failed: {target}: {_safe_os_reason(exc)}")
+    if failures:
+        return DoctorCheck(DoctorStatus.FAIL, "; ".join(failures))
+    return DoctorCheck(DoctorStatus.OK, f"directory writable: {target}")
 
 
 def _safe_os_reason(exc: OSError) -> str:
-    return normalize_log_reason(str(exc) or type(exc).__name__, max_chars=300)
+    if isinstance(exc, PermissionError):
+        return "permission denied"
+    return errno.errorcode.get(exc.errno, "OS error") if exc.errno is not None else "OS error"

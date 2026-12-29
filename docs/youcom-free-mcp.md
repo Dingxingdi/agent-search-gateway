@@ -18,6 +18,9 @@ disabled REST configuration. To use only free MCP, replace the entire
 ```toml
 [providers.youcom]
 
+[[providers.youcom.credentials]]
+api_url = "https://api.you.com/mcp/free"
+
 [[providers.youcom.instances]]
 name = "search"
 interface = "web"
@@ -29,9 +32,6 @@ name = "contents"
 interface = "fetch"
 endpoint = "contents"
 enabled = true
-
-[[providers.youcom.credentials]]
-api_url = "https://api.you.com/mcp/free"
 ```
 
 The same copyable table is available in
@@ -47,8 +47,10 @@ request.
 
 Use the exact complete URL `https://api.you.com/mcp/free`. The adapter sends MCP
 tool calls to that endpoint without appending REST Search or Fetch paths.
-The `search` and `contents` instances share the same member. When replacing
-a customized table, preserve its instance names or update Search selectors,
+The `search` and `contents` instances share the same member. The credential URL
+selects the transport. The instance endpoints stay `search` and `contents`.
+Keep using the Gateway’s own `search` and `fetch` tools. When replacing a
+customized table, preserve its instance names or update Search selectors,
 Fetch order and option keys that refer to them. With the names above, select
 Search with `asg search --keywords retrieval --providers '{"youcom":[{"instance":"search"}]}'`.
 
@@ -62,6 +64,8 @@ service deployment is needed.
 
 After editing, run `asg doctor` with the matching version. Once it succeeds,
 run `asg stop`, then `asg start`. Check `asg status` from another terminal.
+If you use the Gateway's MCP server, compare its `status` result too.
+`asg doctor --verbose` shows the configuration on disk.
 A restart clears local quota counters, cooldowns and cached content. The
 upstream daily allowance still applies. You can `fetch` a known HTTP(S) URL
 directly.

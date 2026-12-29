@@ -1,7 +1,7 @@
 import asyncio
 import gzip
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from functools import partial
 from io import StringIO
 from pathlib import Path
@@ -12,11 +12,117 @@ import httpx
 import pytest
 
 from agent_search_gateway.config import load_toml
-from agent_search_gateway.doctor import DoctorCheck, DoctorStatus, health, render_doctor
+from agent_search_gateway.doctor import (
+    DoctorCheck,
+    DoctorStatus,
+    health,
+    probe_directory_writable,
+    render_doctor,
+)
 from agent_search_gateway.doctor import checks as doctor
 from agent_search_gateway.doctor.health import _probe_open_websearch_health
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.doctor._support import environment_name, write_instance_config
+
+
+def _record_clients(
+    monkeypatch: pytest.MonkeyPatch, handler: Callable[[httpx.Request], httpx.Response]
+) -> list[httpx.AsyncClient]:
+    make_client = partial(httpx.AsyncClient, transport=httpx.MockTransport(handler))
+    clients: list[httpx.AsyncClient] = []
+
+    def create_client(**kwargs: Any) -> httpx.AsyncClient:
+        client = make_client(**kwargs)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(httpx, "AsyncClient", create_client)
+    return clients
+
+
+async def test_invalid_shared_preflight_skips_health_but_checks_each_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    write_instance_config(paths.config_file)
+    with paths.config_file.open("a") as config:
+        config.write(
+            """
+[providers.open_websearch]
+credentials = [{}, {api_url = "https://second.test/base"}]
+[[providers.open_websearch.instances]]
+name = "first"
+interface = "web"
+endpoint = "search"
+enabled = true
+[[providers.open_websearch.instances]]
+name = "second"
+interface = "web"
+endpoint = "search"
+enabled = true
+[[providers.antigravity.credentials]]
+command = "agy"
+[[providers.antigravity.instances]]
+name = "web"
+interface = "web"
+enabled = true
+"""
+        )
+    env = {environment_name(): "present", "PATH": str(tmp_path)}
+    requests: list[tuple[str, str]] = []
+    inspected: list[Path] = []
+    directories = [paths.socket_file.parent, paths.results_dir, paths.logs_dir]
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert not {"authorization", "proxy-authorization", "cookie"}.intersection(request.headers)
+        assert request.content == b""
+        requests.append((request.method, str(request.url)))
+        if request.url.host == "127.0.0.1":
+            return httpx.Response(503, text="private-response")
+        return httpx.Response(200, json={"status": "ok", "data": {"daemon": "running"}})
+
+    def inspect(path: Path) -> DoctorCheck:
+        inspected.append(path)
+        if path == paths.results_dir:
+            with monkeypatch.context() as guard:
+                guard.setattr(Path, "lstat", Mock(side_effect=PermissionError("private-reason")))
+                return probe_directory_writable(path)
+        return probe_directory_writable(path)
+
+    _record_clients(monkeypatch, respond)
+    invalid = await doctor.run_doctor(paths, environ=env, directory_probe=inspect)
+    assert invalid.exit_code == 1
+    assert any("providers.antigravity.credentials[0].command" in c.message for c in invalid.checks)
+    assert inspected == directories
+    assert requests == []
+
+    inspected.clear()
+    command = tmp_path / "agy"
+    command.touch(mode=0o700)
+    report = await doctor.run_doctor(paths, environ=env, directory_probe=inspect)
+    assert inspected == directories
+    assert requests == [
+        ("GET", "http://127.0.0.1:3210/health"),
+        ("GET", "https://second.test/base/health"),
+    ]
+    assert report.exit_code == 1
+    assert report.checks[-2:] == (
+        DoctorCheck(
+            DoctorStatus.FAIL,
+            "providers.open_websearch.credentials[0]: open-webSearch daemon unhealthy (503)",
+        ),
+        DoctorCheck(
+            DoctorStatus.OK,
+            "providers.open_websearch.credentials[1]: open-webSearch daemon healthy",
+        ),
+    )
+    for result in (invalid, report):
+        assert any(
+            c.status is DoctorStatus.FAIL and str(paths.results_dir) in c.message
+            for c in result.checks
+        )
+        assert "private-reason" not in repr(result)
+        assert "private-response" not in repr(result)
 
 
 async def test_multiple_instances_probe_each_member_once(
@@ -89,7 +195,8 @@ enabled = true
     assert report.exit_code == 1
     assert report.checks[0].message == f"configuration invalid: {caught.value.message}"
     assert "providers.open_websearch.instances[2]" in report.checks[0].message
-    assert report.checks[1:] == tuple(
+    assert all(check.status is DoctorStatus.INFO for check in report.checks[1:-3])
+    assert report.checks[-3:] == tuple(
         DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
         for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
     )
@@ -214,15 +321,7 @@ async def test_doctor_reports_malformed_health_response_and_finishes(
 
     response = httpx.Response(code, headers=headers, stream=httpx.ByteStream(body))
     handler = Mock(return_value=response)
-    make_client = partial(httpx.AsyncClient, transport=httpx.MockTransport(handler))
-    clients: list[httpx.AsyncClient] = []
-
-    def create_client(**kwargs: Any) -> httpx.AsyncClient:
-        client = make_client(**kwargs)
-        clients.append(client)
-        return client
-
-    monkeypatch.setattr(httpx, "AsyncClient", create_client)
+    clients = _record_clients(monkeypatch, handler)
     report = await doctor.run_doctor(paths, environ={environment_name(): "present"})
 
     assert report.checks[-1] == _member_health(
@@ -234,9 +333,10 @@ async def test_doctor_reports_malformed_health_response_and_finishes(
         "GET",
         "http://127.0.0.1:3210/health",
     )
-    (client,) = clients
+    preflight, client = clients
+    assert preflight.trust_env and preflight.is_closed
+    assert not client.trust_env and client.is_closed
     assert response.is_closed
-    assert client.is_closed
 
 
 @pytest.mark.parametrize(
@@ -395,9 +495,10 @@ async def test_health_requires_exact_success_envelope(
     )
 
 
+@pytest.mark.parametrize("compressed", [False, True], ids=["plain", "gzip"])
 @pytest.mark.parametrize("extra", [0, 1], ids=["at-limit", "over-limit"])
 async def test_doctor_limits_decoded_health_body_and_finishes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: int, compressed: bool
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
     write_instance_config(paths.config_file)
@@ -409,20 +510,21 @@ async def test_doctor_limits_decoded_health_body_and_finishes(
         )
 
     envelope = b'{"status":"ok","data":{"daemon":"running"}}'
-    compressed = gzip.compress(envelope.ljust(64 * 1024 + extra))
+    body = envelope.ljust(64 * 1024 + extra)
+    wire = gzip.compress(body) if compressed else body
+    headers = {"Content-Encoding": "gzip"} if compressed else {}
     consumed_tail = False
 
     class Chunks(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
             nonlocal consumed_tail
-            yield compressed[:10]
-            yield compressed[10:]
+            yield wire[:10]
+            yield wire[10:]
             consumed_tail = True
             yield b""
 
-    response = httpx.Response(200, headers={"Content-Encoding": "gzip"}, stream=Chunks())
-    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response))
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client)
+    response = httpx.Response(200, headers=headers, stream=Chunks())
+    clients = _record_clients(monkeypatch, lambda request: response)
     report = await doctor.run_doctor(paths, environ={environment_name(): "present"})
 
     expected = (
@@ -432,7 +534,10 @@ async def test_doctor_limits_decoded_health_body_and_finishes(
     )
     assert report.checks[-1] == _member_health(expected)
     assert consumed_tail is (extra == 0)
-    assert response.is_closed and client.is_closed
+    preflight, client = clients
+    assert preflight.trust_env and preflight.is_closed
+    assert not client.trust_env and client.is_closed
+    assert response.is_closed
 
 
 async def test_health_rejects_success_if_parsing_crosses_deadline(
@@ -551,6 +656,34 @@ async def test_health_cancellation_propagates_and_closes_client(
     assert client.is_closed
 
 
+async def test_health_cancellation_while_reading_closes_stream_and_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reading = asyncio.Event()
+    closed = asyncio.Event()
+
+    class BlockedBody(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"{"
+            reading.set()
+            await asyncio.Event().wait()
+
+        async def aclose(self) -> None:
+            closed.set()
+
+    response = httpx.Response(200, stream=BlockedBody())
+    clients = _record_clients(monkeypatch, lambda request: response)
+    async with asyncio.timeout(1):
+        task = asyncio.create_task(_probe_open_websearch_health("https://example.test"))
+        await reading.wait()
+        task.cancel("cancel-body")
+        with pytest.raises(asyncio.CancelledError, match="cancel-body"):
+            await task
+
+    (client,) = clients
+    assert closed.is_set() and response.is_closed and client.is_closed
+
+
 async def test_doctor_checks_each_open_websearch_endpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -595,7 +728,7 @@ async def test_doctor_checks_each_open_websearch_endpoint(
         ),
     )
     rendered = StringIO()
-    render_doctor(report, rendered)
+    render_doctor(report, rendered, verbose=True)
     assert all(
         value not in repr(report) and value not in rendered.getvalue()
         for value in (

@@ -161,7 +161,7 @@ class _Observer:
         if not identity or not credential or identity.provider != credential.provider:
             raise ValueError("Missing workflow identity")
         provider = self.providers[credential.provider]
-        member = provider.credentials[credential.index]
+        member = provider.http_credentials[credential.index]
         base = str(member.options["api_url"]).rstrip("/")
         payload = json.loads(request.content)
         if provider.name == "tavily":

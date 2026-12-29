@@ -1,6 +1,21 @@
 {
   "results": [
-    {"url": "https://example.test/first", "title": "First", "description": "First description"},
-    {"url": "https://example.test/second", "title": "Second", "description": "Second description"}
-  ]
+    {
+      "url": "https://example.test/first",
+      "title": "First",
+      "description": "First description",
+      "published_at": "2026-01-15T18:30:00Z",
+      "entities": [],
+      "highlights": ["A separate highlighted passage"]
+    },
+    {
+      "url": "https://example.test/second",
+      "title": "Second",
+      "description": "Second description",
+      "published_at": null,
+      "entities": []
+    }
+  ],
+  "next_cursor": null,
+  "request_id": "00000000-0000-4000-8000-000000000001"
 }

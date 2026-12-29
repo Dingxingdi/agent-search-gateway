@@ -764,7 +764,7 @@ async def test_doctor_reports_each_member_and_rejects_legacy_schema(
         "[[providers.jina.credentials]]\napi_url = 'https://member-two.test'\n"
     )
     paths.config_file.write_text(valid)
-    code, stdout, stderr = await _filtering_cli(paths, ["doctor"])
+    code, stdout, stderr = await _filtering_cli(paths, ["doctor", "--verbose"])
     assert (code, stderr) == (0, "")
     for label in (
         "providers.jina.credentials[0]",

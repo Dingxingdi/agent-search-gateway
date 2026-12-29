@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
-from agent_search_gateway.doctor import DoctorCheck, DoctorStatus
+from agent_search_gateway.doctor import DoctorCheck, DoctorReport, DoctorStatus
 from agent_search_gateway.doctor.checks import run_doctor
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.doctor._support import environment_name, write_instance_config
@@ -28,6 +28,15 @@ def socket_directory() -> Iterator[Path]:
         yield Path(directory)
 
 
+@pytest.fixture
+def socket_paths(socket_directory: Path) -> RuntimePaths:
+    return RuntimePaths(
+        socket_directory / "config.toml",
+        socket_directory / "s.sock",
+        socket_directory / "results",
+    )
+
+
 def _entry_identity(path: Path) -> tuple[int, int, int]:
     entry = path.lstat()
     return entry.st_dev, entry.st_ino, stat.S_IFMT(entry.st_mode)
@@ -37,24 +46,17 @@ def _forbidden_connection(*args: object, **kwargs: object) -> None:
     raise AssertionError("doctor must not connect to the Gateway Unix socket")
 
 
-@pytest.mark.parametrize("entry_type", ["missing", "live", "stale", "regular"])
-async def test_doctor_is_independent_of_gateway_socket_state(
-    socket_directory: Path, monkeypatch: pytest.MonkeyPatch, entry_type: str
-) -> None:
-    paths = RuntimePaths(
-        socket_directory / "config.toml",
-        socket_directory / "s.sock",
-        socket_directory / "results",
-    )
-    write_instance_config(paths.config_file)
+async def _check_independent(
+    paths: RuntimePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    entry_type: str,
+    env: dict[str, str],
+) -> DoctorReport:
     config_bytes = paths.config_file.read_bytes()
     server: asyncio.AbstractServer | None = None
     writers: list[asyncio.StreamWriter] = []
-    connections = 0
 
     def handler(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        nonlocal connections
-        connections += 1
         writers.append(writer)
         writer.close()
 
@@ -72,32 +74,10 @@ async def test_doctor_is_independent_of_gateway_socket_state(
             guard.setattr(
                 asyncio.get_running_loop(), "create_unix_connection", _forbidden_connection
             )
-            report = await run_doctor(paths, environ={environment_name(): "synthetic-value"})
+            report = await run_doctor(paths, environ=env)
 
-        assert report.exit_code == 0
         assert not any(check.message.startswith(_GATEWAY_DIAGNOSTICS) for check in report.checks)
-        assert report.checks == (
-            DoctorCheck(DoctorStatus.OK, "configuration valid"),
-            DoctorCheck(
-                DoctorStatus.INFO,
-                "providers.primary.instances[0]: interface=processing",
-            ),
-            DoctorCheck(
-                DoctorStatus.INFO,
-                "providers.primary: credential_strategy=round_robin",
-            ),
-            DoctorCheck(DoctorStatus.OK, "providers.primary.credentials[0]: configuration valid"),
-            DoctorCheck(
-                DoctorStatus.INFO,
-                "providers.primary.credentials[0]: max_concurrency=unlimited, "
-                "rate_limits=none, min_interval_seconds=none",
-            ),
-            DoctorCheck(DoctorStatus.OK, f"environment variable {environment_name()} is set"),
-            DoctorCheck(DoctorStatus.OK, f"directory writable: {paths.socket_file.parent}"),
-            DoctorCheck(DoctorStatus.OK, f"directory is creatable: {paths.results_dir}"),
-            DoctorCheck(DoctorStatus.OK, f"directory is creatable: {paths.logs_dir}"),
-        )
-        assert connections == 0
+        assert not writers
         if identity is None:
             assert not paths.socket_file.exists()
         else:
@@ -111,12 +91,51 @@ async def test_doctor_is_independent_of_gateway_socket_state(
         assert not paths.results_dir.exists()
         assert not paths.logs_dir.exists()
         assert not paths.debug_log_file.exists()
+        return report
     finally:
         if server is not None:
             server.close()
             await server.wait_closed()
         await asyncio.gather(*(writer.wait_closed() for writer in writers))
-        paths.socket_file.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("entry_type", ["missing", "live", "stale", "regular"])
+async def test_doctor_is_independent_of_gateway_socket_state(
+    socket_paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch, entry_type: str
+) -> None:
+    paths = socket_paths
+    write_instance_config(paths.config_file)
+    report = await _check_independent(
+        paths, monkeypatch, entry_type, {environment_name(): "synthetic-value"}
+    )
+    assert report.exit_code == 0
+    assert report.checks == (
+        DoctorCheck(DoctorStatus.OK, "configuration valid"),
+        DoctorCheck(
+            DoctorStatus.INFO,
+            "providers.primary.instances[0]: name=processing, enabled=true, "
+            "interface=processing, endpoint=chat_completions",
+        ),
+        DoctorCheck(
+            DoctorStatus.INFO,
+            "providers.primary.instances[1]: name=doctor-web, enabled=true, "
+            "interface=web, endpoint=chat_completions",
+        ),
+        DoctorCheck(
+            DoctorStatus.INFO,
+            "providers.primary: credential_strategy=round_robin",
+        ),
+        DoctorCheck(DoctorStatus.OK, "providers.primary.credentials[0]: configuration valid"),
+        DoctorCheck(
+            DoctorStatus.INFO,
+            "providers.primary.credentials[0]: max_concurrency=unlimited, "
+            "rate_limits=none, min_interval_seconds=none",
+        ),
+        DoctorCheck(DoctorStatus.OK, f"environment variable {environment_name()} is set"),
+        DoctorCheck(DoctorStatus.OK, f"directory writable: {paths.socket_file.parent}"),
+        DoctorCheck(DoctorStatus.OK, f"directory is creatable: {paths.results_dir}"),
+        DoctorCheck(DoctorStatus.OK, f"directory is creatable: {paths.logs_dir}"),
+    )
 
 
 async def test_doctor_invalid_socket_parent_still_fails(
@@ -157,51 +176,16 @@ async def test_doctor_invalid_socket_parent_still_fails(
 
 
 async def test_doctor_invalid_config_still_checks_directories_with_live_gateway(
-    socket_directory: Path, monkeypatch: pytest.MonkeyPatch
+    socket_paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    paths = RuntimePaths(
-        socket_directory / "config.toml",
-        socket_directory / "s.sock",
-        socket_directory / "results",
-    )
+    paths = socket_paths
     paths.config_file.write_text("invalid = [", encoding="utf-8")
-    config_bytes = paths.config_file.read_bytes()
-    writers: list[asyncio.StreamWriter] = []
-    connections = 0
-
-    def handler(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        nonlocal connections
-        connections += 1
-        writers.append(writer)
-        writer.close()
-
-    server = await asyncio.start_unix_server(handler, path=paths.socket_file)
-    try:
-        identity = _entry_identity(paths.socket_file)
-        with monkeypatch.context() as guard:
-            guard.setattr(
-                asyncio.get_running_loop(), "create_unix_connection", _forbidden_connection
-            )
-            report = await run_doctor(paths, environ={})
-
-        assert report.exit_code == 1
-        assert report.checks[0].status is DoctorStatus.FAIL
-        assert report.checks[0].message.startswith("config parse failed:")
-        assert report.checks[1:] == (
-            DoctorCheck(DoctorStatus.OK, f"directory writable: {paths.socket_file.parent}"),
-            DoctorCheck(DoctorStatus.OK, f"directory is creatable: {paths.results_dir}"),
-            DoctorCheck(DoctorStatus.OK, f"directory is creatable: {paths.logs_dir}"),
-        )
-        assert not any(check.message.startswith(_GATEWAY_DIAGNOSTICS) for check in report.checks)
-        assert connections == 0
-        assert _entry_identity(paths.socket_file) == identity
-        assert server.is_serving()
-        assert paths.config_file.read_bytes() == config_bytes
-        assert not paths.results_dir.exists()
-        assert not paths.logs_dir.exists()
-        assert not paths.debug_log_file.exists()
-    finally:
-        server.close()
-        await server.wait_closed()
-        await asyncio.gather(*(writer.wait_closed() for writer in writers))
-        paths.socket_file.unlink(missing_ok=True)
+    report = await _check_independent(paths, monkeypatch, "live", {})
+    assert report.exit_code == 1
+    assert report.checks[0].status is DoctorStatus.FAIL
+    assert report.checks[0].message.startswith("config parse failed:")
+    assert report.checks[1:] == (
+        DoctorCheck(DoctorStatus.OK, f"directory writable: {paths.socket_file.parent}"),
+        DoctorCheck(DoctorStatus.OK, f"directory is creatable: {paths.results_dir}"),
+        DoctorCheck(DoctorStatus.OK, f"directory is creatable: {paths.logs_dir}"),
+    )

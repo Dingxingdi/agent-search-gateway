@@ -36,6 +36,7 @@ from agent_search_gateway.url_normalization import normalize_url
 from tests.support.controlled import ManualClock
 from tests.support.http import RecordingJsonExecutor, recording_response_transport
 from tests.support.response_decoding import wire_decode_counts
+from tests.support.search_input_cases import vercel_body, vercel_headers
 from tests.support.web_diagnostics import WebEndpoints
 
 _ORIGIN = "https://ai-gateway.vercel.sh"
@@ -228,31 +229,8 @@ def _assert_gateway_request(
     assert request.params is None
     assert request.preview_bodies is False
     assert request.private_options is True
-    assert request.headers == {
-        "Authorization": f"Bearer {_KEY}",
-        "ai-gateway-auth-method": "api-key",
-        "ai-gateway-protocol-version": "0.0.1",
-        "ai-language-model-specification-version": "4",
-        "ai-language-model-id": "recursive/flint-v1.1",
-        "ai-language-model-streaming": "false",
-    }
-    tool = f"deepseek_{stage}"
-    assert request.json_body == {
-        "prompt": [{"role": "user", "content": [{"type": "text", "text": prompt}]}],
-        "tools": [
-            {
-                "type": "provider",
-                "id": f"gateway.{tool}",
-                "name": tool,
-                "args": args,
-            }
-        ],
-        "toolChoice": {"type": "required"},
-        "maxOutputTokens": 3072,
-        "providerOptions": {
-            "gateway": {"has": ["tool-use"], "models": ["nvidia/nemotron-3.5-lightning-free"]}
-        },
-    }
+    assert request.headers == vercel_headers(_KEY)
+    assert request.json_body == vercel_body(f"deepseek_{stage}", prompt, args)
 
 
 @pytest.mark.parametrize("api_url", _GATEWAY_ORIGINS)

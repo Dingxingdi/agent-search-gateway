@@ -136,11 +136,11 @@ async def run_command(
                 paths,
                 environ=os.environ if environ is None else environ,
             )
+            render_doctor(report, stdout, verbose=args.verbose)
+            return report.exit_code
         except Exception:
             write_text(stderr, "[fail] doctor internal error")
             return EXIT_ERROR
-        render_doctor(report, stdout)
-        return report.exit_code
 
     if args.command == "status":
         try:

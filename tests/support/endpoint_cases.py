@@ -1,6 +1,6 @@
 """Independent expectations for the native endpoint inventory."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from agent_search_gateway.contracts.instances import NativeInterface
 
@@ -15,7 +15,8 @@ class EndpointCase:
     interfaces: tuple[NativeInterface, ...]
 
 
-ENDPOINT_CASES = (
+# The pre-migration inventory is handwritten, independent of registry and templates.
+_ORIGINAL_CASES = (
     EndpointCase("tavily", "search", "web", ("web",)),
     EndpointCase("tavily", "extract", "fetch", ("fetch",)),
     EndpointCase("zhihu", "zhihu_search", "web", ("web",)),
@@ -83,8 +84,65 @@ ENDPOINT_CASES = (
     EndpointCase("yuanbao", "search_pro", "web", ("web",)),
 )
 
+_RENAMED = {("zenrows", "scrape"): "fetch", ("context_dev", "web_search"): "search"}
+
+ENDPOINT_CASES = tuple(
+    replace(case, endpoint=_RENAMED.get((case.provider, case.endpoint), case.endpoint))
+    for case in _ORIGINAL_CASES
+)
+
 BINDING_KEYS = tuple(
     (case.provider, case.endpoint, interface)
     for case in ENDPOINT_CASES
     for interface in case.interfaces
 )
+
+# Published configuration examples, including the two appendix-only providers.
+# The matrix routes these addresses exclusively through httpx.MockTransport.
+API_URLS = {
+    "tavily": "https://api.tavily.com",
+    "zhihu": "https://developer.zhihu.com",
+    "baiduqianfan": "https://qianfan.baidubce.com",
+    "alphaxiv": "https://api.alphaxiv.org/mcp/v1",
+    "valyu": "https://api.valyu.ai",
+    "brightdata": "https://ub.api.brightdata.com",
+    "zenrows": "https://api.zenrows.com",
+    "linkup": "https://api.linkup.so",
+    "parallel": "https://api.parallel.ai",
+    "tinyfish": "https://api.search.tinyfish.ai",
+    "youcom": "https://ydc-index.io",
+    "deepseek": "https://api.deepseek.com",
+    "apify": "https://web-search.apify.actor",
+    "arxiv": "https://export.arxiv.org/api/query",
+    "semantic_scholar": "https://api.semanticscholar.org/graph/v1",
+    "openalex": "https://api.openalex.org",
+    "dblp": "https://api.dblp.org/v1/search/publ/api",
+    "crossref": "https://api.crossref.org",
+    "core": "https://api.core.ac.uk/v3",
+    "unpaywall": "https://api.unpaywall.org/v2",
+    "firecrawl": "https://api.firecrawl.dev",
+    "exa": "https://api.exa.ai",
+    "anysearch": "https://api.anysearch.com",
+    "brave": "https://api.search.brave.com",
+    "epochal": "https://api.epochal.com",
+    "decodo": "https://data.decodo.com",
+    "scrape_do": "https://api.scrape.do",
+    "scraperapi": "https://api.scraperapi.com",
+    "scrapingant": "https://api.scrapingant.com",
+    "scrapingdog": "https://api.scrapingdog.com",
+    "scrapegraphai": "https://v2-api.scrapegraphai.com",
+    "serpapi": "https://serpapi.com",
+    "jina": "https://r.jina.ai",
+    "context_dev": "https://api.context.dev",
+    "doubao": "https://open.feedcoopapi.com/search_api",
+    "keenable": "https://api.keenable.ai",
+    "langsearch": "https://api.langsearch.com",
+    "nimble": "https://api.nimbleway.com",
+    "open_websearch": "http://127.0.0.1:3210",
+    "yuanbao": "https://api.wsa.cloud.tencent.com",
+}
+
+FETCH_API_URLS = {
+    "apify": "https://web-fetch.apify.actor",
+    "tinyfish": "https://api.fetch.tinyfish.ai",
+}

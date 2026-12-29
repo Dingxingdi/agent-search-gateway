@@ -113,6 +113,48 @@ def paths(tmp_path: Path) -> RuntimePaths:
     return RuntimePaths(tmp_path / "config.toml", tmp_path / "gateway.sock", tmp_path / "results")
 
 
+@pytest.mark.parametrize(
+    ("defaults", "override", "expected"),
+    [
+        ({}, {}, {}),
+        ({"limit": 10}, {}, {"limit": 10}),
+        ({"limit": 10}, {"limit": 1}, {"limit": 1}),
+        ({"limit": 10}, {"limit": 100}, {"limit": 100}),
+    ],
+)
+async def test_context_search_limit_on_the_wire(
+    paths: RuntimePaths,
+    defaults: dict[str, object],
+    override: dict[str, object],
+    expected: dict[str, object],
+) -> None:
+    bodies: list[object] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST" and request.url.path == "/v1/search"
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"results": [{"url": "https://hit.test/page"}]})
+
+    row = {
+        "name": "web_search",
+        "endpoint": "search",
+        "interface": "web",
+        "extra_body": defaults,
+    }
+    async with _gateway(
+        paths,
+        httpx.MockTransport(respond),
+        web=("context_dev",),
+        web_options={"context_dev": {"instances": [row]}},
+    ):
+        request = SearchRequest(
+            keywords=("query",),
+            providers={"context_dev": (SearchEntry(instance="web_search", extra_body=override),)},
+        )
+        assert isinstance(await send_request(paths.socket_file, request), SuccessResponse)
+    assert bodies == [{"query": "query", **expected}]
+
+
 @pytest.mark.parametrize("level", [logging.DEBUG, logging.WARNING], ids=["debug", "normal"])
 async def test_private_retry_and_plain_sibling_do_not_share_diagnostics(
     paths: RuntimePaths,
@@ -337,7 +379,7 @@ async def test_zenrows_explicit_auto_survives_retry_and_fallback(
     assert retry["status"] == 429 and retry["delay_source"] == "retry_after"
     previews = records.fields("upstream_body_preview")
     assert len(previews) == 5
-    assert all(row["endpoint"] == "scrape" and row["instance"] == "web" for row in previews)
+    assert all(row["endpoint"] == "fetch" and row["instance"] == "web" for row in previews)
     assert all(row["response_body_preview"] is None for row in previews)
 
 

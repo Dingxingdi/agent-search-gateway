@@ -753,6 +753,7 @@ async def test_selection_both_disabled_dispatches_neither_stage(paths: RuntimePa
         paths,
         _transport(calls, {}),
         web=("deepseek",),
+        include_chat_web=True,
         web_options={
             "deepseek": {
                 "instances": web_fetch_instances("search", "fetch", web=False, fetch=False)

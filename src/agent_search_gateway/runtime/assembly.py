@@ -17,6 +17,7 @@ from ..storage.result_writer import ResultWriter
 from ..storage.url_store import URLStore
 from .bindings import RuntimeBindings, bind_processing, build_bindings
 from .inventory import public_inventory
+from .preflight import PreparedDependencies
 from .privacy import OptionPrivacy
 from .resources import HttpClientFactory
 
@@ -36,9 +37,12 @@ class Runtime:
         config: ResolvedConfig,
         paths: RuntimePaths,
         *,
+        prepared: PreparedDependencies | None = None,
         http_client_factory: HttpClientFactory = httpx.AsyncClient,
     ) -> "Runtime":
-        bindings = await build_bindings(config, http_client_factory=http_client_factory)
+        bindings = await build_bindings(
+            config, prepared=prepared, http_client_factory=http_client_factory
+        )
         async with bindings.resources.close_on_error():
             timeout = config.retry.request_timeout_seconds
             processing = bind_processing(

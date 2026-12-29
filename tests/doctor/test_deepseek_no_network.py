@@ -47,7 +47,8 @@ async def test_enabled_deepseek_doctor_stays_local(
         raise AssertionError("DeepSeek doctor must not build Runtime or open network connections")
 
     monkeypatch.setattr(Runtime, "build", forbidden)
-    monkeypatch.setattr(httpx, "AsyncClient", forbidden)
+    monkeypatch.setattr(httpx.AsyncClient, "send", forbidden)
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
     monkeypatch.setattr(doctor, "_probe_open_websearch_health", forbidden)
     loop = asyncio.get_running_loop()
     monkeypatch.setattr(loop, "create_unix_connection", forbidden)

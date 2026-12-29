@@ -355,6 +355,15 @@ def test_installation_routes_existing_users_to_safe_migration() -> None:
     assert "#provider-configuration-migration" in install.split("```bash", 1)[0]
     assert "omitted `enabled`" in install and "`enabled = false`" in install
     migration = _section(readme, "### Provider configuration migration")
+    for provider, fields in {
+        "ZenRows": ('endpoint = "scrape"', 'endpoint = "fetch"'),
+        "Context.dev": ('endpoint = "web_search"', 'endpoint = "search"', "numResults", "limit"),
+        "Nimble": ("sdk.nimbleway.com", "https://api.nimbleway.com"),
+    }.items():
+        assert any(
+            provider in row and all(field in row for field in fields)
+            for row in migration.splitlines()
+        ), provider
     assert migration.index("Back up") < migration.index("asg doctor") < migration.index("asg start")
     rollback = migration.partition("Roll back")[2]
     assert "saved package" in rollback and "original configuration" in rollback
@@ -777,6 +786,15 @@ def test_diagnostics_document_doctor_configuration_and_dependency_scope(path: st
         "creatability",
         "temporary",
         "cleanup",
+        "asg doctor --verbose",
+        "[ok] all checks passed",
+        "failures",
+        "credential_strategy",
+        "inactive",
+        "executable",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "local preflight",
         "no network requests",
         "`open_websearch` is absent",
         "both Search and Fetch are disabled",
@@ -797,6 +815,7 @@ def test_diagnostics_document_doctor_configuration_and_dependency_scope(path: st
         "exit code 0",
     ):
         assert term in doctor
+    assert "Agent executable availability and login remain unverified" not in doctor
 
 
 @pytest.mark.parametrize("path", ("README.md", "docs/public-interface.md"))

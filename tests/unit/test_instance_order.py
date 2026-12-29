@@ -1,15 +1,18 @@
 import json
 import tomllib
 from contextlib import aclosing
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from agent_search_gateway.config.declarations import parse_declarations
+from agent_search_gateway.config.declarations import parse_declarations, validate_declarations
+from agent_search_gateway.config.diagnostics import Validation
 from agent_search_gateway.config.loader import load_toml
 from agent_search_gateway.config.references import resolve_fetch_order
-from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
-from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.config.resolve import ResolvedConfig, collect_config, resolve_config
+from agent_search_gateway.contracts.instances import EndpointDefinition, InstanceKey
+from agent_search_gateway.contracts.options import OperationPolicy
 from agent_search_gateway.contracts.requests import parse_search_request
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.providers.native.registry import builtin_definitions
@@ -39,6 +42,66 @@ def _planned_search(call: SearchCall) -> list[object]:
     else:
         options = call.binding.options.values if call.binding.options else {}
     return [call.position, call.key.provider, call.key.instance, options]
+
+
+def test_rejected_resolver_does_not_claim_the_only_active_slot() -> None:
+    provider = builtin_definitions()["unpaywall"]
+    binding = provider.endpoints["doi"].bindings["resolve"]
+    policy = OperationPolicy(required_defaults=("source",))
+    endpoint = EndpointDefinition.single("resolve", replace(binding, policy=policy))
+    catalog = {"unpaywall": replace(provider, endpoints={"doi": endpoint})}
+    row = {"interface": "resolve", "endpoint": "doi"}
+    rows = [
+        {**row, "name": "incomplete"},
+        {**row, "name": "primary", "extra_body": {"source": "a"}},
+        {**row, "name": "duplicate", "extra_body": {"source": "b"}},
+    ]
+    data = {"providers": {"unpaywall": {"instances": rows}}}
+    validation = Validation("collect")
+    facts = validate_declarations(data, catalog, validation)
+
+    missing, conflict = validation.issues
+    assert missing.path == "providers.unpaywall.instances[0].extra_body.source"
+    assert conflict.rule == "resolver" and conflict.path == "providers.unpaywall.instances[2]"
+    assert conflict.related == "providers.unpaywall.instances[1]"
+    (valid,) = facts.providers[0].instances
+    assert valid is facts.rows[1].instance and valid.key.instance == "primary"
+
+
+def test_declaration_index_keeps_invalid_identities_and_original_order() -> None:
+    fetch = {"interface": "fetch", "endpoint": "extract"}
+    data = {
+        "providers": {
+            "tavily": {
+                "instances": [
+                    False,
+                    {**fetch, "name": "basic", "endpoint": "bad"},
+                    {**fetch, "name": "duplicate", "enabled": False},
+                    {**fetch, "name": "duplicate"},
+                    {**fetch, "name": "advanced"},
+                ]
+            }
+        }
+    }
+    validation = Validation("collect")
+    facts = validate_declarations(data, builtin_definitions(), validation)
+    assert [issue.path for issue in validation.issues] == [
+        "providers.tavily.instances[0]",
+        "providers.tavily.instances[1].endpoint",
+        "providers.tavily.instances[3].name",
+    ]
+    assert validation.issues[-1].related == "providers.tavily.instances[2]"
+    assert facts.rows[0].key is None
+    assert facts.rows[0].enabled is None
+    assert facts.rows[0].interface is None
+    assert facts.by_key[BASIC].instance is None
+    assert facts.by_key[BASIC].enabled is True
+    assert facts.by_key[BASIC].interface == "fetch"
+    assert facts.by_key[InstanceKey("tavily", "duplicate")].instance is None
+    assert InstanceKey("tavily", "missing") not in facts.by_key
+    (valid,) = facts.providers[0].instances
+    assert valid is facts.by_key[ADVANCED].instance
+    assert valid.order == 4 and valid.enabled
 
 
 def test_legacy_agent_without_a_switch_would_now_be_enabled() -> None:
@@ -139,7 +202,7 @@ def test_explicit_fetch_rows_only_expand_enabled_fetch_instances() -> None:
                 {**pair, **page, "name": "next"},
             ],
         },
-        "antigravity": {"instances": [page]},
+        "antigravity": {"credentials": [{}], "instances": [page]},
     }
     order = [{"provider": "empty"}, {"provider": "antigravity", "instance": "page"}]
     data = {"providers": providers, "fetch": {"order": order}}
@@ -294,7 +357,7 @@ def test_generated_fetch_preserves_exact_names_and_filters_other_interfaces() ->
                     },
                 ],
             },
-            "antigravity": {"command": "agy", "instances": [row]},
+            "antigravity": {"credentials": [{"command": "agy"}], "instances": [row]},
         },
         "fetch": {"order": [{"provider": "antigravity", "instance": "A.b:/ c"}]},
     }
@@ -302,3 +365,31 @@ def test_generated_fetch_preserves_exact_names_and_filters_other_interfaces() ->
         InstanceKey("antigravity", "A.b:/ c"),
         InstanceKey("local", "A.b:/ c"),
     )
+
+
+def test_order_distinguishes_duplicate_groups_exact_references_and_overlap() -> None:
+    data = load_toml(FIXTURES / "unified.toml")
+    basic = {"provider": "tavily", "instance": "basic"}
+    group = {"provider": "tavily"}
+    data["fetch"] = {
+        "order": [
+            basic,
+            False,
+            {"provider": "tavily", "instance": "advanced"},
+            group,
+            basic,
+            group,
+            {"provider": "exa"},
+            {"provider": "exa"},
+        ]
+    }
+    result = collect_config(data, builtin_definitions(), EXAMPLE_ENV)
+    assert result.config is None
+    assert [(issue.path, issue.rule, issue.related) for issue in result.issues] == [
+        ("fetch.order[1]", "table", None),
+        ("fetch.order[3]", "overlap", "fetch.order[0]"),
+        ("fetch.order[3]", "overlap", "fetch.order[2]"),
+        ("fetch.order[4]", "duplicate", "fetch.order[0]"),
+        ("fetch.order[5]", "duplicate", "fetch.order[3]"),
+        ("fetch.order[7]", "duplicate", "fetch.order[6]"),
+    ]

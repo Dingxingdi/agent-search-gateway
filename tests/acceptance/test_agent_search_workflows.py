@@ -31,6 +31,7 @@ from agent_search_gateway.search.plan import AgentCall, prepare_plan
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_gateway_workflows import _running_daemon
+from tests.runtime.conftest import configured_capacity
 from tests.support.acceptance import build_acceptance_runtime
 from tests.support.agent_cli import write_fake_cli
 from tests.support.agent_search import VALID_BLOCK, agent_orchestrator, web_markdown
@@ -58,7 +59,7 @@ async def test_antigravity_uses_the_selected_search_instance(
     )
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     data["providers"]["antigravity"] = {
-        "command": str(command),
+        "credentials": [{"command": str(command)}],
         "instances": [
             {"name": "web", "enabled": True, "interface": "academic", "model": "same"},
             {"interface": "web", "name": "academic", "enabled": True, "model": "same"},
@@ -207,7 +208,7 @@ async def build_agent_acceptance(
         name="agy-antigravity",
     )
     agent_block = (
-        "[providers.antigravity]\n"
+        "[[providers.antigravity.credentials]]\n"
         f"command = {json.dumps(str(command))}\n"
         "max_concurrency = 2\ntimeout_seconds = 5\n"
         '[[providers.antigravity.instances]]\nname = "web"\ninterface = "web"\nenabled = true\n'
@@ -356,10 +357,6 @@ async def _named_agent_runtime(
         [input_limits]
         agent_prompt_bytes = 512
         [providers.antigravity]
-        command = {json.dumps(str(command))}
-        pass_env = ["AGENT_TEST_ENV"]
-        max_concurrency = 1
-        timeout_seconds = 5
         instances = [
             {{name = "off", interface = "web", enabled = false, model = "disabled"}},
             {{name = "other", interface = "web", model = "unused"}},
@@ -367,6 +364,11 @@ async def _named_agent_runtime(
             {{name = "fallback", interface = "fetch", model = "backup"}},
             {{name = "Reader", interface = "fetch"}},
         ]
+        [[providers.antigravity.credentials]]
+        command = {json.dumps(str(command))}
+        pass_env = ["AGENT_TEST_ENV"]
+        max_concurrency = 1
+        timeout_seconds = 5
         [[fetch.order]]
         provider = "antigravity"
         instance = "Reader"
@@ -489,8 +491,8 @@ async def test_named_agent_never_truncates_a_required_fetch_url(
         assert "PRIVATE" not in repr(caught.value) + repr(vars(caught.value))
         assert not evidence.exists()
         assert isinstance(bound.target, AntigravityRunner)
-        gate = bound.target._capacity
-        assert gate is not None and gate.max_observed_in_use == 1 and gate.in_use == 0
+        gate = configured_capacity(bound.target)
+        assert gate.max_observed_in_use == 1 and gate.in_use == 0
 
 
 async def test_agent_cli_receives_response_after_old_socket_deadline(
@@ -634,8 +636,7 @@ async def test_agent_cli_socket_to_fake_cli_and_followup_fetch(
             assert_fetch_calls(http_calls[before:], pdf_url, "Readable body extracted from the PDF")
         runner = runtime.bindings.search_view[InstanceKey("antigravity", "web")].target
         assert isinstance(runner, AntigravityRunner)
-        gate = runner._capacity
-        assert gate is not None and gate.in_use == 0
+        assert configured_capacity(runner).in_use == 0
     assert not paths.socket_file.exists()
 
 
@@ -715,8 +716,7 @@ async def test_cancel_large_agent_search_workflow_reaps_process_and_releases_quo
     providers = raw["providers"]
     assert isinstance(providers, dict)
     providers["antigravity"] = {
-        "command": str(command),
-        "max_concurrency": 1,
+        "credentials": [{"command": str(command), "max_concurrency": 1}],
         "instances": [
             {"interface": "web", "enabled": True, "name": "web"},
             {"interface": "web", "name": "retry", "model": "pin"},
@@ -750,8 +750,7 @@ async def test_cancel_large_agent_search_workflow_reaps_process_and_releases_quo
             await asyncio.wait_for(task, 2)
         runner = runtime.bindings.search_view[InstanceKey("antigravity", "web")].target
         assert isinstance(runner, AntigravityRunner)
-        gate = runner._capacity
-        assert gate is not None
+        gate = configured_capacity(runner)
         assert_clean(state, gate)
         assert not list(paths.results_dir.glob("*.jsonl"))
 

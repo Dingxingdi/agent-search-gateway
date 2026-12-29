@@ -1,13 +1,10 @@
-"""Resolve HTTP members once and validate every active instance against all of them."""
+"""Resolve provider members once and validate every active instance against all of them."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from inspect import Signature, signature
 from types import MappingProxyType
 from typing import cast
-from urllib.parse import urlsplit
-
-import httpx
 
 from ..contracts.instances import EndpointBinding, ProviderDefinition, Requirement
 from ..contracts.options import OptionError, prepare_options
@@ -16,16 +13,30 @@ from ..credentials.quota import QuotaIndex, QuotaRef, instance_base, quota_polic
 from ..credentials.rate_limit import ResolvedRatePolicy
 from ..errors import ConfigFailure
 from ..observability import SecretValue
-from .declarations import ProviderDeclaration, ResolvedInstance
+from ..providers.agent.options import is_safe_agent_command
+from .declarations import ProviderDeclaration, ResolvedInstance, _config_policy
+from .diagnostics import (
+    AgentCommandTarget,
+    ConfigIssue,
+    DependencyTarget,
+    HTTPModeTarget,
+    InstanceNote,
+    MemberNote,
+    StrategyNote,
+    Validation,
+)
 from .validation import (
+    _AGENT_FIELDS,
     _LIMIT_FIELDS,
     WEB_ENDPOINT_KEYS,
-    _check_keys,
+    CredentialLimits,
     _config_error,
+    _positive_float,
     _require_mapping,
     _required_string,
-    _resolve_credential_limits,
+    _unsupported_key,
     can_display_env_name,
+    http_hostname,
 )
 
 
@@ -50,14 +61,34 @@ class ResolvedCredential:
 
 
 @dataclass(frozen=True, slots=True)
+class AgentCredential:
+    command: str = field(default="agy", repr=False)
+    timeout_seconds: float = 300.0
+    pass_env: tuple[str, ...] = field(default=(), repr=False)
+    max_concurrency: int | None = None
+    rate_policy: ResolvedRatePolicy = ResolvedRatePolicy()
+
+
+@dataclass(frozen=True, slots=True)
 class ResolvedProvider(ProviderDeclaration):
     use_proxy: bool = True
     credential_strategy: CredentialStrategy = "round_robin"
-    credentials: tuple[ResolvedCredential, ...] = ()
+    credentials: tuple[ResolvedCredential, ...] | tuple[AgentCredential, ...] = ()
+
+    @property
+    def http_credentials(self) -> tuple[ResolvedCredential, ...]:
+        if self.kind == "agent":
+            return ()
+        members = tuple(c for c in self.credentials if isinstance(c, ResolvedCredential))
+        if len(members) != len(self.credentials):
+            raise _config_error("Invalid HTTP credential")
+        return members
 
     @property
     def transport_kinds(self) -> tuple[str, ...]:
-        return tuple(c.transport_kind for c in self.credentials if c.transport_kind is not None)
+        return tuple(
+            c.transport_kind for c in self.http_credentials if c.transport_kind is not None
+        )
 
 
 def _resolve_use_proxy(table: Mapping[str, object], label: str) -> bool:
@@ -74,128 +105,103 @@ def _resolve_credential_strategy(table: Mapping[str, object], label: str) -> Cre
     raise _config_error(f"{label}.credential_strategy must be round_robin or fill_first")
 
 
-def _validate_choice_list(
-    value: object,
-    label: str,
-    choices: frozenset[str],
-) -> tuple[str, ...]:
-    if not isinstance(value, list):
-        raise _config_error(f"{label} must be an array of strings")
-    if not value:
-        raise _config_error(f"{label} must be a non-empty array")
+def _query_fields(value: object, path: str, validation: Validation) -> tuple[str, ...] | None:
+    if not isinstance(value, list) or not value:
+        validation.add(ConfigIssue(path, "array", f"{path} must be a non-empty array of strings"))
+        return None
     seen: set[str] = set()
     for index, item in enumerate(value):
-        if not isinstance(item, str) or item not in choices:
-            allowed = ", ".join(sorted(choices))
-            raise _config_error(f"{label}[{index}] must be one of: {allowed}")
-        if item in seen:
-            raise _config_error(f"{label} must not contain duplicate values")
-        seen.add(item)
-    return tuple(value)
+        label = f"{path}[{index}]"
+        if not isinstance(item, str) or item not in ("abs", "ti"):
+            validation.add(ConfigIssue(label, "choice", f"{label} must be one of: abs, ti"))
+        elif item in seen:
+            validation.add(ConfigIssue(label, "duplicate", f"{label} is a duplicate choice"))
+        else:
+            seen.add(item)
+    return tuple(value) if len(seen) == len(value) else None
 
 
-def _validate_http_url(value: object, label: str) -> None:
-    if isinstance(value, str) and value and not any(c.isspace() for c in value):
-        try:
-            parsed = urlsplit(value)
-            if (
-                parsed.scheme in {"http", "https"}
-                and parsed.hostname
-                and parsed.port != 0
-                and httpx.URL(value).host
-            ):
-                return
-        except (ValueError, httpx.InvalidURL):
-            pass
+def _validate_http_url(value: object, label: str) -> str:
+    if isinstance(value, str) and http_hostname(value):
+        return value
     raise _config_error(f"{label} must be a non-empty HTTP(S) URL")
 
 
-def _resolve_environment_value(
-    table: Mapping[str, object],
-    *,
-    key: str,
-    requirement: Requirement,
-    label: str,
-    environ: Mapping[str, str] | None,
-) -> tuple[str | None, SecretValue | None]:
-    if requirement == "none":
-        if key in table:
-            raise _config_error(f"{label} does not accept {key}")
-        return None, None
-    if key not in table:
-        if requirement == "required" and environ is not None:
-            raise _config_error(f"{label} requires {key}")
-        return None, None
-    env_name = _required_string(table, key, label)
-    if environ is None:
-        return env_name, None
-    resolved_value = environ.get(env_name)
-    if not resolved_value:
-        if not can_display_env_name(env_name):
-            raise _config_error(f"{label}.{key}: environment variable is required")
-        raise _config_error(f"{label}.{key}: environment variable {env_name} is required")
-    return env_name, SecretValue(resolved_value)
-
-
-def _provider_options(
+def _provider_settings(
     name: str,
     table: Mapping[str, object],
     definition: ProviderDefinition | None,
-) -> dict[str, object]:
-    if definition is None:
-        return {}
-    keys = definition.allowed_config_keys - WEB_ENDPOINT_KEYS
-    options = {key: table[key] for key in keys if key in table}
+    validation: Validation,
+) -> tuple[bool | None, CredentialStrategy | None, dict[str, object]]:
     label = f"providers.{name}"
-    if name == "arxiv" and "query_fields" in options:
-        options["query_fields"] = _validate_choice_list(
-            options["query_fields"], f"{label}.query_fields", frozenset({"ti", "abs"})
-        )
-    for key in definition.credential_option_keys & options.keys():
-        _required_string(options, key, label)
-    return options
+    proxy: bool | None = True
+    strategy: CredentialStrategy | None = "round_robin"
+    options: dict[str, object] = {}
+    for key, value in table.items():
+        path = f"{label}.{key}"
+        if key == "use_proxy":
+            proxy = validation.check(path, "boolean", _resolve_use_proxy, table, label)
+        elif key == "credential_strategy":
+            strategy = validation.check(
+                path, "strategy", _resolve_credential_strategy, table, label
+            )
+        elif definition and key in definition.allowed_config_keys - WEB_ENDPOINT_KEYS:
+            if name == "arxiv" and key == "query_fields":
+                value = _query_fields(value, path, validation)
+            elif key in definition.credential_option_keys:
+                value = validation.check(path, "string", _required_string, table, key, label)
+            if value is not None:
+                options[key] = value
+    return proxy, strategy, options
 
 
 def _validate_connection(
     registration: ProviderDefinition,
-    member: ResolvedCredential,
+    options: Mapping[str, object],
+    authenticated: bool,
     path: str,
     active: bool,
+    validation: Validation,
 ) -> str | None:
-    options = member.options_for(registration)
-    authenticated = member.api_key_env is not None
     required = registration.required_config_keys
-    if not active and required and required.isdisjoint(options):
+    if required and required.isdisjoint(options):
         return None
     try:
         if registration.validate_config is not None:
             registration.validate_config(options, authenticated)
         if registration.transport_kind and (active or "api_url" in options):
-            kind = registration.transport_kind(options, authenticated)
-            return kind if active else None
+            return registration.transport_kind(options, authenticated)
         return None
     except (ConfigFailure, ValueError) as exc:
         # Only propagate known diagnostics, outside the handler. Callback errors
         # can carry a parser exception with the original address.
         message = exc.message if isinstance(exc, ConfigFailure) else None
+    field_name = ""
+    reason = ""
     if message == "api_url requires an HTTPS URL without userinfo":
-        raise _config_error(f"{path}.{message}")
-    if registration.name == "youcom":
+        field_name, reason = "api_url", f"{path}.{message}"
+    elif registration.name == "youcom":
         if not active and message == "You.com REST requires an API key":
             return None
         if message in {
             "You.com REST requires an API key",
             "You.com free MCP does not accept an API key",
         }:
-            raise _config_error(f"{path}.api_key_env: {message}")
+            field_name, reason = "api_key_env", f"{path}.api_key_env: {message}"
         if message == "Unsupported You.com MCP endpoint":
-            raise _config_error(f"{path}.api_url: {message}")
+            field_name, reason = "api_url", f"{path}.api_url: {message}"
     fields = sorted(registration.credential_option_keys & WEB_ENDPOINT_KEYS)
-    for field_name in fields:
-        if message is not None and message.startswith(f"{field_name} "):
-            raise _config_error(f"{path}.{field_name} is invalid")
-    fields.append("api_key_env")
-    raise _config_error(f"{path} has incompatible settings for {', '.join(fields)}")
+    if not reason:
+        for key in fields:
+            if message is not None and message.startswith(f"{key} "):
+                field_name, reason = key, f"{path}.{key} is invalid"
+                break
+    if not reason:
+        fields.append("api_key_env")
+        reason = f"{path} has incompatible settings for {', '.join(fields)}"
+    label = f"{path}.{field_name}" if field_name else path
+    validation.add(ConfigIssue(label, "transport", reason))
+    return None
 
 
 def _bind_quota(
@@ -220,77 +226,175 @@ def _bind_quota(
     return replace(credential, quota_ref=ref)
 
 
+def _resolve_references(
+    names: Mapping[str, str],
+    path: str,
+    environ: Mapping[str, str],
+    validation: Validation,
+) -> dict[str, SecretValue]:
+    secrets = {}
+    for key, env_name in names.items():
+        value = environ.get(env_name)
+        if value:
+            secrets[key] = SecretValue(value)
+            continue
+        label = f"{path}.{key}"
+        display = f" {env_name}" if can_display_env_name(env_name) else ""
+        reason = f"{label}: environment variable{display} is required"
+        validation.add(ConfigIssue(label, "environment", reason))
+    return secrets
+
+
+@dataclass(slots=True)
+class _MemberFields:
+    """Keep structurally valid settings for checks independent of missing secrets."""
+
+    options: dict[str, object] = field(repr=False)
+    references: dict[str, str] = field(default_factory=dict, repr=False)
+    limits: CredentialLimits = field(default_factory=CredentialLimits)
+
+
+def _member_fields(
+    member: Mapping[str, object],
+    path: str,
+    options: Mapping[str, object],
+    allowed: frozenset[str],
+    references: Mapping[str, Requirement],
+    validation: Validation,
+) -> _MemberFields:
+    fields = _MemberFields(dict(options))
+    for position, (key, value) in enumerate(member.items()):
+        label = f"{path}.{key}"
+        if key in _LIMIT_FIELDS:
+            fields.limits.check(key, value, path, validation)
+        elif key in allowed:
+            fields.options.pop(key, None)  # Never fall back after an invalid override.
+            option = validation.check(label, "string", _required_string, member, key, path)
+            if option is not None and key in WEB_ENDPOINT_KEYS:
+                option = validation.check(label, "url", _validate_http_url, option, label)
+            if option is not None:
+                fields.options[key] = option
+        elif references.get(key, "none") != "none":
+            name = validation.check(label, "string", _required_string, member, key, path)
+            if name is not None:
+                fields.references[key] = name
+        else:
+            _unsupported_key(member, key, path, position, validation, credential=True)
+    return fields
+
+
+def _member_transport(
+    definition: ProviderDefinition | None,
+    member: Mapping[str, object],
+    options: Mapping[str, object],
+    path: str,
+    active: bool,
+    validation: Validation,
+) -> str | None:
+    if definition is None:
+        return None
+    authenticated = "api_key_env" in member
+    if definition.name == "apify":
+        # Its two independent addresses share a first-error validator.
+        for key, value in options.items():
+            _validate_connection(definition, {key: value}, authenticated, path, active, validation)
+        return None
+    if "api_url" in member and "api_url" not in options:
+        return None
+    return _validate_connection(definition, options, authenticated, path, active, validation)
+
+
 def _credential_members(
     name: str,
     active: bool,
     table: Mapping[str, object],
+    options: Mapping[str, object],
     definition: ProviderDefinition | None,
     environ: Mapping[str, str],
     quotas: QuotaIndex,
-) -> tuple[ResolvedCredential, ...]:
+    validation: Validation,
+) -> list[tuple[str, ResolvedCredential]]:
     label = f"providers.{name}.credentials"
-    members = table.get("credentials", [])
-    if not isinstance(members, list) or (active and not members):
-        raise _config_error(f"{label} must be a non-empty array of tables when active")
+    members = validation.table_array(table.get("credentials", []), label)
+    if members is None:
+        return []
+    if active and not members:
+        reason = f"{label} must be a non-empty array of tables when active"
+        validation.add(ConfigIssue(label, "required", reason))
+        return []
 
-    options = _provider_options(name, table, definition)
     allowed = definition.credential_option_keys if definition else frozenset({"api_url"})
     required = definition.required_config_keys if definition else allowed
     authentication: Requirement = definition.authentication if definition else "required"
-    contact: Requirement = definition.contact if definition else "none"
-    fields = set(allowed) | _LIMIT_FIELDS
-    if authentication != "none":
-        fields.add("api_key_env")
-    if contact != "none":
-        fields.add("contact_email_env")
-    environment = environ if active else None
-    credentials: list[ResolvedCredential] = []
+    references: dict[str, Requirement] = {
+        "api_key_env": authentication,
+        "contact_email_env": definition.contact if definition else "none",
+    }
+    # A provider option can supply a default or already have a location error.
+    required = required - table.keys()
+    explained = validation.explained.get(f"providers.{name}", set())
+    missing_refs = [
+        key for key, rule in references.items() if rule == "required" and key not in explained
+    ]
+    credentials = []
     for index, raw in enumerate(members):
         path = f"{label}[{index}]"
-        member = _require_mapping(raw, path)
-        _check_keys(member, fields, path, credential=True)
-        capacity, rate_policy = _resolve_credential_limits(member, path)
-        effective = options.copy()
-        for key in allowed & member.keys():
-            effective[key] = _required_string(member, key, path)
-            if key in WEB_ENDPOINT_KEYS:
-                _validate_http_url(effective[key], f"{path}.{key}")
+        member = validation.check(path, "table", _require_mapping, raw, path)
+        if member is None:
+            continue
+        before = validation.issue_count
+        fields = _member_fields(member, path, options, allowed, references, validation)
+        secrets = {}
         if active:
-            for key in sorted(required):
-                _required_string(effective, key, path)
-        auth_env, auth = _resolve_environment_value(
-            member, key="api_key_env", requirement=authentication, label=path, environ=environment
-        )
-        contact_env, email = _resolve_environment_value(
-            member, key="contact_email_env", requirement=contact, label=path, environ=environment
-        )
+            for key in sorted(required - member.keys()):
+                validation.check(f"{path}.{key}", "required", _required_string, member, key, path)
+            for key in missing_refs:
+                if key not in member and key not in validation.explained.get(path, set()):
+                    reason = f"{path} requires {key}"
+                    validation.add(ConfigIssue(f"{path}.{key}", "required", reason))
+            secrets = _resolve_references(fields.references, path, environ, validation)
+
+        kind = _member_transport(definition, member, fields.options, path, active, validation)
+        auth_env = fields.references.get("api_key_env")
+        auth = secrets.get("api_key_env")
         credential = ResolvedCredential(
-            options=effective,
+            options=fields.options,
             api_key_env=auth_env,
             api_key=auth,
-            contact_email_env=contact_env,
-            contact_email=email,
-            max_concurrency=capacity,
-            rate_policy=rate_policy,
+            contact_email_env=fields.references.get("contact_email_env"),
+            contact_email=secrets.get("contact_email_env"),
+            max_concurrency=fields.limits.capacity,
+            rate_policy=fields.limits.policy,
+            transport_kind=kind,
         )
-        if definition is not None:
-            kind = _validate_connection(definition, credential, path, active)
-            if kind is not None:
-                credential = replace(credential, transport_kind=kind)
-        if active:
-            credentials.append(_bind_quota(name, credential, quotas, path))
-    return tuple(credentials)
+        anonymous = "api_key_env" not in member and authentication != "required"
+        if name == "open_websearch" and "api_url" in member and "api_url" not in fields.options:
+            anonymous = False
+        if name == "youcom" and kind is None:
+            anonymous = False
+        if active and fields.limits.valid and (auth is not None or anonymous):
+            bound = validation.check(path, "quota", _bind_quota, name, credential, quotas, path)
+            if bound is not None:
+                credential = bound
+        if validation.issue_count == before and path not in validation.explained:
+            _note_member(path, active, credential, validation)
+        credentials.append((path, credential))
+    return credentials
 
 
 def _check_factory_fields(
-    factory: Signature, instance: ResolvedInstance, member: ResolvedCredential, path: str
+    factory: Signature,
+    instance: ResolvedInstance,
+    member: ResolvedCredential,
+    path: str,
+    validation: Validation,
 ) -> None:
     """Check supplied constructor keywords without passing secrets or creating the adapter."""
     fields = {key: key for key in member.options}
-    if member.api_key is not None:
+    if member.api_key_env is not None:
         keyword = "api_key" if instance.interface in ("academic", "resolve") else "secret"
         fields[keyword] = "api_key_env"
-    if member.contact_email is not None:
+    if member.contact_email_env is not None:
         fields["contact_email"] = "contact_email_env"
     for keyword, field_name in fields.items():
         try:
@@ -299,25 +403,27 @@ def _check_factory_fields(
             pass
         else:
             continue
-        raise _config_error(f"{path}.{field_name} is incompatible with {instance.path}")
+        label = f"{path}.{field_name}"
+        reason = f"{label} is incompatible with {instance.path}"
+        validation.add(ConfigIssue(label, "factory", reason, related=instance.path))
 
 
 def _bind_instance(
     instance: ResolvedInstance,
     definition: ProviderDefinition,
-    credentials: tuple[ResolvedCredential, ...],
+    credentials: list[tuple[str, ResolvedCredential]],
+    validation: Validation,
 ) -> ResolvedInstance:
-    if not instance.enabled:
-        return instance
     assert isinstance(instance.binding, EndpointBinding)
     policy = instance.policy
+    if policy is not None and not instance.enabled:
+        policy = _config_policy(policy)
     defaults = instance.defaults
     names: set[str] = set()
     operation = "fetch" if instance.interface == "fetch" else "search"
     factory = signature(instance.binding.factory)
-    for index, member in enumerate(credentials):
-        path = f"providers.{definition.name}.credentials[{index}]"
-        _check_factory_fields(factory, instance, member, path)
+    for path, member in credentials:
+        _check_factory_fields(factory, instance, member, path, validation)
         settings = member.options_for(definition)
         kind = member.transport_kind
         try:
@@ -328,16 +434,129 @@ def _bind_instance(
                     bound, defaults, {}, transport_kinds=() if kind is None else (kind,)
                 )
                 names.update(bound.endpoint_query_keys)
-            if definition.validate_defaults is not None:
+            if definition.validate_defaults is not None and (
+                definition.contact != "required" or member.contact_email is not None
+            ):
                 definition.validate_defaults(settings, member.contact_email, instance.defaults)
         except (OptionError, ConfigFailure):
             pass
         else:
             continue
-        raise _config_error(f"Invalid provider options at {instance.path}.extra_body for {path}")
-    if policy is not None and names:
+        label = f"{instance.path}.extra_body"
+        reason = f"Invalid provider options at {label} for {path}"
+        validation.add(ConfigIssue(label, "options", reason, related=path))
+    if instance.enabled and policy is not None and names:
         return replace(instance, policy=replace(policy, endpoint_query_keys=frozenset(names)))
     return instance
+
+
+def _agent_member(
+    member: Mapping[str, object], path: str, validation: Validation
+) -> tuple[str | None, AgentCredential | None]:
+    before = validation.issue_count
+    limits = CredentialLimits()
+    command: str | None = "agy"
+    timeout: float | None = 300.0
+    pass_env: tuple[str, ...] = ()
+    for position, (key, value) in enumerate(member.items()):
+        label = f"{path}.{key}"
+        if key in _LIMIT_FIELDS:
+            limits.check(key, value, path, validation)
+        elif key == "command":
+            if is_safe_agent_command(value):
+                command = value
+            else:
+                command = None
+                reason = f"{label} must be one executable name or path without flags"
+                validation.add(ConfigIssue(label, "command", reason))
+        elif key == "timeout_seconds":
+            timeout = validation.check(label, "positive_float", _positive_float, value, label)
+        elif key == "pass_env":
+            if isinstance(value, list) and all(
+                isinstance(item, str) and can_display_env_name(item) for item in value
+            ):
+                pass_env = tuple(value)
+            else:
+                reason = f"{label} must be an array of environment variable names"
+                validation.add(ConfigIssue(label, "pass_env", reason))
+        else:
+            _unsupported_key(
+                member, key, path, position, validation, credential=True, allowed=_AGENT_FIELDS
+            )
+    if validation.issue_count != before or path in validation.explained:
+        return command, None
+    assert timeout is not None and command is not None
+    return command, AgentCredential(command, timeout, pass_env, limits.capacity, limits.policy)
+
+
+def _note_declaration(
+    declaration: ProviderDeclaration,
+    strategy: CredentialStrategy | None,
+    active: bool,
+    validation: Validation,
+) -> None:
+    """Project only validated display fields before inactive or partial data is dropped."""
+    if validation.mode != "collect":
+        return
+    for row in declaration.instances:
+        validation.notes.append(
+            InstanceNote(row.path, row.key.instance, row.enabled, row.interface, row.endpoint)
+        )
+    if strategy is not None:
+        validation.notes.append(StrategyNote(f"providers.{declaration.name}", active, strategy))
+
+
+def _note_member(
+    path: str,
+    active: bool,
+    credential: ResolvedCredential | AgentCredential,
+    validation: Validation,
+) -> None:
+    if validation.mode == "collect":
+        validation.notes.append(
+            MemberNote(path, active, credential.max_concurrency, credential.rate_policy)
+        )
+
+
+def _bind_agent(
+    declaration: ProviderDeclaration,
+    table: Mapping[str, object],
+    validation: Validation,
+    targets: dict[DependencyTarget, None],
+    *,
+    active: bool,
+) -> ResolvedProvider | None:
+    label = f"providers.{declaration.name}"
+    before = validation.issue_count
+    strategy = validation.check(
+        f"{label}.credential_strategy", "strategy", _resolve_credential_strategy, table, label
+    )
+    _note_declaration(declaration, strategy, active, validation)
+    path = f"{label}.credentials"
+    rows = validation.table_array(table.get("credentials", []), path)
+    if active and rows == [] and _AGENT_FIELDS.isdisjoint(table):
+        reason = f"{path} must be a non-empty array of tables when active"
+        validation.add(ConfigIssue(path, "required", reason))
+    members = []
+    for index, raw in enumerate(rows or ()):
+        member_path = f"{path}[{index}]"
+        member = validation.check(member_path, "table", _require_mapping, raw, member_path)
+        if member is not None:
+            command, credential = _agent_member(member, member_path, validation)
+            if active and command is not None:
+                targets[AgentCommandTarget(declaration.name, index, command)] = None
+            if credential is not None:
+                _note_member(member_path, active, credential, validation)
+                members.append(credential)
+    if validation.issue_count != before or strategy is None:
+        return None
+    return ResolvedProvider(
+        declaration.name,
+        declaration.instances,
+        kind="agent",
+        credential_strategy=strategy,
+        credentials=tuple(members) if declaration.active else (),
+    )
 
 
 def _bind_provider(
@@ -346,35 +565,72 @@ def _bind_provider(
     definition: ProviderDefinition | None,
     environ: Mapping[str, str],
     quotas: QuotaIndex,
-) -> ResolvedProvider:
-    label = f"providers.{declaration.name}"
+    validation: Validation,
+    targets: dict[DependencyTarget, None],
+    *,
+    active: bool,
+) -> ResolvedProvider | None:
     if declaration.kind == "agent":
-        return ResolvedProvider(
-            declaration.name, declaration.instances, kind="agent", agent=declaration.agent
-        )
-    use_proxy = _resolve_use_proxy(table, label)
-    strategy = _resolve_credential_strategy(table, label)
-    credentials = _credential_members(
-        declaration.name,
-        declaration.active,
-        table,
-        definition,
-        environ,
-        quotas,
+        return _bind_agent(declaration, table, validation, targets, active=active)
+    before = validation.issue_count
+    use_proxy, strategy, options = _provider_settings(
+        declaration.name, table, definition, validation
+    )
+    _note_declaration(declaration, strategy, active, validation)
+    if active and use_proxy is not None:
+        targets[HTTPModeTarget(use_proxy)] = None
+    members = _credential_members(
+        declaration.name, active, table, options, definition, environ, quotas, validation
     )
     instances = declaration.instances
     if definition is not None:
         instances = tuple(
-            _bind_instance(instance, definition, credentials) for instance in instances
+            _bind_instance(instance, definition, members, validation) for instance in instances
         )
+    if validation.issue_count != before or use_proxy is None or strategy is None:
+        return None
     return ResolvedProvider(
         declaration.name,
         instances,
         kind=declaration.kind,
         use_proxy=use_proxy,
         credential_strategy=strategy,
-        credentials=credentials,
+        credentials=tuple(member for _, member in members) if declaration.active else (),
     )
+
+
+def validate_connections(
+    data: Mapping[str, object],
+    declarations: tuple[ProviderDeclaration, ...],
+    catalog: Mapping[str, ProviderDefinition],
+    environ: Mapping[str, str],
+    validation: Validation,
+    *,
+    enabled_providers: set[str] | None = None,
+) -> tuple[tuple[ResolvedProvider, ...], tuple[DependencyTarget, ...]]:
+    """Bind a single snapshot. No adapters or network clients are constructed."""
+    providers = _require_mapping(data.get("providers", {}), "providers")
+    targets: dict[DependencyTarget, None] = {}
+    resolved = []
+    with QuotaIndex() as quotas:
+        for declaration in declarations:
+            provider = _bind_provider(
+                declaration,
+                _require_mapping(providers[declaration.name], f"providers.{declaration.name}"),
+                catalog[declaration.name] if declaration.kind == "native" else None,
+                environ,
+                quotas,
+                validation,
+                targets,
+                active=(
+                    declaration.name in enabled_providers
+                    if enabled_providers is not None
+                    else declaration.active
+                ),
+            )
+            if provider is not None:
+                resolved.append(provider)
+    return tuple(resolved) if not validation.issues else (), tuple(targets)
 
 
 def bind_connections(
@@ -383,16 +639,5 @@ def bind_connections(
     catalog: Mapping[str, ProviderDefinition],
     environ: Mapping[str, str],
 ) -> tuple[ResolvedProvider, ...]:
-    """Bind a single snapshot. No adapters or network clients are constructed."""
-    providers = _require_mapping(data.get("providers", {}), "providers")
-    with QuotaIndex() as quotas:
-        return tuple(
-            _bind_provider(
-                declaration,
-                _require_mapping(providers[declaration.name], f"providers.{declaration.name}"),
-                catalog[declaration.name] if declaration.kind == "native" else None,
-                environ,
-                quotas,
-            )
-            for declaration in declarations
-        )
+    providers, _ = validate_connections(data, declarations, catalog, environ, Validation("first"))
+    return providers

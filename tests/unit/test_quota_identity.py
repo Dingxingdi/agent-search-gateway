@@ -7,6 +7,7 @@ from collections.abc import Mapping
 import httpx
 import pytest
 
+from agent_search_gateway.config import AgentCredential
 from agent_search_gateway.config.connections import bind_connections
 from agent_search_gateway.config.declarations import parse_declarations
 from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
@@ -88,7 +89,7 @@ def test_mixed_llm_pairs_share_each_members_quota() -> None:
     env = {"A": _KEY, "B": _KEY}
     declarations = parse_declarations(data, catalog)
     (provider,) = bind_connections(data, declarations, catalog, env)
-    a, b = provider.credentials
+    a, b = provider.http_credentials
     assert a.quota_ref is b.quota_ref
     assert a.api_key is not b.api_key
     assert provider.instances == declarations[0].instances
@@ -104,25 +105,25 @@ def test_mixed_llm_pairs_share_each_members_quota() -> None:
 
 def test_matching_secret_values_share_one_reference_across_names() -> None:
     native, custom = _resolve().providers
-    shared = native.credentials[0].quota_ref
-    assert shared is custom.credentials[0].quota_ref
+    shared = native.http_credentials[0].quota_ref
+    assert shared is custom.http_credentials[0].quota_ref
     native, custom = _resolve(_KEY.lower()).providers
-    assert native.credentials[0].quota_ref is not custom.credentials[0].quota_ref
-    assert native.credentials[0].quota_ref is not shared
+    assert native.http_credentials[0].quota_ref is not custom.http_credentials[0].quota_ref
+    assert native.http_credentials[0].quota_ref is not shared
 
 
 def test_duplicate_members_and_stage_only_credentials_keep_separate_authentication() -> None:
     native, custom = _resolve(duplicate=True, stage_only=True).providers
-    first, second = native.credentials
+    first, second = native.http_credentials
     assert [item.interface for item in custom.instances if item.enabled] == ["processing"]
     assert first.api_key is not second.api_key
-    assert first.quota_ref is second.quota_ref is custom.credentials[0].quota_ref
+    assert first.quota_ref is second.quota_ref is custom.http_credentials[0].quota_ref
 
 
 @pytest.mark.parametrize("value", ["other", " " + _KEY, _KEY + " "])
 def test_same_endpoint_does_not_merge_distinct_values(value: str) -> None:
     native, custom = _resolve(value, endpoint=_URL, first_policy={"max_concurrency": 1}).providers
-    assert native.credentials[0].quota_ref != custom.credentials[0].quota_ref
+    assert native.http_credentials[0].quota_ref != custom.http_credentials[0].quota_ref
 
 
 _SHORT = {"requests": 1, "period_seconds": 1}
@@ -135,10 +136,10 @@ def test_window_comparison_preserves_input_order_and_multiplicity() -> None:
         first_policy={"rate_limits": [_LONG, _SHORT, _SHORT]},
         second_policy={"rate_limits": [_SHORT, _SHORT, {**_LONG, "period_seconds": 60.0}]},
     ).providers
-    assert native.credentials[0].quota_ref is custom.credentials[0].quota_ref
+    assert native.http_credentials[0].quota_ref is custom.http_credentials[0].quota_ref
     assert [w.requests for w in native.credentials[0].rate_policy.windows] == [2, 1, 1]
     native, custom = _resolve(first_policy={"rate_limits": []}).providers
-    assert native.credentials[0].quota_ref is custom.credentials[0].quota_ref
+    assert native.http_credentials[0].quota_ref is custom.http_credentials[0].quota_ref
 
 
 @pytest.mark.parametrize(
@@ -166,7 +167,7 @@ def test_policy_conflict_identifies_paths_and_only_differing_fields(
 
 def test_conflict_diagnostics_and_configuration_hide_matching_data() -> None:
     config = _resolve()
-    ref = config.providers[0].credentials[0].quota_ref
+    ref = config.providers[0].http_credentials[0].quota_ref
     assert "quota_ref" not in repr(config)
     assert repr(ref) == "QuotaRef()"
     with pytest.raises(ConfigFailure) as exc:
@@ -257,7 +258,7 @@ def _web(*members: Mapping[str, object]) -> dict[str, object]:
 def test_instance_identity_uses_httpx_request_path(left: str, right: str, shared: bool) -> None:
     first = {"api_url": f"https://{left}"}
     provider, _ = _native(open_websearch=_web(first, {"api_url": f"https://{right}"})).providers
-    a, b = provider.credentials
+    a, b = provider.http_credentials
     assert (a.quota_ref is b.quota_ref) is shared
     assert a.options == first
 
@@ -276,7 +277,7 @@ def test_instance_path_prefix_is_part_of_the_anonymous_quota() -> None:
     second = {"api_url": "http://example.test/a"}
     third = {"api_url": "http://example.test/b"}
     provider, _ = _native(open_websearch=_web(first, second, third)).providers
-    a, b, c = provider.credentials
+    a, b, c = provider.http_credentials
     assert a.quota_ref is b.quota_ref
     assert c.quota_ref is not a.quota_ref
     assert a.options == first
@@ -303,11 +304,11 @@ def test_public_quota_ignores_contact_email_and_separates_keyed_members() -> Non
             "credentials": [{"contact_email_env": "MAIL_A"}, {"contact_email_env": "MAIL_B"}],
         },
     ).providers
-    first, second, keyed = youcom.credentials
-    a, b = crossref.credentials
+    first, second, keyed = youcom.http_credentials
+    a, b = crossref.http_credentials
     assert first.quota_ref is second.quota_ref
     assert a.quota_ref is b.quota_ref
-    assert keyed.quota_ref is judge.credentials[0].quota_ref
+    assert keyed.quota_ref is judge.http_credentials[0].quota_ref
     assert len({a.quota_ref, first.quota_ref, keyed.quota_ref}) == 3
 
 
@@ -334,7 +335,7 @@ def test_instance_identity_is_local_and_preserves_effective_addresses(
         )
     ).providers
     default, explicit, upper, lower, path, port, scheme = (
-        c.quota_ref for c in provider.credentials
+        c.quota_ref for c in provider.http_credentials
     )
     assert default is explicit
     assert upper is lower
@@ -383,10 +384,10 @@ def test_anonymous_policy_conflicts(name: str, field: str, missing: bool) -> Non
     )
 
 
-def test_agent_limits_belong_to_one_process_provider_outside_http_credentials() -> None:
+def test_agent_limits_belong_to_independent_members_outside_http_credentials() -> None:
     agent, judge = _native(
         antigravity={
-            **_POLICY,
+            "credentials": [_POLICY, {"max_concurrency": 3}],
             "instances": [
                 {"name": interface, "interface": interface, "enabled": True}
                 for interface in ("web", "academic", "fetch")
@@ -398,11 +399,13 @@ def test_agent_limits_belong_to_one_process_provider_outside_http_credentials() 
         "academic",
         "fetch",
     }
-    assert not agent.credentials
-    assert agent.agent is not None
-    assert agent.agent.name == "antigravity"
-    assert agent.agent.max_concurrency == 2
-    assert agent.agent.rate_policy.min_interval_seconds == 1
+    assert agent.name == "antigravity" and not agent.http_credentials
+    first, second = agent.credentials
+    assert isinstance(first, AgentCredential) and isinstance(second, AgentCredential)
+    assert first.command == second.command == "agy"
+    assert first.max_concurrency == 2 and second.max_concurrency == 3
+    assert first.rate_policy.min_interval_seconds == 1
+    assert second.rate_policy.min_interval_seconds is None
     assert judge.credentials[0].max_concurrency is None
 
 
@@ -452,10 +455,10 @@ def test_instance_quota_matches_actual_key_across_processing_and_optional_auth(
     }
     env = {"A": _KEY, "B": _KEY, "C": "different"}
     native, llm = connect(data, env)
-    first, second, keyed, other = native.credentials
+    first, second, keyed, other = native.http_credentials
     assert first.quota_ref is second.quota_ref
     assert first.quota_ref is not keyed.quota_ref
-    assert keyed.quota_ref is llm.credentials[0].quota_ref
+    assert keyed.quota_ref is llm.http_credentials[0].quota_ref
     assert keyed.quota_ref is not other.quota_ref
     assert len(cleared) == 1
     member["max_concurrency"] = 3
@@ -509,10 +512,66 @@ def test_instance_anonymous_quota_uses_normalized_open_websearch_base_only() -> 
         },
         {},
     )
-    first, second, third = web.credentials
+    first, second, third = web.http_credentials
     assert first.quota_ref is second.quota_ref
     assert first.quota_ref is not third.quota_ref
-    left, right = academic.credentials
+    left, right = academic.http_credentials
     assert left.options["query_fields"] == ("ti", "abs")
     assert left.quota_ref is right.quota_ref
     assert left.quota_ref is not first.quota_ref
+
+
+def test_quota_conflicts_ignore_invalid_policy_and_unresolved_identities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tomllib
+
+    from agent_search_gateway.config.resolve import collect_config
+    from agent_search_gateway.credentials.quota import QuotaIndex
+    from tests.support.instance_config import EXAMPLE_ENV, EXAMPLE_TOML
+
+    cleared = []
+    clear = QuotaIndex.clear
+
+    def record_clear(index: QuotaIndex) -> None:
+        clear(index)
+        cleared.append(index)
+
+    monkeypatch.setattr(QuotaIndex, "clear", record_clear)
+    data = tomllib.loads(EXAMPLE_TOML)
+    providers = data["providers"]
+    providers["semantic_scholar"] = {
+        "instances": [{"name": "a", "endpoint": "paper_search", "interface": "academic"}],
+        "credentials": [
+            {"max_concurrency": False},
+            {"api_key_env": "MISSING"},
+            {"max_concurrency": 1},
+            {"max_concurrency": 2},
+            {"api_key_env": "ALIAS", "max_concurrency": 3},
+        ],
+    }
+    providers["open_websearch"] = _web(
+        {"api_url": "PRIVATE"},
+        {"api_url": "HTTPS://FIRST.test:443/path/?token=PRIVATE", "max_concurrency": 1},
+        {"api_url": "https://first.test/path", "max_concurrency": 2},
+    )
+    env = {**EXAMPLE_ENV, "ALIAS": EXAMPLE_ENV["OPENAI_KEY"]}
+    result = collect_config(data, builtin_definitions(), env)
+    assert result.config is None and len(cleared) == 1
+    scholar = "providers.semantic_scholar.credentials"
+    web = "providers.open_websearch.credentials"
+    assert [issue.path for issue in result.issues] == [
+        f"{scholar}[0].max_concurrency",
+        f"{scholar}[1].api_key_env",
+        f"{scholar}[3]",
+        f"{scholar}[4]",
+        f"{web}[0].api_url",
+        f"{web}[2]",
+    ]
+    assert [i.message for i in result.issues if i.rule == "quota"] == [
+        f"{scholar}[2] and {scholar}[3] disagree on max_concurrency",
+        f"providers.openai_main.credentials[0] and {scholar}[4] disagree on max_concurrency",
+        f"{web}[1] and {web}[2] disagree on max_concurrency",
+    ]
+    assert "PRIVATE" not in repr(result)
+    assert EXAMPLE_ENV["OPENAI_KEY"] not in repr(result)

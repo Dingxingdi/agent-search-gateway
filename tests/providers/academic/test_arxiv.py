@@ -652,7 +652,7 @@ async def test_arxiv_registry_constructs_resolved_search_options(custom_options:
         {},
     ).providers
     executor = RecordingJsonExecutor([(FIXTURES / "search.xml").read_text()])
-    provider = binding.factory(executor=executor, **config.credentials[0].options)
+    provider = binding.factory(executor=executor, **config.http_credentials[0].options)
     assert isinstance(provider, ArxivProvider)
     assert provider._query_fields == (("abs", "ti") if custom_options else ("ti", "abs"))
     policy = binding.policy
@@ -680,7 +680,7 @@ async def test_arxiv_registry_constructs_resolved_search_options(custom_options:
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_arxiv_resolved_options_snapshot_lists_before_factory(enabled: bool) -> None:
-    from tests.support.native_config import resolve_with_postprocessor
+    from tests.support.instance_config import connect
 
     fields = ["abs", "ti"]
     table = {
@@ -691,15 +691,17 @@ def test_arxiv_resolved_options_snapshot_lists_before_factory(enabled: bool) -> 
         "credentials": [{}],
     }
     binding = builtin_definitions()["arxiv"].endpoints["query"].bindings["academic"]
-    [config, _] = resolve_with_postprocessor({"providers": {"arxiv": table}}, {}).providers
+    (config,) = connect({"providers": {"arxiv": table}}, {})
     assert table["query_fields"] == ["abs", "ti"]
     if not enabled:
         assert config.credentials == () and not config.instances[0].enabled
         table["instances"] = [{"name": "query", "interface": "academic", "endpoint": "query"}]
-        config, _ = resolve_with_postprocessor({"providers": {"arxiv": table}}, {}).providers
+        (config,) = connect({"providers": {"arxiv": table}}, {})
     fields.clear()
 
-    provider = binding.factory(executor=RecordingJsonExecutor([]), **config.credentials[0].options)
+    provider = binding.factory(
+        executor=RecordingJsonExecutor([]), **config.http_credentials[0].options
+    )
 
     assert isinstance(provider, ArxivProvider)
     assert provider._query_fields == ("abs", "ti")

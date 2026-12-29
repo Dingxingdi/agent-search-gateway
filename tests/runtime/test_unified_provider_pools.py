@@ -6,6 +6,7 @@ import tomllib
 from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import replace
+from pathlib import Path
 from types import MappingProxyType
 from unittest.mock import AsyncMock
 
@@ -18,7 +19,7 @@ from agent_search_gateway.contracts.execution import LLMInvocation, NativeAdapte
 from agent_search_gateway.contracts.inputs import SearchInputs
 from agent_search_gateway.contracts.instances import EndpointBinding, InstanceKey, NativeAdapter
 from agent_search_gateway.credentials.retry import RetryPolicy
-from agent_search_gateway.errors import ExecutionFailure
+from agent_search_gateway.errors import ConfigFailure, ExecutionFailure
 from agent_search_gateway.fetch.sources import FetchScheduler
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.providers.llm.pooled import PooledLLMClient
@@ -30,13 +31,13 @@ from tests.runtime.conftest import configured_capacity, only_member
 from tests.support.alphaxiv import AlphaXivRecorder
 from tests.support.controlled import ControlledProvider, ManualClock
 from tests.support.http import llm_text_response
-from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML, unused_web
 from tests.support.instance_gateway import HTTPHandler
-from tests.support.mixed_llm import mixed_toml
+from tests.support.mixed_llm import WireCall, mixed_runtime, mixed_toml, wire_bytes
 from tests.support.unified_quotas import QuotaClock
 
 
-def _providers(**declarations: object) -> ResolvedConfig:
+def _providers(*, include_web: bool = False, **declarations: object) -> ResolvedConfig:
     return resolve_config(
         {
             "providers": {
@@ -50,7 +51,8 @@ def _providers(**declarations: object) -> ResolvedConfig:
                             "interface": "processing",
                             "model": "fixture",
                             "enabled": True,
-                        }
+                        },
+                        *([unused_web()] if include_web else []),
                     ],
                     "credentials": [{"api_url": "https://model.test", "api_key_env": "MODEL"}],
                 },
@@ -89,6 +91,67 @@ def _processor(views: runtime.RuntimeBindings) -> PooledLLMClient:
     target = views.directory[InstanceKey("model", "processing")].target
     assert isinstance(target, PooledLLMClient)
     return target
+
+
+_LLM_ROUTES = (
+    ("openai", "chat_completions", "/v1/chat/completions"),
+    ("openai", "responses", "/v1/responses"),
+    ("anthropic", "messages", "/v1/messages"),
+    ("gemini", "interactions", "/v1beta/interactions"),
+)
+
+
+async def test_mixed_llm_routes_send_one_request_per_protocol(tmp_path: Path) -> None:
+    messages = [{"role": "system", "content": "Guide"}, {"role": "user", "content": "Question"}]
+    expected = iter(_LLM_ROUTES)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        _, endpoint, path = next(expected)
+        assert request.url.raw_path == path.encode()
+        return llm_text_response(request, f"reply from {endpoint}")
+
+    async with mixed_runtime(tmp_path, mixed_toml(), respond) as (assembled, calls):
+        assert not calls
+        for index, (protocol, endpoint, path) in enumerate(_LLM_ROUTES):
+            name = f"web-{endpoint}"
+            bound = assembled.bindings.search_view[InstanceKey("mixed", name)]
+            assert (bound.resolved.protocol, bound.resolved.endpoint) == (protocol, endpoint)
+            invocation = bound.resolved.invocation
+            assert isinstance(invocation, LLMInvocation)
+            assert isinstance(bound.target, PooledLLMClient)
+            text = await bound.target.complete_text(invocation, messages)
+            assert isinstance(text, str) and text == f"reply from {endpoint}"
+            assert len(calls) == index + 1
+            call = calls[index]
+            assert (call.member, call.path) == ("ABAB"[index], path)
+            call.check(endpoint, name, messages)
+        assert len(calls) == 4
+
+
+@pytest.mark.parametrize(
+    ("protocol", "endpoint"),
+    [
+        (other, endpoint)
+        for protocol, endpoint, _ in _LLM_ROUTES
+        for other in ("openai", "anthropic", "gemini")
+        if other != protocol
+    ],
+)
+def test_mixed_llm_rejects_mismatched_protocol(protocol: str, endpoint: str) -> None:
+    mixed = tomllib.loads(mixed_toml())["providers"]["mixed"]
+    row = next(item for item in mixed["instances"] if item["name"] == f"web-{endpoint}")
+    row["protocol"] = protocol
+    with pytest.raises(ConfigFailure, match="unsupported LLM provider protocol/endpoint"):
+        _providers(mixed=mixed)
+
+
+def test_mixed_llm_observer_rejects_duplicate_model() -> None:
+    messages = [{"role": "system", "content": "Guide"}, {"role": "user", "content": "Question"}]
+    valid = wire_bytes("responses", "chosen", messages)
+    changed = b'{"model":"wrong",' + valid[1:]
+    call = WireCall("A", "/v1/responses", frozenset({"authorization"}), changed)
+    with pytest.raises(AssertionError, match="duplicate JSON field"):
+        call.check("responses", "chosen", messages)
 
 
 @pytest.mark.parametrize(
@@ -299,10 +362,12 @@ async def test_duplicate_key_cannot_bypass_cooldown_but_another_key_can_send() -
 
 
 def _native_config(
-    *, order: list[dict[str, str]] | None = None, **providers: object
+    *, order: list[dict[str, str]] | None = None, include_web: bool = False, **providers: object
 ) -> ResolvedConfig:
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     data["providers"].update(providers)
+    if include_web:
+        data["providers"]["local"]["instances"].append(unused_web())
     if order is not None:
         data["fetch"] = {"order": order}
     config = resolve_config(
@@ -482,28 +547,31 @@ async def test_alphaxiv_shares_paper_and_content_cursor_without_web_search() -> 
     }
 
 
-async def test_resolver_cache_and_postprocessing_only_pool_are_local_to_each_assembly() -> None:
+async def test_resolver_cache_and_processing_pool_are_local_to_each_assembly() -> None:
     providers = _providers(
+        include_web=True,
         unpaywall={
             "credentials": [{"contact_email_env": "CONTACT"}],
             "instances": [
                 {"name": "doi", "interface": "resolve", "endpoint": "doi", "enabled": True}
             ],
-        }
+        },
     )
     sends: list[str] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
-        sends.append(request.url.path)
+        sends.append(request.url.host)
         return httpx.Response(404)
 
     async with _views(providers, respond) as first, _views(providers, respond) as second:
+        assert not sends
         for views in (first, second):
-            assert not views.search_view and not views.fetch_view
+            assert tuple(views.search_view) == (InstanceKey("model", "unused-web"),)
+            assert not views.fetch_view
             assert views.resolver is not None
             for _ in range(2):
                 assert await views.resolver.resolve("10.1234/example") is None
-        assert len(sends) == 2
+        assert sends == ["api.unpaywall.org"] * 2
         one = await _processor(first).try_reserve()
         two = await _processor(second).try_reserve()
         assert one is not None and two is not None
@@ -738,6 +806,7 @@ async def test_tavily_search_and_extract_instances_rotate_one_pool() -> None:
 
 async def test_resolver_only_cache_and_cursor_are_local_to_each_build() -> None:
     config = _native_config(
+        include_web=True,
         unpaywall={
             "credentials": [
                 {"contact_email_env": "CONTACT", "api_url": f"https://oa{i}.test"} for i in range(2)

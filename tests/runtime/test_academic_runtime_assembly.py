@@ -793,7 +793,7 @@ async def build_oa_runtime(
         providers.update(
             {
                 "antigravity": {
-                    "command": str(command),
+                    "credentials": [{"command": str(command)}],
                     "instances": [{"interface": "web", "name": "web", "enabled": True}],
                 }
             }

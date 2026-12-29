@@ -1211,6 +1211,34 @@ def mcp_stage(request: pytest.FixtureRequest) -> str:
     return str(request.param)
 
 
+@pytest.mark.parametrize("wire", ["json", "sse"])
+async def test_mcp_tool_rejects_replayed_reply(mcp_stage: str, wire: str) -> None:
+    from tests.support.search_input_cases import assert_youcom_rpc, youcom_reply
+
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return youcom_reply(requests[0], mcp_stage, wire)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        adapter = _mcp_adapter(client)
+        if mcp_stage == "search":
+            tool, args = "you-search", {"query": "graph"}
+            assert await adapter.web.search("graph")
+            with pytest.raises(ProtocolFailure):
+                await adapter.web.search("graph")
+        else:
+            target = normalize_url("https://example.test/page")
+            tool, args = "you-extract", {"url": str(target)}
+            assert await adapter.reader.fetch(target)
+            with pytest.raises(ProtocolFailure):
+                await adapter.reader.fetch(target)
+
+    first, second = requests
+    assert assert_youcom_rpc(first, tool, dict(args)) != assert_youcom_rpc(second, tool, dict(args))
+
+
 async def _assert_mcp_failure(
     stage: str,
     caplog: pytest.LogCaptureFixture,

@@ -1,5 +1,6 @@
 import json
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
 
@@ -22,8 +23,8 @@ from agent_search_gateway.providers.native.brightdata.request import (
     BrightDataFetch,
     BrightDataSearch,
 )
+from agent_search_gateway.providers.native.context_dev.search import ContextDevWebSearch
 from agent_search_gateway.providers.native.context_dev.web_scrape import ContextDevWebScrape
-from agent_search_gateway.providers.native.context_dev.web_search import ContextDevWebSearch
 from agent_search_gateway.providers.native.decodo.scrape import DecodoScrape
 from agent_search_gateway.providers.native.decodo.search import DecodoSearch
 from agent_search_gateway.providers.native.deepseek.fetch import DeepSeekFetch
@@ -68,13 +69,13 @@ from agent_search_gateway.providers.native.valyu.search import ValyuSearch
 from agent_search_gateway.providers.native.youcom.contents import YouComContents
 from agent_search_gateway.providers.native.youcom.search import YouComSearch
 from agent_search_gateway.providers.native.yuanbao.search_pro import YuanbaoAdapter
-from agent_search_gateway.providers.native.zenrows.scrape import ZenRowsFetch, ZenRowsSearch
+from agent_search_gateway.providers.native.zenrows.fetch import ZenRowsFetch, ZenRowsSearch
 from agent_search_gateway.providers.native.zhihu.global_search import GlobalSearch
 from agent_search_gateway.providers.native.zhihu.zhihu_search import ZhihuSearch
 from agent_search_gateway.runtime.bindings import RuntimeBindings
-from tests.support.endpoint_cases import BINDING_KEYS, CaseKey
+from tests.support.endpoint_cases import API_URLS, BINDING_KEYS, FETCH_API_URLS, CaseKey
 from tests.support.fakes import FakeKeywordSearchProvider, FakeURLFetchProvider
-from tests.support.provider_option_cases import CASES
+from tests.support.provider_option_cases import CASES, OperationCase
 
 _WEB_FACTORIES: dict[str, list[tuple[str, NativeInterface, type[object]]]] = {
     "tavily": [("search", "web", TavilySearch), ("extract", "fetch", TavilyExtract)],
@@ -83,7 +84,7 @@ _WEB_FACTORIES: dict[str, list[tuple[str, NativeInterface, type[object]]]] = {
     "alphaxiv": [("get_paper_content", "fetch", AlphaXivFetchAdapter)],
     "valyu": [("search", "web", ValyuSearch), ("contents", "fetch", ValyuContents)],
     "brightdata": [("request", "web", BrightDataSearch), ("request", "fetch", BrightDataFetch)],
-    "zenrows": [("scrape", "web", ZenRowsSearch), ("scrape", "fetch", ZenRowsFetch)],
+    "zenrows": [("fetch", "web", ZenRowsSearch), ("fetch", "fetch", ZenRowsFetch)],
     "linkup": [("search", "web", LinkupSearch), ("fetch", "fetch", LinkupFetch)],
     "parallel": [("search", "web", ParallelSearch), ("extract", "fetch", ParallelExtract)],
     "tinyfish": [("search", "web", TinyFishSearch), ("fetch", "fetch", TinyFishFetch)],
@@ -113,7 +114,7 @@ _WEB_FACTORIES: dict[str, list[tuple[str, NativeInterface, type[object]]]] = {
     "serpapi": [("search", "web", SerpApiAdapter)],
     "jina": [("reader", "fetch", JinaReaderAdapter)],
     "context_dev": [
-        ("web_search", "web", ContextDevWebSearch),
+        ("search", "web", ContextDevWebSearch),
         ("web_scrape", "fetch", ContextDevWebScrape),
     ],
     "doubao": [("web_search", "web", DoubaoWebSearch), ("fetch", "fetch", DoubaoFetch)],
@@ -244,7 +245,8 @@ def test_builtin_agent_exposes_all_public_interfaces_only() -> None:
         {"name": interface, "interface": interface} for interface in ("web", "academic", "fetch")
     ]
     [agent] = parse_declarations(
-        {"providers": {"antigravity": {"instances": entries}}}, builtin_definitions()
+        {"providers": {"antigravity": {"credentials": [{}], "instances": entries}}},
+        builtin_definitions(),
     )
     assert [(item.interface, item.binding) for item in agent.instances] == [
         ("web", AgentInvocation),
@@ -866,45 +868,112 @@ async def test_web_endpoint_requests_match_fixtures(name: str) -> None:
 
 
 def test_native_bindings_match_handwritten_inventory_and_wire_cases() -> None:
-    from collections import Counter
+    _assert_binding_matrix(builtin_definitions())
 
-    from agent_search_gateway.providers.native.registry import builtin_definitions
+
+def _assert_keys(label: str, rows: Iterable[CaseKey], expected: set[CaseKey]) -> None:
+    counts = Counter(rows)
+    duplicates = sorted(key for key, count in counts.items() if count > 1)
+    assert not duplicates, f"duplicate {label}: {duplicates}"
+    missing = sorted(expected - counts.keys())
+    unexpected = sorted(counts.keys() - expected)
+    assert not (missing or unexpected), f"{label}: {missing=}, {unexpected=}"
+
+
+def _assert_binding_matrix(catalog: Mapping[str, ProviderDefinition]) -> None:
+    from agent_search_gateway.contracts.results import OAResolution, PaperSearchHit
     from tests.support.endpoint_cases import ENDPOINT_CASES
+    from tests.support.search_input_cases import ACADEMIC_CASES, WEB_CASES
 
-    catalog = builtin_definitions()
-    assert len(catalog) == 40
-    assert (
-        len({(case.provider, case.endpoint) for case in ENDPOINT_CASES})
-        == len(ENDPOINT_CASES)
-        == 65
+    endpoints = Counter((case.provider, case.endpoint) for case in ENDPOINT_CASES)
+    duplicates = sorted(key for key, count in endpoints.items() if count > 1)
+    assert not duplicates, f"duplicate endpoint: {duplicates}"
+    expected = set(BINDING_KEYS)
+    _assert_keys("binding key", BINDING_KEYS, expected)
+    _assert_keys(
+        "endpoint binding",
+        ((row.provider, row.endpoint, kind) for row in ENDPOINT_CASES for kind in row.interfaces),
+        expected,
     )
-    assert len(set(BINDING_KEYS)) == len(BINDING_KEYS) == 68
-    assert Counter(interface for _, _, interface in BINDING_KEYS) == {
+    registered = (
+        (name, operation, interface)
+        for name, provider in catalog.items()
+        for operation, endpoint in provider.endpoints.items()
+        for interface in endpoint.bindings
+    )
+    _assert_keys("Native bindings", registered, expected)
+    _assert_keys("wire case", CASES.keys(), expected)
+    for kind, rows in (("web", WEB_CASES), ("academic", ACADEMIC_CASES)):
+        subset = {key for key in expected if key[2] == kind}
+        _assert_keys(f"{kind} input", (row.key for row in rows), subset)
+
+    assert set(catalog) == set(API_URLS)
+    assert len(catalog) == 40
+    assert len(endpoints) == 65
+    assert len(expected) == 68
+    assert Counter(interface for _, _, interface in expected) == {
         "web": 32,
         "academic": 9,
         "fetch": 26,
         "resolve": 1,
     }
-    _assert_binding_matrix(catalog)
-    assert set(BINDING_KEYS) == set(CASES)
+    result_types = {
+        "web": KeywordSearchHit,
+        "academic": PaperSearchHit,
+        "fetch": URLFetchCandidate,
+        "resolve": OAResolution,
+    }
     for case in ENDPOINT_CASES:
         endpoint = catalog[case.provider].endpoints[case.endpoint]
-        assert endpoint.default_interface == case.default_interface
-        assert set(endpoint.bindings) == set(case.interfaces)
+        assert endpoint.default_interface == case.default_interface, (
+            f"{case.provider}.{case.endpoint} default: "
+            f"expected {case.default_interface}, got {endpoint.default_interface}"
+        )
+        for interface, binding in endpoint.bindings.items():
+            key = (case.provider, case.endpoint, interface)
+            result_type = result_types[interface]
+            message = f"{key} expected {result_type.__name__}"
+            assert binding.result_type is result_type, message
+            result = CASES[key].result
+            if interface in ("web", "academic"):
+                assert isinstance(result, list) and result, message
+                assert all(type(hit) is result_type for hit in result), message
+            else:
+                assert type(result) is result_type, message
 
 
-def _assert_binding_matrix(catalog: Mapping[str, ProviderDefinition]) -> None:
-    registered = {
-        (name, operation, interface)
-        for name, provider in catalog.items()
-        for operation, endpoint in provider.endpoints.items()
-        for interface in endpoint.bindings
-    }
-    expected = set(BINDING_KEYS)
-    if registered != expected:
-        missing = sorted(expected - registered)
-        unexpected = sorted(registered - expected)
-        raise AssertionError(f"Native bindings: {missing=}, {unexpected=}")
+def test_matrix_detects_wrong_default_with_identical_binding_keys() -> None:
+    catalog = builtin_definitions()
+    zenrows = catalog["zenrows"]
+    wrong = replace(zenrows.endpoints["fetch"], default_interface="web")
+    with pytest.raises(AssertionError, match=r"zenrows\.fetch.*default.*expected fetch.*web"):
+        _assert_binding_matrix({**catalog, "zenrows": replace(zenrows, endpoints={"fetch": wrong})})
+
+
+def test_matrix_detects_duplicate_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.support import endpoint_cases
+
+    rows = endpoint_cases.ENDPOINT_CASES
+    monkeypatch.setattr(endpoint_cases, "ENDPOINT_CASES", (*rows, rows[0]))
+    with pytest.raises(AssertionError, match="duplicate endpoint.*tavily.*search"):
+        _assert_binding_matrix(builtin_definitions())
+
+
+def test_matrix_detects_duplicate_search_binding(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.support import search_input_cases
+
+    rows = search_input_cases.WEB_CASES
+    monkeypatch.setattr(search_input_cases, "WEB_CASES", (*rows, rows[0]))
+    with pytest.raises(AssertionError, match=f"duplicate web input.*{rows[0].key[0]}"):
+        _assert_binding_matrix(builtin_definitions())
+
+
+def test_matrix_detects_wrong_result_type(monkeypatch: pytest.MonkeyPatch) -> None:
+    key: CaseKey = ("valyu", "search", "academic")
+    wrong = replace(CASES[key], result=CASES["valyu", "search", "web"].result)
+    monkeypatch.setitem(CASES, key, wrong)
+    with pytest.raises(AssertionError, match="valyu.*search.*academic.*expected PaperSearchHit"):
+        _assert_binding_matrix(builtin_definitions())
 
 
 def test_native_matrix_reports_missing_and_unexpected_bindings() -> None:
@@ -923,21 +992,75 @@ def test_native_matrix_reports_missing_and_unexpected_bindings() -> None:
         _assert_binding_matrix({**catalog, "valyu": extra})
 
 
+def test_matrix_rejects_extra_authentication_header() -> None:
+    import httpx
+
+    from tests.support.search_input_cases import assert_request
+
+    case = CASES["exa", "contents", "fetch"]
+    request = httpx.Request(
+        "POST",
+        case.api_url + case.path,
+        headers={**case.headers, "Authorization": "Bearer PRIVATE_AUTH"},
+        json=case.baseline,
+    )
+    with pytest.raises(AssertionError, match="authentication"):
+        assert_request(request, case, case.baseline)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected", "reason"),
+    [
+        (b'{"text":false,"text":true}', True, "duplicate JSON field"),
+        (b'{"text":1}', True, "wrong JSON values or types"),
+        (b'{"text":1.0}', 1, "wrong JSON values or types"),
+    ],
+)
+def test_matrix_rejects_duplicate_or_wrongly_typed_json(
+    body: bytes, expected: bool | int, reason: str
+) -> None:
+    import httpx
+
+    from tests.support.search_input_cases import assert_request
+
+    case = CASES["exa", "contents", "fetch"]
+    request = httpx.Request(
+        "POST",
+        case.api_url + case.path,
+        headers={**case.headers, "Content-Type": "application/json"},
+        content=body,
+    )
+    with pytest.raises(AssertionError, match=reason):
+        assert_request(request, case, {"text": expected})
+
+
+def test_matrix_rejects_duplicate_query_item() -> None:
+    import httpx
+
+    from tests.support.search_input_cases import assert_request
+
+    case = CASES["tinyfish", "search", "web"]
+    request = httpx.Request(
+        "GET",
+        case.api_url + case.path,
+        headers=case.headers,
+        params=[("query", case.target), ("query", case.target)],
+    )
+    with pytest.raises(AssertionError, match="wrong query items"):
+        assert_request(request, case, case.baseline)
+
+
 def _native_toml(name: str, keys: list[CaseKey]) -> str:
     table = f"providers.{name}"
     lines = ["[retry]", "max_attempts = 1", f"[{table}]"]
     if name == "brightdata":
         lines.extend(['search_zone = "search-zone"', 'fetch_zone = "fetch-zone"'])
     lines.append(f"[[{table}.credentials]]")
-    if name in {"apify", "tinyfish"}:
-        lines.extend(
-            [
-                'search_api_url = "https://api.example.test/custom-search"',
-                'fetch_api_url = "https://api.example.test/custom-fetch"',
-            ]
-        )
+    if name in FETCH_API_URLS:
+        lines.append(f'search_api_url = "{API_URLS[name]}"')
+        lines.append(f'fetch_api_url = "{FETCH_API_URLS[name]}"')
     else:
-        lines.append(f'api_url = "{CASES[keys[0]].api_url}"')
+        lines.append(f'api_url = "{API_URLS[name]}"')
     if name not in {"arxiv", "crossref", "dblp", "jina", "open_websearch", "unpaywall"}:
         lines.append('api_key_env = "KEY"')
     if name in {"unpaywall", "openalex", "crossref"}:
@@ -957,7 +1080,7 @@ def _native_toml(name: str, keys: list[CaseKey]) -> str:
     return "\n".join(lines)
 
 
-async def _invoke_native(bindings: RuntimeBindings, key: CaseKey) -> None:
+async def _invoke_native(bindings: RuntimeBindings, key: CaseKey, case: OperationCase) -> None:
     from agent_search_gateway.contracts.inputs import SearchInputs
     from agent_search_gateway.contracts.instances import InstanceKey
     from agent_search_gateway.contracts.results import OAResolution, PaperSearchHit
@@ -968,7 +1091,6 @@ async def _invoke_native(bindings: RuntimeBindings, key: CaseKey) -> None:
     from agent_search_gateway.url_normalization import normalize_url
 
     name, endpoint, interface = key
-    case = CASES[key]
     selected = InstanceKey(name, f"{interface}_{endpoint}")
     bound = bindings.directory[selected]
     assert (bound.resolved.endpoint, bound.resolved.interface) == (endpoint, interface)
@@ -983,7 +1105,8 @@ async def _invoke_native(bindings: RuntimeBindings, key: CaseKey) -> None:
         assert isinstance(provider, PooledWebProvider)
         url = normalize_url(case.target)
         assert provider.supports_url(url)
-        candidate = await provider.fetch(url)
+        options = provider.prepare_options("fetch", {}, target=url)
+        candidate = await provider.fetch(url, effective_options=options)
         assert isinstance(candidate, URLFetchCandidate) and candidate == case.result
     else:
         assert bindings.search_view[selected] is bound
@@ -1019,13 +1142,17 @@ async def test_explicit_native_matrix_matches_independent_binding_cases(
     path = tmp_path / "config.toml"
     path.write_text(_native_toml(name, keys), encoding="utf-8")
     env = {"KEY": "PRIVATE_AUTH", "CONTACT": "contact@example.test"}
-    config = resolve_with_postprocessor(load_toml(path), env, catalog=catalog)
+    config = resolve_with_postprocessor(
+        load_toml(path), env, catalog=catalog, include_web=name == "unpaywall"
+    )
     requests: list[httpx.Request] = []
     rpc = AlphaXivRecorder()
+    selected: CaseKey | None = None
 
     async def respond(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        key = keys[len(requests) - 1]
+        assert selected is not None, f"{name} made a request during assembly"
+        key = selected
         if name == "alphaxiv":
             return await rpc(request)
         academic = key[2] == "academic" and name != "valyu"
@@ -1039,14 +1166,154 @@ async def test_explicit_native_matrix_matches_independent_binding_cases(
     async with aclosing(bindings):
         assert not requests
         for index, key in enumerate(keys):
-            await _invoke_native(bindings, key)
-            [request] = requests[index:]
+            selected = key
+            await _invoke_native(bindings, key, CASES[key])
+            selected = None
+            assert len(requests) == index + 1, f"{key} expected one physical request"
+            request = requests[index]
             case = CASES[key]
+            fields = case.baseline
             if name == "alphaxiv":
-                assert request.method == case.method and str(request.url) == case.api_url
-                for header, value in case.headers.items():
-                    assert request.headers.get_list(header) == [value]
                 call = rpc.calls[index]
-                assert call.name == key[1] and call.arguments == case.baseline
-            else:
-                assert_request(request, case, case.baseline)
+                assert isinstance(call.id, str) and call.id
+                assert call.id not in {previous.id for previous in rpc.calls[:index]}
+                assert request.headers["MCP-Protocol-Version"] == "2025-11-25"
+                fields = {
+                    "jsonrpc": "2.0",
+                    "id": call.id,
+                    "method": "tools/call",
+                    "params": {"name": key[1], "arguments": case.baseline},
+                }
+            base = API_URLS[name]
+            if key[2] == "fetch":
+                base = FETCH_API_URLS.get(name, base)
+            origin = str(httpx.URL(base).copy_with(path=""))
+            wire_case = replace(case, path=case.default_path or case.path)
+            assert_request(request, wire_case, fields, origin=origin)
+        assert len(requests) == len(keys)
+
+
+@pytest.mark.parametrize(
+    ("key", "tool"),
+    [
+        (("youcom", "search", "web"), "you-search"),
+        (("youcom", "contents", "fetch"), "you-extract"),
+        (("deepseek", "search", "web"), "deepseek_search"),
+        (("deepseek", "fetch", "fetch"), "deepseek_fetch"),
+    ],
+)
+async def test_alternate_transport_keeps_the_same_instance_and_operation(
+    key: CaseKey, tool: str
+) -> None:
+    import tomllib
+    from contextlib import aclosing
+
+    import httpx
+
+    from agent_search_gateway.contracts.instances import InstanceKey
+    from agent_search_gateway.contracts.options import OptionError
+    from agent_search_gateway.providers.native.pooled import PooledWebProvider
+    from agent_search_gateway.runtime.bindings import build_bindings
+    from tests.support.native_config import resolve_with_postprocessor
+    from tests.support.search_input_cases import (
+        FIXTURES,
+        YOU_FREE,
+        assert_request,
+        assert_youcom_rpc,
+        vercel_body,
+        vercel_headers,
+        vercel_reply,
+        youcom_reply,
+    )
+
+    name, endpoint, interface = key
+    selected = InstanceKey(name, f"{interface}_{endpoint}")
+    keys = [row for row in BINDING_KEYS if row[0] == name]
+    data = tomllib.loads(_native_toml(name, keys))
+    provider = data["providers"][name]
+    provider["credential_strategy"] = "round_robin"
+    gateway = "https://ai-gateway.vercel.sh"
+    provider["credentials"].append(
+        {"api_url": YOU_FREE}
+        if name == "youcom"
+        else {"api_url": gateway, "api_key_env": "GATEWAY"}
+    )
+    config = resolve_with_postprocessor(data, {"KEY": "PRIVATE_AUTH", "GATEWAY": "gateway-key"})
+    case = CASES[key]
+    alternate = case
+    if tool == "you-extract":
+        # Match the fixed URL of the MCP fixture on both transports.
+        url = "https://example.test/page"
+        case = replace(
+            case,
+            target=url,
+            baseline={"urls": [url], "formats": ["markdown"]},
+            fixture=b'[{"url":"https://example.test/page","markdown":"REST"}]',
+            result=URLFetchCandidate("REST", "REST"),
+        )
+        markdown = "  # Synthetic page\n\nSynthetic full page body.\n "
+        alternate = replace(case, result=URLFetchCandidate(markdown, markdown))
+    elif tool == "you-search":
+        alternate = replace(
+            case,
+            result=[
+                KeywordSearchHit(
+                    f"https://example.test/{i}", f"Example page {i}", f"Synthetic excerpt {i}."
+                )
+                for i in range(1, 11)
+            ],
+        )
+
+    requests: list[httpx.Request] = []
+    payload = case.response_bytes(FIXTURES / name)
+    stage = "search" if interface == "web" else "fetch"
+    field = "query" if interface == "web" else "url"
+    inputs = {field: case.target}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(200, content=payload)
+        if name == "youcom":
+            return youcom_reply(request, stage, "sse" if stage == "search" else "json")
+        return vercel_reply(tool, inputs, json.loads(payload))
+
+    transport = httpx.MockTransport(respond)
+    bindings = await build_bindings(
+        config, http_client_factory=lambda **_: httpx.AsyncClient(transport=transport)
+    )
+    async with aclosing(bindings):
+        assert not requests
+        bound = bindings.directory[selected]
+        assert isinstance(bound.target, PooledWebProvider)
+        invalid = "mcp_session_id" if name == "youcom" else "custom_filter"
+        with pytest.raises(OptionError):
+            bound.target.prepare_options(stage, {invalid: "unsupported"})
+        assert not requests
+        await _invoke_native(bindings, key, case)
+        [rest] = requests
+        assert_request(rest, case, case.baseline, origin=API_URLS[name])
+        await _invoke_native(bindings, key, alternate)
+        assert bindings.directory[selected] is bound
+        _, second = requests
+        if name == "youcom":
+            instance = f"{name}.{selected.instance}"
+            assert_youcom_rpc(second, tool, dict(inputs), instance=instance)
+            if tool == "you-search":
+                body = json.loads(second.content)
+                body["params"]["name"] = "you-extract"
+                changed = httpx.Request("POST", second.url, headers=second.headers, json=body)
+                mismatch = r"youcom\.web_search.*you-search.*you-extract"
+                with pytest.raises(AssertionError, match=mismatch):
+                    assert_youcom_rpc(changed, tool, dict(inputs), instance=instance)
+        else:
+            wire = replace(
+                case, path="/v4/ai/language-model", headers=vercel_headers("gateway-key")
+            )
+            prompt = (
+                f'Call {tool} exactly once with {field} "{case.target}". Then acknowledge briefly.'
+            )
+            args: dict[str, object] = dict(inputs)
+            if stage == "search":
+                args["needContent"] = False
+            assert_request(second, wire, vercel_body(tool, prompt, args), origin=gateway)

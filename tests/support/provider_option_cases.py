@@ -163,6 +163,8 @@ class OperationCase:
     protected: dict[str, object]
     required_defaults: dict[str, object] = field(default_factory=dict)
     api_url: str = "https://api.example.test"
+    # Full path on the published base when it differs from the custom gateway fixture.
+    default_path: str | None = None
 
     def response_bytes(self, directory: Path) -> bytes:
         if isinstance(self.fixture, bytes):
@@ -224,6 +226,7 @@ def _proxy_query_case(
         method="GET",
         api_url="https://api.example.test/custom/",
         path="/custom" + path,
+        default_path=path or "/",
         headers={},
         baseline=baseline,
         configured=Probe(
@@ -254,6 +257,7 @@ def _proxy_json_case(
         method="POST",
         api_url="https://api.example.test/custom/",
         path="/custom" + path,
+        default_path=path or "/",
         headers={"Authorization": "Bearer PRIVATE_AUTH"},
         baseline=baseline,
         configured=Probe({"country": "us", "limit": 3}, {**baseline, "country": "us", "limit": 3}),
@@ -310,6 +314,7 @@ CASES: dict[CaseKey, OperationCase] = {
         result=OAResolution(None, None, False, "closed"),
         method="GET",
         path="/10.1234%2Fgraph",
+        default_path="/v2/10.1234%2Fgraph",
         headers={},
         baseline={**_CONTACT},
         configured=Probe({"extra": 5}, {**_CONTACT, "extra": "5"}),
@@ -594,7 +599,7 @@ CASES: dict[CaseKey, OperationCase] = {
         {"token": "PRIVATE_AUTH", "url": _PROXY_URL, "output": "markdown"},
         {"output": "other"},
     ),
-    _case_key("zenrows", "scrape", "web"): _proxy_query_case(
+    _case_key("zenrows", "fetch", "web"): _proxy_query_case(
         "/v1/",
         {
             "apikey": "PRIVATE_AUTH",
@@ -609,7 +614,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         result=[KeywordSearchHit("https://example.com/asyncio", "Asyncio", "First result")],
     ),
-    _case_key("zenrows", "scrape", "fetch"): _proxy_query_case(
+    _case_key("zenrows", "fetch", "fetch"): _proxy_query_case(
         "/v1/",
         {"apikey": "PRIVATE_AUTH", "url": _PROXY_URL, "response_type": "markdown"},
         {"response_type": "other"},
@@ -695,6 +700,7 @@ CASES: dict[CaseKey, OperationCase] = {
         result=URLFetchCandidate("TinyFish fetched markdown", "TinyFish fetched markdown"),
         method="POST",
         path="/custom-fetch",
+        default_path="/",
         headers={"X-API-Key": "PRIVATE_AUTH"},
         baseline=_TINYFISH_FETCH,
         configured=Probe(
@@ -719,6 +725,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ],
         method="GET",
         path="/custom-search",
+        default_path="/",
         headers={"X-API-Key": "PRIVATE_AUTH"},
         baseline={"query": "雪 +%&"},
         configured=Probe(
@@ -826,6 +833,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ],
         method="POST",
         path="/custom-search",
+        default_path="/",
         headers={"Authorization": "Bearer PRIVATE_AUTH"},
         baseline={"query": "graph"},
         configured=Probe(
@@ -848,6 +856,7 @@ CASES: dict[CaseKey, OperationCase] = {
         result=URLFetchCandidate("  # Article\n\n正文。\n", "  # Article\n\n正文。\n"),
         method="POST",
         path="/custom-fetch",
+        default_path="/",
         headers={"Authorization": "Bearer PRIVATE_AUTH"},
         baseline={"url": "https://origin.test/page", "formats": ["markdown"]},
         configured=Probe(
@@ -950,6 +959,7 @@ CASES: dict[CaseKey, OperationCase] = {
         method="POST",
         api_url="https://api.example.test/reader/",
         path="/reader",
+        default_path="/",
         headers={"X-No-Cache": "true"},
         baseline={"url": "https://example.com/path"},
         configured=Probe(
@@ -1144,6 +1154,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ],
         method="POST",
         path="/web_search",
+        default_path="/search_api/web_search",
         headers={"Authorization": "Bearer PRIVATE_AUTH"},
         baseline={"Query": "graph", "SearchType": "web"},
         configured=Probe(
@@ -1169,6 +1180,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         method="POST",
         path="/fetch",
+        default_path="/search_api/fetch",
         headers={"Authorization": "Bearer PRIVATE_AUTH"},
         baseline={"Url": "https://example.com/article?q=synthetic"},
         configured=Probe(
@@ -1267,7 +1279,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"formats": ["markdown"]},
     ),
-    _case_key("context_dev", "web_search", "web"): OperationCase(
+    _case_key("context_dev", "search", "web"): OperationCase(
         target="graph",
         fixture="search.json",
         result=[
@@ -1275,16 +1287,16 @@ CASES: dict[CaseKey, OperationCase] = {
             KeywordSearchHit("https://example.test/second", "Second", "Second description"),
         ],
         method="POST",
-        path="/v1/web/search",
+        path="/v1/search",
         headers={"Authorization": "Bearer PRIVATE_AUTH"},
         baseline={"query": "graph"},
         configured=Probe(
-            {"numResults": 4, "language": "en"},
-            {"query": "graph", "numResults": 4, "language": "en"},
+            {"limit": 4, "index": "web"},
+            {"query": "graph", "limit": 4, "index": "web"},
         ),
         override=Probe(
-            {"numResults": 2},
-            {"query": "graph", "numResults": 2, "language": "en"},
+            {"limit": 2},
+            {"query": "graph", "limit": 2, "index": "web"},
         ),
         synthetic=Probe(
             {"future": [True, "b"]},
@@ -1649,6 +1661,7 @@ CASES: dict[CaseKey, OperationCase] = {
         method="GET",
         api_url="https://api.example.test/search/publ/api",
         path="/search/publ/api",
+        default_path="/v1/search/publ/api",
         headers={},
         baseline={"q": "graph", "format": "xml"},
         configured=Probe(

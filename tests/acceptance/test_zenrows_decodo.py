@@ -34,11 +34,8 @@ _PROVIDERS = ("zenrows", "decodo")
 
 
 def _options(name: str, *, web: bool = True, fetch: bool = True) -> dict[str, object]:
-    return {
-        "instances": web_fetch_instances(
-            "scrape" if name == "zenrows" else "search", "scrape", web=web, fetch=fetch
-        )
-    }
+    endpoints = ("fetch", "fetch") if name == "zenrows" else ("search", "scrape")
+    return {"instances": web_fetch_instances(*endpoints, web=web, fetch=fetch)}
 
 
 _TARGET = "https://article.test/page"
@@ -703,12 +700,16 @@ async def test_stage_enablement(
     options: dict[str, dict[str, object]] = {
         provider: _options(provider, web=enable_search, fetch=enable_fetch)
     }
+    disabled = not (enable_search or enable_fetch)
     async with _gateway(
-        paths, _transport(calls, responses), web=(provider,), web_options=options
+        paths,
+        _transport(calls, responses),
+        web=(provider,),
+        web_options=options,
+        include_chat_web=disabled,
     ) as runtime:
-        assert [key.provider for key in runtime.bindings.search_view] == (
-            [provider] if enable_search else []
-        )
+        expected_search = ["chat"] if disabled else [provider] * enable_search
+        assert [key.provider for key in runtime.bindings.search_view] == expected_search
         assert [key.provider for key in runtime.bindings.fetch_view] == (
             [provider] if enable_fetch else []
         )

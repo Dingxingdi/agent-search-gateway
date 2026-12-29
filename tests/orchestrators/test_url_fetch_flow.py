@@ -30,9 +30,9 @@ from agent_search_gateway.errors import (
 from agent_search_gateway.fetch import workflow as fetch_module
 from agent_search_gateway.fetch.processing import ProcessingScheduler
 from agent_search_gateway.fetch.workflow import FetchWorkflow
+from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.agent.runner import AntigravityRunner
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.alphaxiv.get_paper_content import AlphaXivFetchAdapter
 from agent_search_gateway.providers.native.baiduqianfan.agentic_search import AgenticSearch
@@ -41,6 +41,7 @@ from agent_search_gateway.providers.native.epochal.fetch import EpochalFetch
 from agent_search_gateway.providers.native.epochal.search import EpochalSearch
 from agent_search_gateway.providers.native.pooled import PooledWebProvider
 from agent_search_gateway.runtime.bindings import BoundInstance
+from agent_search_gateway.runtime.resources import build_agent
 from agent_search_gateway.search.execution import SearchExecutor
 from agent_search_gateway.storage.result_writer import ResultWriter
 from agent_search_gateway.storage.url_store import URLStatus, URLStore
@@ -49,7 +50,7 @@ from tests.support.alphaxiv import read_call, tool_response
 from tests.support.fakes import FakeLLMClient, FakeURLFetchProvider, pooled_web
 from tests.support.fetch_view import fetch_workflow
 from tests.support.http import RecordingJsonExecutor
-from tests.support.instance_config import declare
+from tests.support.instance_config import connect, declare
 from tests.support.llm_stages import pooled_test_llm, processing_pool
 from tests.support.native_search import native_view
 
@@ -968,25 +969,18 @@ def generated_source(
     if request.param == "llm":
         return _body_llm(source), source
 
-    async def launch(model: str, messages: Sequence[ChatMessage], **kwargs: object) -> str:
-        return await source.complete_text(LLMInvocation(source.name, model), messages)
+    async def launch(model: str, prepared: PreparedInput, **kwargs: object) -> str:
+        prompt = {"role": "user", "content": prepared.content.decode("utf-8")}
+        return await source.complete_text(LLMInvocation(source.name, model), [prompt])
 
     monkeypatch.setattr("agent_search_gateway.providers.agent.runner.run_antigravity", launch)
     settings = {
-        "command": "unused",
-        "max_concurrency": 1,
-        "timeout_seconds": 1,
+        "credentials": [{"command": "unused", "max_concurrency": 1, "timeout_seconds": 1}],
         "instances": [{"name": "reader", "interface": "fetch", "model": "body", "enabled": True}],
     }
-    [provider] = declare({"providers": {source.name: settings}})
+    [provider] = connect({"providers": {source.name: settings}}, {})
     [item] = provider.instances
-    assert provider.agent is not None
-    runner = AntigravityRunner(
-        provider.agent,
-        CapacityGate(1),
-        request_timeout_seconds=1,
-        prompt_max_bytes=100_000,
-    )
+    runner = build_agent(provider, RetryPolicy(1, 0, 0, 1), prompt_max_bytes=100_000)
     return BoundInstance(item, runner), source
 
 

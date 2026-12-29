@@ -1,5 +1,6 @@
 """Configuration diagnostics are safe on both startup and doctor paths."""
 
+import asyncio
 import json
 from io import StringIO
 from pathlib import Path
@@ -41,7 +42,7 @@ async def test_unsafe_environment_names_are_looked_up_exactly_but_never_printed(
         env[name] = "private-value"
     report = await run_doctor(paths, environ=env)
     output = StringIO()
-    render_doctor(report, output)
+    render_doctor(report, output, verbose=True)
     location = f"providers.{provider}.credentials[0].{field}"
     assert report.exit_code == int(not present)
     messages = [output.getvalue(), repr(report)]
@@ -78,7 +79,7 @@ async def test_provider_control_characters_are_escaped_only_for_diagnostics(
     env = {} if fault == "connection" else {environment_name(): "fixture"}
     report = await run_doctor(paths, environ=env)
     output = StringIO()
-    render_doctor(report, output)
+    render_doctor(report, output, verbose=True)
     assert report.exit_code == int(fault != "none")
     expected = r"providers.别名\x1b[31m\nX\u202e"
     if fault == "none":
@@ -96,3 +97,42 @@ async def test_provider_control_characters_are_escaped_only_for_diagnostics(
         assert expected in output.getvalue()
     assert all(check.message.isprintable() for check in report.checks)
     assert all(line.isprintable() for line in output.getvalue().splitlines())
+
+
+async def test_disabled_agent_details_and_unknown_fields_only_render_safe_names(
+    tmp_path: Path,
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    write_instance_config(paths.config_file)
+    with paths.config_file.open("a") as config:
+        config.write(
+            '\n[[providers.antigravity.instances]]\nname = "hidden\\nspoof\\u001b"\n'
+            'interface = "web"\nenabled = false\nmodel = "sensitive-model"\n'
+            '[[providers.antigravity.credentials]]\ncommand = "sensitive-command"\n'
+            'timeout_seconds = 12.345\npass_env = ["OFFLINE_ONLY"]\nmax_concurrency = 2\n'
+            '[[providers.antigravity.credentials]]\n"sensitive-key\\nspoof" = "sensitive-value"\n'
+        )
+    env = {environment_name(): "sensitive-token", "OFFLINE_ONLY": "sensitive-env"}
+    report = await run_doctor(paths, environ=env)
+    assert report.exit_code == 1
+    with pytest.raises(ConfigFailure) as failed:
+        async with asyncio.timeout(5):
+            await ForegroundDaemon(paths, environ=env).start()
+    if failed.value.__cause__ is not None or failed.value.__context__ is not None:
+        pytest.fail("Unexpected exception chain in startup failure", pytrace=False)
+    for verbose in (False, True):
+        stream = StringIO()
+        render_doctor(report, stream, verbose=verbose)
+        rendered = stream.getvalue()
+        for text in (repr(report), rendered, failed.value.message):
+            if any(s in text for s in ("sensitive-", "\nspoof", "\x1b", "OFFLINE_ONLY", "12.345")):
+                pytest.fail("Private data in disabled member diagnostics", pytrace=False)
+        assert failed.value.message in rendered
+        assert ("providers.antigravity.credentials[0]" in rendered) == verbose
+    assert r"name=hidden\nspoof\x1b, enabled=false" in rendered
+    assert "max_concurrency=2, rate_limits=none, min_interval_seconds=none (inactive)" in rendered
+    assert "providers.antigravity.credentials[1]" in failed.value.message
+    assert (
+        "command, max_concurrency, min_interval_seconds, pass_env, rate_limits, timeout_seconds"
+        in failed.value.message
+    )

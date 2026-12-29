@@ -608,7 +608,7 @@ async def test_agent_cleanup_failure_never_emits_process_success(
     session = configure_debug_logging(tmp_path / "cleanup.log", stderr=stream)
     gate = CapacityGate(1)
     try:
-        with pytest.raises(RuntimeError if unexpected else ExecutionFailure) as caught:
+        with pytest.raises(adapter.AgentCleanupError) as caught:
             await adapter.run_antigravity(
                 None,
                 [],
@@ -621,8 +621,9 @@ async def test_agent_cleanup_failure_never_emits_process_success(
     finally:
         session.close()
     assert cleaned and gate.in_use == 0
-    if isinstance(caught.value, ExecutionFailure):
-        assert caught.value.reason == "execution_failure"
+    assert stream.getvalue().count("event=agent_cleanup_failed") == 1
+    assert caught.value.failure.reason == "execution_failure"
+    assert caught.value.__context__ is caught.value.__cause__ is None
     lines = [
         line for line in stream.getvalue().splitlines() if "event=agent_process_diagnostic" in line
     ]

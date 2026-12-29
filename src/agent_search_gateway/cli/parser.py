@@ -81,13 +81,19 @@ def _base_parser() -> tuple[argparse.ArgumentParser, Callable[..., argparse.Argu
         "Stop the local gateway daemon.",
         epilog="An already stopped daemon also counts as success.",
     )
-    command(
+    doctor = command(
         "doctor",
         "Check configuration, required settings and local dependencies.",
         epilog=(
             "Checks the current configuration independently of daemon status.\n"
-            "An enabled open-webSearch dependency may receive a health check."
+            "An enabled open-webSearch dependency may receive a health check.\n"
+            "Use 'asg status' to inspect the running daemon."
         ),
+    )
+    doctor.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Show all checks and configuration details. The default shows failures and a summary.",
     )
     return parser, command
 

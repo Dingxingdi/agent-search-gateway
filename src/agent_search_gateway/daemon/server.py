@@ -1,6 +1,7 @@
 """Foreground Unix-socket daemon and graceful shutdown lifecycle."""
 
 import asyncio
+import fcntl
 import logging
 import os
 import socket
@@ -8,13 +9,15 @@ import stat
 import sys
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Mapping
-from contextlib import suppress
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import contextmanager, suppress
 from typing import Protocol
 
 from ..concurrency import join_cleanup
+from ..config.connections import ResolvedCredential
+from ..config.diagnostics import Validation
 from ..config.loader import load_toml
-from ..config.resolve import resolve_config
+from ..config.resolve import DependencyTargets, resolve_config
 from ..contracts.inventory import PublicInventory, encode_inventory
 from ..contracts.requests import (
     Request,
@@ -34,6 +37,7 @@ from ..observability.request_ids import (
 )
 from ..providers.native.registry import builtin_definitions
 from ..runtime.assembly import Runtime
+from ..runtime.preflight import prepare_local, startup_cwd
 from ..runtime.privacy import OptionPrivacy
 from ..storage.paths import RuntimePaths
 from .protocol import NDJSONDecoder, encode_daemon_response
@@ -126,30 +130,79 @@ class ForegroundDaemon:
     def shutting_down(self) -> bool:
         return self._shutting_down
 
-    async def start(self) -> None:
-        for directory in (self.paths.socket_file.parent, self.paths.results_dir):
-            try:
-                directory.mkdir(parents=True, exist_ok=True)
-            except OSError:
-                raise ConfigFailure(
-                    ErrorCode.CONFIG_ERROR, f"Failed to prepare daemon directory: {directory}"
-                ) from None
+    @contextmanager
+    def _socket_startup_lock(self) -> Iterator[None]:
+        """Serialize ASG probes and binds, including the gap from bind to listen.
+
+        This advisory lock only coordinates participating starters. Socket cleanup
+        still checks ownership in case another process has replaced the path.
+        """
+        path = self.paths.socket_file
+        lock = path.with_name(f".{path.name}.lock")
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(lock, flags, 0o600)
         try:
-            await self._prepare_socket_path()
-            self._runtime = await self._create_runtime()
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_nlink != 1
+                or info.st_size != 0
+                or stat.S_IMODE(info.st_mode) != 0o600
+            ):
+                raise OSError("Unsafe daemon socket lock")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # A previous holder could have removed its file between open and flock.
+            if not os.path.samestat(info, lock.lstat()):
+                raise OSError("Daemon socket lock changed during startup")
             try:
-                self._server = await self._bind_socket()
-            except BaseException as exc:
+                yield
+            finally:
+                try:
+                    if os.path.samestat(info, lock.lstat()):
+                        lock.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    log_event(self._logger, logging.ERROR, "daemon_socket_lock_unlink_failed")
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                log_event(self._logger, logging.ERROR, "daemon_socket_lock_close_failed")
+
+    async def _initialize(self) -> None:
+        """Only return once the complete runtime owns a listening socket."""
+        try:
+            for directory in (self.paths.socket_file.parent, self.paths.results_dir):
+                message = f"Failed to prepare daemon directory: {directory}"
+                directory.mkdir(parents=True, exist_ok=True)
+            message = f"Unable to inspect daemon socket: {self.paths.socket_file}"
+            with self._socket_startup_lock():
+                await self._prepare_socket_path()
+            message = "Failed to initialize daemon runtime"
+            self._runtime = await self._create_runtime()
+            message = f"Failed to bind daemon socket: {self.paths.socket_file}"
+            try:
+                with self._socket_startup_lock():
+                    self._server = await self._bind_socket()
+            except BaseException:
                 with suppress(asyncio.CancelledError):
                     await join_cleanup(
                         asyncio.create_task(self._close_runtime_after_startup_failure())
                     )
-                if isinstance(exc, OSError):
-                    raise ConfigFailure(
-                        ErrorCode.CONFIG_ERROR,
-                        f"Failed to bind daemon socket: {self.paths.socket_file}",
-                    ) from exc
                 raise
+            return
+        except ConfigFailure as exc:
+            failure = ConfigFailure(exc.code, exc.message, reason=exc.reason)
+        except Exception:
+            failure = ConfigFailure(ErrorCode.CONFIG_ERROR, message)
+        # Leave the handler so neither a cause nor an implicit context can expose details.
+        raise failure
+
+    async def start(self) -> None:
+        try:
+            await self._initialize()
             if self._debug:
                 log_event(
                     self._logger,
@@ -182,7 +235,10 @@ class ForegroundDaemon:
                 )
             return await asyncio.start_unix_server(self._handle_connection, sock=listener)
         except BaseException:
-            listener.close()
+            try:
+                listener.close()
+            except Exception:
+                log_event(self._logger, logging.ERROR, "daemon_socket_close_failed")
             self._unlink_owned_socket()
             raise
 
@@ -236,35 +292,34 @@ class ForegroundDaemon:
             path.unlink()
         except FileNotFoundError:
             return
-        except OSError as exc:
+        except OSError:
             raise ConfigFailure(
                 ErrorCode.CONFIG_ERROR,
                 f"Failed to remove stale daemon socket: {path}",
-            ) from exc
+            ) from None
 
     async def _create_runtime(self) -> RuntimeLike:
-        try:
-            if self._runtime_factory is not None:
-                return self._runtime_factory()
-            data = load_toml(self.paths.config_file)
-            config = resolve_config(data, builtin_definitions(), self._environ)
-            if self._logging_session is not None:
-                self._logging_session.add_secrets(
-                    secret
-                    for provider in config.providers
-                    if provider.active
-                    for credential in provider.credentials
-                    for secret in (credential.api_key, credential.contact_email)
-                    if secret is not None
-                )
-            return await Runtime.build(config, self.paths)
-        except ConfigFailure:
-            raise
-        except Exception as exc:
-            raise ConfigFailure(
-                ErrorCode.CONFIG_ERROR,
-                "Failed to initialize daemon runtime",
-            ) from exc
+        if self._runtime_factory is not None:
+            return self._runtime_factory()
+        data = load_toml(self.paths.config_file)
+        config = resolve_config(data, builtin_definitions(), self._environ)
+        if self._logging_session is not None:
+            self._logging_session.add_secrets(
+                secret
+                for provider in config.providers
+                if provider.active and provider.kind != "agent"
+                for credential in provider.credentials
+                if isinstance(credential, ResolvedCredential)
+                for secret in (credential.api_key, credential.contact_email)
+                if secret is not None
+            )
+        prepared = await prepare_local(
+            DependencyTargets.from_config(config),
+            self._environ,
+            startup_cwd(),
+            Validation("first"),
+        )
+        return await Runtime.build(config, self.paths, prepared=prepared)
 
     async def _close_runtime_after_startup_failure(self) -> None:
         runtime = self._runtime
@@ -273,7 +328,7 @@ class ForegroundDaemon:
             return
         try:
             await runtime.aclose()
-        except Exception:
+        except (asyncio.CancelledError, Exception):
             log_event(self._logger, logging.ERROR, "daemon_runtime_close_failed")
 
     async def _handle_connection(
@@ -518,13 +573,15 @@ class ForegroundDaemon:
 
         server = self._server
         self._server = None
-        if server is not None:
-            try:
-                server.close()
-            except Exception:
-                self._logger.error("daemon socket server close failed")
-
-        self._unlink_owned_socket()
+        # Keep the socket live until unlinked so another startup cannot see it as stale.
+        try:
+            self._unlink_owned_socket()
+        finally:
+            if server is not None:
+                try:
+                    server.close()
+                except Exception:
+                    self._logger.error("daemon socket server close failed")
         return server
 
     def _emit_session_stopped(self) -> None:
@@ -552,7 +609,7 @@ class ForegroundDaemon:
         except FileNotFoundError:
             pass
         except OSError:
-            self._logger.error("daemon socket unlink failed")
+            log_event(self._logger, logging.ERROR, "daemon_socket_unlink_failed")
 
     async def stop_for_test(self) -> None:
         task = await self._begin_shutdown()

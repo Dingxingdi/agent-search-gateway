@@ -34,6 +34,7 @@ from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
 )
 from tests.doctor._support import environment_name, write_instance_config
 from tests.support.live_config import TEMPLATE, provider_template
+from tests.support.search_input_cases import vercel_reply
 
 _ORIGIN = "https://ai-gateway.vercel.sh"
 _ENDPOINT = "https://ai-gateway.vercel.sh/v4/ai/language-model"
@@ -99,7 +100,7 @@ def _options(
 
 
 async def _startup_error(
-    paths: RuntimePaths, options: dict[str, dict[str, object]]
+    paths: RuntimePaths, options: dict[str, dict[str, object]], *, include_chat_web: bool = False
 ) -> ConfigFailure:
     calls: list[httpx.Request] = []
     with pytest.raises(ConfigFailure) as caught:
@@ -109,6 +110,7 @@ async def _startup_error(
             web=("deepseek",),
             web_options=options,
             environ=_POOL_ENV,
+            include_chat_web=include_chat_web,
         ):
             pytest.fail("Invalid credential reached daemon startup")
 
@@ -205,7 +207,7 @@ async def test_disabled_gateway_needs_no_key_or_member(paths: RuntimePaths, suff
     calls: list[httpx.Request] = []
     if suffix:
         failure = await _startup_error(
-            paths, _options(web=False, fetch=False, credentials=[member])
+            paths, _options(web=False, fetch=False, credentials=[member]), include_chat_web=True
         )
         assert "credentials[0] has incompatible settings" in failure.message
         return
@@ -214,8 +216,9 @@ async def test_disabled_gateway_needs_no_key_or_member(paths: RuntimePaths, suff
         _no_network(calls),
         web=("deepseek",),
         web_options=_options(web=False, fetch=False, credentials=[member]),
+        include_chat_web=True,
     ) as runtime:
-        assert not runtime.bindings.search_view
+        assert [key.provider for key in runtime.bindings.search_view] == ["chat"]
         assert not runtime.bindings.fetch_view
         search = await send_request(paths.socket_file, SearchRequest(keywords=("example",)))
         fetch = await send_request(paths.socket_file, URLFetchRequest(_TARGET))
@@ -227,37 +230,12 @@ async def test_disabled_gateway_needs_no_key_or_member(paths: RuntimePaths, suff
     assert calls == []
 
 
-def _tool_response(tool: str, inputs: dict[str, str], result: dict[str, object]) -> httpx.Response:
-    return httpx.Response(
-        200,
-        json={
-            "content": [
-                {"type": "reasoning", "text": "IGNORE_REASONING"},
-                {
-                    "type": "tool-call",
-                    "toolName": tool,
-                    "toolCallId": "c1",
-                    "providerExecuted": True,
-                    "input": inputs,
-                },
-                {
-                    "type": "tool-result",
-                    "toolName": tool,
-                    "toolCallId": "c1",
-                    "result": result,
-                },
-                {"type": "text", "text": "IGNORE_ANSWER"},
-            ],
-        },
-    )
-
-
 def _search_response(query: str, *rows: dict[str, object]) -> httpx.Response:
-    return _tool_response("deepseek_search", {"query": query}, {"results": rows})
+    return vercel_reply("deepseek_search", {"query": query}, {"results": rows})
 
 
 def _fetch_response() -> httpx.Response:
-    return _tool_response(
+    return vercel_reply(
         "deepseek_fetch", {"url": _TARGET}, {"title": "IGNORE_TITLE", "content": _BODY}
     )
 
@@ -727,9 +705,9 @@ async def test_template_requires_only_the_enabled_member_key(
     options = {"deepseek": table}
     calls: list[httpx.Request] = []
     async with _gateway(
-        paths, _no_network(calls), web=("deepseek",), web_options=options
+        paths, _no_network(calls), web=("deepseek",), web_options=options, include_chat_web=True
     ) as runtime:
-        assert not runtime.bindings.search_view
+        assert [key.provider for key in runtime.bindings.search_view] == ["chat"]
         assert not runtime.bindings.fetch_view
     assert not calls
 
@@ -842,14 +820,14 @@ async def test_only_successful_member_data_is_admitted(
     if gateway_first:
         wrong = {"query": "changed"} if search else {"url": _REJECTED}
         responses = [
-            (_ENDPOINT, _tool_response(f"deepseek_{stage}", wrong, rejected)),
+            (_ENDPOINT, vercel_reply(f"deepseek_{stage}", wrong, rejected)),
             (native, httpx.Response(200, json=valid)),
         ]
     else:
         inputs = {"query": "example"} if search else {"url": _TARGET}
         responses = [
             (native, httpx.Response(401, json=rejected)),
-            (_ENDPOINT, _tool_response(f"deepseek_{stage}", inputs, valid)),
+            (_ENDPOINT, vercel_reply(f"deepseek_{stage}", inputs, valid)),
         ]
     calls: list[httpx.Request] = []
     chat = [] if search else ["judge", "safety"]
@@ -1004,7 +982,7 @@ def _assert_no_tool_failure(caplog: pytest.LogCaptureFixture) -> None:
 async def test_mismatched_fetch_allows_peer_or_later_retry(
     paths: RuntimePaths, caplog: pytest.LogCaptureFixture, peer_succeeds: bool
 ) -> None:
-    wrong = _tool_response("deepseek_fetch", {"url": _REJECTED}, {"content": "PRIVATE_REJECTED"})
+    wrong = vercel_reply("deepseek_fetch", {"url": _REJECTED}, {"content": "PRIVATE_REJECTED"})
     denied = httpx.Response(403, json={"content": "PRIVATE_NATIVE"})
     peer_body = "The backup provider returned a complete article."
     peer = _peer_result(peer_body) if peer_succeeds else httpx.Response(401)

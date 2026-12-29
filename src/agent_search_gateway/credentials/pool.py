@@ -26,6 +26,12 @@ A = TypeVar("A")
 T = TypeVar("T")
 
 
+def _instance_identity(invocation: InvocationIdentity | None) -> tuple[str, str, str] | None:
+    if invocation is None or invocation.instance is None:
+        return None
+    return invocation.provider, invocation.instance, invocation.interface
+
+
 @dataclass(frozen=True, slots=True)
 class CredentialMember(Generic[A]):
     adapter: A = field(repr=False)
@@ -44,11 +50,14 @@ class CredentialReservation(Generic[A]):
     _owner: InvocationIdentity | None = field(default_factory=current_invocation, init=False)
     _cleanup: asyncio.Task[None] | None = field(default=None, init=False)
 
+    def _require_available(self) -> None:
+        if self._state != "reserved":
+            raise RuntimeError("credential reservation is no longer available")
+
     @asynccontextmanager
     async def consume(self) -> AsyncIterator[CredentialMember[A]]:
         """Transfer the reservation to one operation until it leaves this context."""
-        if self._state != "reserved":
-            raise RuntimeError("credential reservation is no longer available")
+        self._require_available()
         self._state = "active"
         try:
             with credential_context(self._pool._identity(self.index)):
@@ -219,15 +228,16 @@ class CredentialPool(Generic[A]):
             raise TypeError("expected a credential reservation")
         if first._pool is not self:
             raise ValueError("reservation belongs to another pool")
-        owner = first._owner
-        if owner is not None and owner.instance is not None:
-            current = current_invocation()
-            if current is None or (current.provider, current.instance, current.interface) != (
-                owner.provider,
-                owner.instance,
-                owner.interface,
-            ):
-                raise ValueError("reservation belongs to another instance")
+        index = first.index
+        if (
+            type(index) is not int
+            or not 0 <= index < len(self._members)
+            or first.member is not self._members[index]
+        ):
+            raise ValueError("reservation does not match the pool member")
+        if _instance_identity(first._owner) != _instance_identity(current_invocation()):
+            raise ValueError("reservation belongs to another instance")
+        first._require_available()
         return first
 
     async def invoke(

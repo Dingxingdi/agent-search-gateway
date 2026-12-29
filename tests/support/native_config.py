@@ -6,6 +6,7 @@ from collections.abc import Mapping, MutableMapping
 from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
 from agent_search_gateway.contracts.instances import ProviderDefinition
 from agent_search_gateway.providers.native.registry import builtin_definitions
+from tests.support.instance_config import unused_web
 
 
 def resolve_with_postprocessor(
@@ -13,6 +14,7 @@ def resolve_with_postprocessor(
     environ: MutableMapping[str, str],
     *,
     catalog: Mapping[str, ProviderDefinition] | None = None,
+    include_web: bool = False,
 ) -> ResolvedConfig:
     providers = data.get("providers", {})
     assert isinstance(providers, dict)
@@ -29,7 +31,8 @@ def resolve_with_postprocessor(
                 "interface": "processing",
                 "model": "judge",
                 "enabled": True,
-            }
+            },
+            *([unused_web()] if include_web else []),
         ],
     }
     config = {

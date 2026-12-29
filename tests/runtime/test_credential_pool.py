@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from dataclasses import replace
 
 import pytest
 
@@ -96,6 +97,28 @@ async def test_shared_capacity_release_is_attributed_to_the_reserving_member(
     assert events["outer_probe"] == [("web", "outer", 2)]
 
 
+@pytest.mark.parametrize("index", [-1, 0, 1, 2])
+async def test_reservation_must_match_the_member_at_its_index(index: int) -> None:
+    capacity = CapacityGate(1)
+    member = CredentialMember("A", capacity)
+    pool = CredentialPool("agent", "example", [member, CredentialMember("B")])
+    ticket = await pool.try_reserve(set())
+    assert ticket is not None
+    # A structurally equal member is still a different pool entry.
+    invalid = replace(ticket, index=index, member=replace(member) if index == 0 else member)
+    calls = []
+
+    async def echo(value: str) -> str:
+        calls.append(value)
+        return value
+
+    with pytest.raises(ValueError, match="member"):
+        await pool.invoke(echo, first=invalid)
+    assert not calls and capacity.in_use == 1
+    assert await pool.invoke(echo, first=ticket) == "A"
+    assert calls == ["A"] and capacity.in_use == 0
+
+
 async def test_shared_member_does_not_transfer_reservation_ownership() -> None:
     capacity = CapacityGate(1)
     shared = CredentialMember("A", capacity, RateGate(ResolvedRatePolicy()))
@@ -111,6 +134,8 @@ async def test_shared_member_does_not_transfer_reservation_ownership() -> None:
         await other.invoke(echo, first=first)
     assert capacity.in_use == 1
     assert await owner.invoke(echo, first=first) == "A"
+    with pytest.raises(RuntimeError, match="no longer available"):
+        owner.require_reservation(first)
     with pytest.raises(RuntimeError, match="no longer available"):
         await owner.invoke(echo, first=first)
     await first.release()

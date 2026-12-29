@@ -8,8 +8,8 @@ from ....contracts.instances import (
     endpoint_map,
 )
 from ....contracts.results import KeywordSearchHit, URLFetchCandidate
+from .search import ContextDevWebSearch
 from .web_scrape import ContextDevWebScrape
-from .web_search import ContextDevWebSearch
 
 __all__ = ["DEFINITION"]
 
@@ -17,7 +17,7 @@ DEFINITION = ProviderDefinition(
     "context_dev",
     endpoint_map(
         (
-            "web_search",
+            "search",
             EndpointDefinition.single(
                 "web",
                 EndpointBinding(

@@ -57,6 +57,7 @@ from tests.support.http import (
     provider_response,
     recording_response_transport,
 )
+from tests.support.instance_config import connect
 from tests.support.logging import structured_test_logger
 from tests.support.native_config import resolve_with_postprocessor
 from tests.support.provider_option_cases import CASES, OperationCase, operation_keys
@@ -100,6 +101,17 @@ def _interfaces(name: str) -> set[NativeInterface]:
     }
 
 
+@pytest.mark.parametrize(
+    "body", [{"numResults": 7}, {"numResults": None, "limit": 2}, {"limit": 0}]
+)
+def test_context_search_checks_each_layer_before_merging(body: dict[str, object]) -> None:
+    policy = _policy(("context_dev", "search", "web"))
+    valid = {"limit": 10}
+    for configured, override in ((body, valid), (valid, body)):
+        with pytest.raises(provider_options.OptionError):
+            provider_options.prepare_options(policy, configured, override)
+
+
 @pytest.mark.parametrize("operation", ["search", "fetch"])
 def test_youcom_validate_declared_options_and_free_transport_controls(operation: str) -> None:
     case_key = _web_key("youcom", operation)
@@ -115,7 +127,7 @@ def test_youcom_validate_declared_options_and_free_transport_controls(operation:
     }
     table: dict[str, object] = {"instances": [row]}
     raw = {"providers": {"youcom": table}}
-    [disabled, _] = resolve_with_postprocessor(raw, {}).providers
+    (disabled,) = connect(raw, {})
     assert disabled.credentials == ()
     assert disabled.transport_kinds == ()
     assert not disabled.active and not disabled.instances[0].enabled
@@ -137,7 +149,7 @@ def test_youcom_validate_declared_options_and_free_transport_controls(operation:
         fields = {key: _REFLECTION}
         row["extra_body"] = fields
         with pytest.raises(ConfigFailure, match=r"youcom\.instances\[0\]\.extra_body") as config:
-            resolve_with_postprocessor(raw, {})
+            connect(raw, {})
         with pytest.raises(provider_options.OptionError) as request:
             provider_options.prepare_options(policy, {}, fields)
         assert _REFLECTION not in str(config.value) + str(request.value)
@@ -1100,14 +1112,14 @@ def test_zenrows_manual_controls_conflict_by_presence(
     interface = "web" if operation == "search" else "fetch"
     rows: list[dict[str, object]] = [
         {
-            "endpoint": "scrape",
+            "endpoint": "fetch",
             "name": "web",
             "interface": "web",
             "enabled": True,
             "extra_body": auto if interface == "web" else manual,
         },
         {
-            "endpoint": "scrape",
+            "endpoint": "fetch",
             "name": "fetch",
             "interface": "fetch",
             "enabled": True,
@@ -1847,12 +1859,12 @@ _SYNTHETIC_QUERY_BYTES = {
     + _PROXY_URL_BYTES
     + b"&output=markdown"
     + _PROXY_OPTION_BYTES,
-    ("zenrows", "scrape", "web"): (
+    ("zenrows", "fetch", "web"): (
         b"apikey=PRIVATE_AUTH&url=https%3A%2F%2Fwww.google.com%2Fsearch%3F"
         b"q%3D%25E9%259B%25AA%2B%252B%2525%2526&extract=auto"
     )
     + _PROXY_OPTION_BYTES,
-    ("zenrows", "scrape", "fetch"): b"apikey=PRIVATE_AUTH&"
+    ("zenrows", "fetch", "fetch"): b"apikey=PRIVATE_AUTH&"
     + _PROXY_URL_BYTES
     + b"&response_type=markdown"
     + _PROXY_OPTION_BYTES,
@@ -2179,7 +2191,9 @@ def test_firecrawl_protects_targets_and_metadata_only_search(
                 provider_options.prepare_options(policy, configured, override)
 
 
-@pytest.mark.parametrize("provider", ["tavily", "parallel", "firecrawl", "open_websearch"])
+@pytest.mark.parametrize(
+    "provider", ["tavily", "parallel", "firecrawl", "open_websearch", "context_dev"]
+)
 @pytest.mark.parametrize("operation", ["search", "fetch"])
 @pytest.mark.parametrize("field", _OUT_OF_BAND_FIELDS)
 def test_rejects_out_of_band_actions(provider: str, operation: str, field: str) -> None:

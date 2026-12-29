@@ -82,6 +82,40 @@ def test_terminal_envelope_rejects_unsafe_outcomes(
     assert "raw-secret" not in str(caught.value)
 
 
+async def test_runner_preserves_safe_failure_when_cleanup_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typing import Any
+
+    from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+    from agent_search_gateway.credentials.rate_limit import RateGate, ResolvedRatePolicy
+    from agent_search_gateway.providers.agent import antigravity_cli as adapter
+    from agent_search_gateway.providers.agent.runner import AgentLaunch, AntigravityRunner
+
+    command = write_fake_cli(tmp_path, "sys.exit(9)")
+    gate = CapacityGate(1)
+    launch = AgentLaunch(str(command), 2, (), RateGate(ResolvedRatePolicy()))
+    pool = CredentialPool("agent", "alias", [CredentialMember(launch, gate, launch.rate)])
+    runner = AntigravityRunner(pool, request_timeout_seconds=1, prompt_max_bytes=1024)
+    cleanup = adapter._cleanup_process
+    cleaned = False
+
+    async def fail_after_cleanup(*args: Any) -> None:
+        nonlocal cleaned
+        assert await cleanup(*args) is None
+        cleaned = True
+        raise RuntimeError("CLEANUP_SENTINEL")
+
+    monkeypatch.setattr(adapter, "_cleanup_process", fail_after_cleanup)
+    with pytest.raises(ExecutionFailure) as caught:
+        await runner(None, [])
+    assert cleaned and gate.in_use == 0
+    assert caught.value.reason == "nonzero_exit"
+    assert caught.value.diagnostics["exit_code"] == 9
+    assert caught.value.__context__ is caught.value.__cause__ is None
+    assert "CLEANUP_SENTINEL" not in repr(vars(caught.value))
+
+
 async def test_agent_model_is_one_argument_and_private_context_suppresses_previews(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -123,7 +157,7 @@ async def test_agent_model_is_one_argument_and_private_context_suppresses_previe
         {
             "providers": {
                 "antigravity": {
-                    "command": str(command),
+                    "credentials": [{"command": str(command)}],
                     "instances": [
                         {"interface": "web", "name": "first", "enabled": True, "model": marker},
                         {
@@ -323,16 +357,24 @@ async def test_agent_previews_the_sent_prompt_and_full_stdout_safely(
         assert fields["request_body_preview"] is None
 
 
-@pytest.mark.parametrize("case", ["protected", "nul", "invalid_utf8"])
+@pytest.mark.parametrize("case", ["protected", "nul", "truncated_nul", "invalid_utf8"])
 async def test_unfit_prompt_is_rejected_before_quota_and_spawn(
     case: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     import asyncio
     import logging
 
+    from agent_search_gateway.contracts.execution import ChatMessage
+    from agent_search_gateway.input_limits import TruncatableMessage
     from agent_search_gateway.providers.agent.antigravity_cli import run_antigravity
 
-    content = "PRIVATE" + {"protected": "x" * 100, "nul": "\x00", "invalid_utf8": "\ud800"}[case]
+    message: ChatMessage
+    if case == "truncated_nul":
+        message = TruncatableMessage("", "界" * 64 + "PRIVATE\0" + "文" * 64)
+    else:
+        suffixes = {"protected": "x" * 100, "nul": "\x00", "invalid_utf8": "\ud800"}
+        content = "PRIVATE" + suffixes[case]
+        message = {"role": "system", "content": content}
     gate = CapacityGate(1)
 
     async def forbidden(*args: object, **kwargs: object) -> None:
@@ -343,7 +385,7 @@ async def test_unfit_prompt_is_rejected_before_quota_and_spawn(
     with pytest.raises(ExecutionFailure) as caught:
         await run_antigravity(
             None,
-            ({"role": "system", "content": content},),
+            (message,),
             provider_name="agy",
             command="unused",
             timeout_seconds=1,
@@ -365,7 +407,8 @@ async def test_unfit_prompt_is_rejected_before_quota_and_spawn(
     if case == "invalid_utf8":
         assert "request_body_original_bytes" not in fields
     else:
-        assert fields["request_body_original_bytes"] == len(("[SYSTEM]\n" + content).encode())
+        original = f"[{message['role'].upper()}]\n{message['content']}"
+        assert fields["request_body_original_bytes"] == len(original.encode())
     assert not record.exc_info
     assert "PRIVATE" not in repr(fields) + caplog.text + str(caught.value)
 

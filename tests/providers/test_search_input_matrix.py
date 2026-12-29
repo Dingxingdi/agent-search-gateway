@@ -95,7 +95,7 @@ def test_explicit_native_defaults_reject_protected_inputs(key: CaseKey) -> None:
     [
         ("valyu", "search", "fetch"),
         ("brightdata", "request", "academic"),
-        ("zenrows", "scrape", "academic"),
+        ("zenrows", "fetch", "academic"),
     ],
 )
 def test_shared_native_endpoint_rejects_unsupported_interface(

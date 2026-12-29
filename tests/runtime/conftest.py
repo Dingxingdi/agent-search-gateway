@@ -8,6 +8,7 @@ import pytest
 from agent_search_gateway.academic.cached_resolver import CachedOAResolver
 from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.credentials.pool import CredentialMember
+from agent_search_gateway.providers.agent.runner import AntigravityRunner
 from agent_search_gateway.providers.llm.pooled import PooledLLMClient
 from agent_search_gateway.providers.native.pooled import (
     PooledAcademicProvider,
@@ -40,7 +41,14 @@ def only_member(provider: object) -> CredentialMember[Any]:
     if isinstance(provider, CachedOAResolver):
         provider = provider._resolver
     assert isinstance(
-        provider, (PooledWebProvider, PooledAcademicProvider, PooledOAResolver, PooledLLMClient)
+        provider,
+        (
+            PooledWebProvider,
+            PooledAcademicProvider,
+            PooledOAResolver,
+            PooledLLMClient,
+            AntigravityRunner,
+        ),
     )
     (member,) = provider._pool._members
     return member

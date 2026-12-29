@@ -1,8 +1,10 @@
 """Build isolated opt-in probes from this checkout's public configuration example."""
 
 import re
+import shutil
 from collections.abc import Callable, Mapping
 from copy import deepcopy
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -11,7 +13,7 @@ from urllib.parse import urlsplit
 import httpx
 import pytest
 
-from agent_search_gateway.config.connections import _validate_http_url
+from agent_search_gateway.config.connections import AgentCredential, _validate_http_url
 from agent_search_gateway.config.declarations import parse_declarations
 from agent_search_gateway.config.loader import load_toml, resolve_retry_policy
 from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
@@ -23,9 +25,11 @@ from agent_search_gateway.credentials.rate_limit import RateGate, make_rate_gate
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.observability import SecretValue
+from agent_search_gateway.providers.agent.runner import AntigravityRunner
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.registry import builtin_definitions
-from agent_search_gateway.runtime.resources import _create_adapter, native_adapter_key
+from agent_search_gateway.runtime.resources import _create_adapter, build_agent, native_adapter_key
+from tests.support.instance_config import unused_web
 from tests.support.native_config import resolve_with_postprocessor
 
 TEMPLATE = Path(__file__).resolve().parents[2] / "config.example.toml"
@@ -109,6 +113,10 @@ def mixed_config(env: Mapping[str, str], group: MixedGroup) -> ResolvedConfig:
         selected[ref] = key
 
     provider["instances"] = [provider["instances"][row.order] for row in pair]
+    public_name = "unused-web"
+    while public_name in names:
+        public_name += "-"
+    provider["instances"].append(unused_web(public_name))
     refs = [{"provider": gateway.name, "instance": row.key.instance} for row in pair]
     template = _example(TEMPLATE)
     return resolve_config(
@@ -205,6 +213,8 @@ def build_live_config(
     credential: Mapping[str, object] | None = None,
     use_proxy: bool | None = None,
     anonymous: bool = False,
+    expected_base: str | None = None,
+    expected_endpoint: str | None = None,
 ) -> ResolvedConfig:
     """Use one template member and only the requested instance, even if opt-in.
 
@@ -214,6 +224,10 @@ def build_live_config(
     """
     template = _example(TEMPLATE)
     provider, row = selected_template(key)
+    if expected_endpoint is not None and row.get("endpoint") != expected_endpoint:
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Unexpected live template endpoint")
+    if expected_base is not None and provider["credentials"][0].get("api_url") != expected_base:
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Unexpected live template base")
     for field in omit_extra_body_keys:
         row.get("extra_body", {}).pop(field, None)
     if extra_body:
@@ -226,12 +240,13 @@ def build_live_config(
         member = provider["credentials"][0]
         if credential:
             member.update(credential)
-        if anonymous:
-            member.pop("api_key_env", None)
         provider["credentials"] = [member]
-        for field in ("api_key_env", "contact_email_env"):
-            if ref := member.get(field):
-                selected[ref] = required_env(env, ref)
+        if key.provider != "antigravity":
+            if anonymous:
+                member.pop("api_key_env", None)
+            for field in ("api_key_env", "contact_email_env"):
+                if ref := member.get(field):
+                    selected[ref] = required_env(env, ref)
 
     return resolve_with_postprocessor(
         {
@@ -241,6 +256,50 @@ def build_live_config(
         },
         selected,
     )
+
+
+def live_agent(env: Mapping[str, str]) -> tuple[AntigravityRunner, str | None, int]:
+    """Build a one-member runner for the template's Web probe, with no fallback."""
+    config = build_live_config(InstanceKey("antigravity", "web"), env, attempts=1)
+    (provider,) = (p for p in config.providers if p.kind == "agent")
+    (row,) = provider.instances
+    (member,) = provider.credentials
+    assert isinstance(member, AgentCredential)
+    command = shutil.which(member.command, path=env.get("PATH", ""))
+    if command is None:
+        pytest.skip("Configured Agent command is not installed (zero attempts)")
+
+    proxies = (
+        name
+        for upper in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+        for name in (upper, upper.lower())
+        if name in env
+    )
+    selected = replace(
+        member,
+        command=command,
+        timeout_seconds=min(120.0, member.timeout_seconds),
+        pass_env=tuple(dict.fromkeys((*member.pass_env, *proxies))),
+    )
+    cap = config.input_limits.agent_prompt_bytes
+    runner = build_agent(replace(provider, credentials=(selected,)), config.retry, cap)
+    return runner, row.model, cap
+
+
+def probe_headers_match(request: httpx.Request, *, auth: tuple[str, str] | None = None) -> bool:
+    """Permit only HTTPX's ordinary headers and the selected authentication field."""
+    headers = request.headers
+    if headers.get_list("host") != [request.url.netloc.decode("ascii")]:
+        return False
+    allowed = {"host", "accept", "accept-encoding", "connection", "user-agent"}
+    if auth is not None:
+        field, value = auth
+        if headers.get_list(field) != [value]:
+            return False
+        if headers.get_list("content-type") != ["application/json"]:
+            return False
+        allowed.update({field, "content-type", "content-length"})
+    return set(headers) <= allowed
 
 
 def direct_client(
@@ -265,7 +324,7 @@ def direct_adapters(
 ) -> tuple[NativeAdapters, PreparedOptions | None]:
     """Bind adapter-level probes to their instrumented client, using runtime factories."""
     (provider,) = (p for p in config.providers if p.kind == "native")
-    (member,) = provider.credentials
+    (member,) = provider.http_credentials
     (instance,) = provider.instances
     assert instance.enabled and isinstance(instance.binding, EndpointBinding)
     key = native_adapter_key(instance)

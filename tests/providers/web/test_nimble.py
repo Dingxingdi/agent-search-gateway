@@ -5,6 +5,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ErrorCode, ExecutionFailure
@@ -16,17 +17,90 @@ from agent_search_gateway.observability import (
 )
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.nimble import extract, search
+from agent_search_gateway.providers.native.pooled import PooledWebProvider
 from agent_search_gateway.providers.native.web_common import JsonRequester
 from agent_search_gateway.providers.response import ResponseContext
+from agent_search_gateway.runtime.bindings import build_bindings
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingJsonExecutor, recording_response_transport
+from tests.support.live_config import provider_template
 from tests.support.logging import without_debug_body_previews
+from tests.support.native_config import resolve_with_postprocessor
 from tests.support.web_diagnostics import assert_safe_response_diagnostic
 
 _FIXTURE = Path(__file__).parents[2] / "fixtures/providers/nimble/search.json"
 _EXTRACT_FIXTURE = _FIXTURE.with_name("extract.json")
 _TARGET = normalize_url("https://example.test/guide")
 _SUCCESS = {"status": "success", "url": str(_TARGET)}
+
+
+@pytest.mark.parametrize("operation", ["search", "extract"])
+@pytest.mark.parametrize(
+    ("failure", "attempts"), [(None, 1), (401, 1), (404, 1), ("timeout", 2), ("decode", 1)]
+)
+async def test_nimble_template_routes_and_credential_fallback(
+    operation: str, failure: int | str | None, attempts: int
+) -> None:
+    provider = provider_template("nimble")
+    for row in provider["instances"]:
+        row["enabled"] = True
+    provider["credentials"].append(
+        {"api_url": "https://gateway.test/prefix/", "api_key_env": "SECOND"}
+    )
+    config = resolve_with_postprocessor(
+        {
+            "providers": {"nimble": provider},
+            "retry": {"max_attempts": 2, "base_delay_seconds": 0.001},
+        },
+        {"NIMBLE_API_KEY": "first", "SECOND": "second"},
+    )
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if failure and request.url.host != "gateway.test":
+            if failure == "timeout":
+                raise httpx.ReadTimeout("unavailable", request=request)
+            if failure == "decode":
+                return httpx.Response(200, content=b"not JSON")
+            assert isinstance(failure, int)
+            return httpx.Response(failure)
+        fixture = _FIXTURE if operation == "search" else _EXTRACT_FIXTURE
+        return httpx.Response(200, content=fixture.read_bytes())
+
+    bindings = await build_bindings(
+        config,
+        http_client_factory=lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    try:
+        assert not requests
+        if operation == "search":
+            web = bindings.search_view[InstanceKey("nimble", "search")].target
+            assert isinstance(web, PooledWebProvider)
+            assert await web.search("graph") == [
+                KeywordSearchHit("https://first.example.test/", "First title", "First description"),
+                KeywordSearchHit(
+                    "https://second.example.test/", "Second title", "Second description"
+                ),
+            ]
+            body = {"query": "graph", "full_content": False, "include_answer": False}
+            route = "/v2/search"
+        else:
+            fetch = bindings.fetch_view[InstanceKey("nimble", "extract")].fetch_provider()
+            markdown = "# Guide\n\n  Example code.\n"
+            assert await fetch.fetch(_TARGET) == URLFetchCandidate(markdown, markdown)
+            body = {"url": str(_TARGET), "formats": ["markdown"]}
+            route = "/v2/extract"
+    finally:
+        await bindings.aclose()
+
+    expected = [("https://api.nimbleway.com" + route, "Bearer first")] * attempts
+    if failure:
+        expected.append(("https://gateway.test/prefix" + route, "Bearer second"))
+    assert [(str(req.url), req.headers["Authorization"]) for req in requests] == expected
+    for request in requests:
+        assert request.method == "POST"
+        assert json.loads(request.content) == body
 
 
 def _search_adapter(

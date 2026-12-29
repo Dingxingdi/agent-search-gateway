@@ -5,6 +5,10 @@
 # Public free quota may change; local rate_limits do not track its remaining balance.
 [providers.youcom]
 
+[[providers.youcom.credentials]]
+api_url = "https://api.you.com/mcp/free"
+# No static limits configured. Anonymous members share the service's 429 cooldown.
+
 [[providers.youcom.instances]]
 name = "search"
 interface = "web"
@@ -16,7 +20,3 @@ name = "contents"
 interface = "fetch"
 endpoint = "contents"
 enabled = true
-
-[[providers.youcom.credentials]]
-api_url = "https://api.you.com/mcp/free"
-# No static limits configured. Anonymous members share the service's 429 cooldown.

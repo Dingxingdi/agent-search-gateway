@@ -1832,7 +1832,7 @@ api_key_env = "MEMBER_1"
     env = {environment_name(): "offline-key-original", **_ENV}
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    code, stdout, stderr = await _filtering_cli(paths, ["doctor"])
+    code, stdout, stderr = await _filtering_cli(paths, ["doctor", "--verbose"])
     assert (code, stderr) == (0, "")
     for label in ("primary.credentials[0]", "primary.credentials[1]", "searchonly.credentials[0]"):
         assert f"providers.{label}: configuration valid" in stdout
@@ -2104,10 +2104,13 @@ async def test_agent_generated_body_runs_one_process_then_three_http_stages(tmp_
             _GENERATED
             + _STAGE_MODELS
             + f"""
-[providers.antigravity]
+[[providers.antigravity.credentials]]
 command = {json.dumps(str(command))}
 max_concurrency = 1
-instances = [{{ name = "fetch", interface = "fetch", enabled = true }}]
+[[providers.antigravity.instances]]
+name = "fetch"
+interface = "fetch"
+enabled = true
 """
         )
         async with quota_runtime(tmp_path, toml, _ENV, client) as runtime, asyncio.timeout(5):

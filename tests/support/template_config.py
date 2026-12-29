@@ -2,10 +2,12 @@
 
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import agent_search_gateway
+from agent_search_gateway.config.connections import ResolvedProvider
 from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.errors import ConfigFailure
@@ -58,7 +60,7 @@ _WEB = [
     ("open_websearch", False, False, None, "http://127.0.0.1:3210"),
     ("baiduqianfan", False, False, "BAIDUQIANFAN_API_KEY", "https://qianfan.baidubce.com"),
     ("langsearch", False, False, "LANGSEARCH_API_KEY", "https://api.langsearch.com"),
-    ("nimble", False, False, "NIMBLE_API_KEY", "https://sdk.nimbleway.com"),
+    ("nimble", False, False, "NIMBLE_API_KEY", "https://api.nimbleway.com"),
     ("context_dev", False, False, "CONTEXT_DEV_API_KEY", "https://api.context.dev"),
     ("valyu", False, False, "VALYU_API_KEY", "https://api.valyu.ai"),
     ("apify", False, False, "APIFY_API_TOKEN", "https://web-search.apify.actor"),
@@ -79,6 +81,89 @@ _ACADEMIC = [
     ("valyu", False, "VALYU_API_KEY", "https://api.valyu.ai"),
     ("alphaxiv", False, "ALPHAXIV_API_KEY", "https://api.alphaxiv.org/mcp/v1"),
 ]
+
+
+# User-facing selectors are independent of endpoint spelling and registry aliases.
+_INSTANCE_NAMES: dict[str, tuple[str, ...]] = {
+    "tavily": ("search", "extract"),
+    "firecrawl": ("search", "scrape"),
+    "exa": ("search", "contents"),
+    "linkup": ("search", "fetch"),
+    "brave": ("web_search",),
+    "anysearch": ("search",),
+    "tinyfish": ("search", "fetch"),
+    "parallel": ("search", "extract"),
+    "brightdata": ("web", "fetch"),
+    "scrape_do": ("google_search", "scrape"),
+    "zenrows": ("web", "fetch"),
+    "decodo": ("search", "scrape"),
+    "scraperapi": ("google_search", "scrape"),
+    "scrapingant": ("markdown",),
+    "serpapi": ("search",),
+    "jina": ("reader",),
+    "doubao": ("web_search", "fetch"),
+    "youcom": ("search", "contents"),
+    "keenable": ("search", "fetch"),
+    "open_websearch": ("search", "fetch_web"),
+    "baiduqianfan": ("web_search", "agentic_search"),
+    "langsearch": ("web_search",),
+    "nimble": ("search", "extract"),
+    "context_dev": ("web_search", "web_scrape"),
+    "valyu": ("web", "academic", "contents"),
+    "apify": ("web_search", "web_fetch"),
+    "yuanbao": ("search_pro",),
+    "zhihu": ("zhihu_search", "global_search"),
+    "deepseek": ("search", "fetch"),
+    "alphaxiv": ("discover_papers", "lookup_paper", "get_paper_content"),
+    "epochal": ("search", "fetch"),
+    "arxiv": ("query",),
+    "semantic_scholar": ("paper_search",),
+    "openalex": ("works",),
+    "dblp": ("search_publ",),
+    "crossref": ("works",),
+    "core": ("search_works",),
+    "unpaywall": ("doi",),
+}
+
+_WINDOWS = {
+    "anysearch": [(10, 1)],
+    "baiduqianfan": [(3, 1)],
+    "brave": [(50, 1)],
+    "brightdata": [(1000, 60)],
+    "core": [(1, 10)],
+    "crossref": [(1, 1)],
+    "dblp": [(20, 10), (120, 60)],
+    "decodo": [(10, 1)],
+    "deepseek": [(25, 1)],
+    "doubao": [(10, 1)],
+    "exa": [(10, 1)],
+    "firecrawl": [(10, 60)],
+    "jina": [(20, 60)],
+    "keenable": [(10, 1)],
+    "langsearch": [(5, 1)],
+    "linkup": [(10, 1)],
+    "openalex": [(30, 1)],
+    "parallel": [(600, 60)],
+    "semantic_scholar": [(1, 1)],
+    "serpapi": [(50, 3600)],
+    "tavily": [(100, 60)],
+    "tinyfish": [(30, 60), (500, 3600), (1000, 86400)],
+    "unpaywall": [(100000, 86400)],
+    "youcom": [(10, 1)],
+    "yuanbao": [(5, 1)],
+}
+_INTERVALS = {"arxiv": 3, "dblp": 0.5, "openalex": 0.5}
+_CAPACITIES = {
+    "antigravity": 1,
+    "arxiv": 1,
+    "crossref": 1,
+    "openai_main": 2,
+    "openai_responses": 2,
+    "scrape_do": 5,
+    "scraperapi": 5,
+    "scrapingant": 1,
+    "zenrows": 5,
+}
 
 
 TemplateInstance = tuple[
@@ -104,22 +189,24 @@ def expected_template_instances(*, free_youcom: bool) -> list[TemplateInstance]:
     }
     expected: list[TemplateInstance] = []
     for name, flags in switches.items():
-        for case in ENDPOINT_CASES:
-            if case.provider != name:
-                continue
-            for interface in case.interfaces:
-                instance = interface if len(case.interfaces) > 1 else case.endpoint
-                expected.append(
-                    (
-                        InstanceKey(name, instance),
-                        None,
-                        case.endpoint,
-                        interface,
-                        flags[interface],
-                        None,
-                        defaults.get((name, case.endpoint), {}),
-                    )
+        operations = [
+            (case.endpoint, interface)
+            for case in ENDPOINT_CASES
+            if case.provider == name
+            for interface in case.interfaces
+        ]
+        for instance, (endpoint, role) in zip(_INSTANCE_NAMES[name], operations, strict=True):
+            expected.append(
+                (
+                    InstanceKey(name, instance),
+                    None,
+                    endpoint,
+                    role,
+                    flags[role],
+                    None,
+                    defaults.get((name, endpoint), {}),
                 )
+            )
     assert len(expected) == 64
     expected.extend(
         [
@@ -149,8 +236,8 @@ def expected_template_instances(*, free_youcom: bool) -> list[TemplateInstance]:
 
 def anonymous_dblp_rates(source: str) -> dict[str, object]:
     """Parse just the two commented settings, leaving the active endpoint alone."""
-    _, rest = source.split("[providers.dblp]\n")
-    block, _ = rest.split("\n[providers.", 1)
+    _, rest = source.split("[[providers.dblp.credentials]]\n")
+    block, _ = rest.split("\n[", 1)
     _, example = block.split("# min_interval_seconds = ")
     rates = tomllib.loads("min_interval_seconds = " + example.replace("\n# ", "\n"))
     assert rates.keys() == {"min_interval_seconds", "rate_limits"}
@@ -170,6 +257,17 @@ def resolve_dblp_template(
     return resolve_config(raw, builtin_definitions(), stub_environment(raw))
 
 
+def assert_template_limits(provider: ResolvedProvider, *, free_youcom: bool = False) -> None:
+    assert len(provider.credentials) == 1
+    [member] = provider.credentials
+    name = provider.name
+    windows = [] if name == "youcom" and free_youcom else _WINDOWS.get(name, [])
+    policy = member.rate_policy
+    assert [(w.requests, w.period_seconds) for w in policy.windows] == windows, name
+    assert policy.min_interval_seconds == _INTERVALS.get(name), name
+    assert member.max_concurrency == _CAPACITIES.get(name), name
+
+
 def assert_template_resolution(config: ResolvedConfig, expected: list[TemplateInstance]) -> None:
     """Check all declarations and processing pools, including non-public rows."""
     assert [
@@ -180,14 +278,70 @@ def assert_template_resolution(config: ResolvedConfig, expected: list[TemplateIn
     assert config.fetch_order == tuple(
         key for key, _, _, role, enabled, _, _ in expected if role == "fetch" and enabled
     )
+    active = {row[0].provider for row in expected if row[4]}
+    names = list(dict.fromkeys(row[0].provider for row in expected))
+    assert [p.name for p in config.providers] == names
     for provider in config.providers:
         assert [row.order for row in provider.instances] == list(range(len(provider.instances)))
+        assert provider.credential_strategy == "round_robin"
+        if provider.kind != "agent":
+            assert provider.use_proxy is (provider.name != "zhihu")
+        if provider.name in active:
+            assert_template_limits(provider, free_youcom="youcom" in active)
+        else:
+            assert provider.credentials == ()
     pools = config.fetch_llm
     assert pools.public_pool.keys == (InstanceKey("openai_main", "processing"),)
     assert pools.public_pool.provider_strategy == "round_robin"
-    for pool in (pools.judge, pools.safety, pools.content_clean, pools.focus_summary):
+    judge = InstanceKey("openai_main", "judge")
+    if judge in {row[0] for row in expected}:
+        assert pools.judge.keys == (judge,)
+        assert pools.judge.provider_strategy == "fill_first"
+    else:
+        assert pools.judge.keys == ()
+        assert pools.judge.provider_strategy == "round_robin"
+    for pool in (pools.safety, pools.content_clean, pools.focus_summary):
         assert pool.keys == ()
         assert pool.provider_strategy == "round_robin"
+
+
+def _assert_native_settings(providers: dict[str, Any]) -> None:
+    addresses = {name: (key, url) for name, _, _, key, url in _WEB}
+    addresses.update({name: (key, url) for name, _, key, url in _ACADEMIC})
+    addresses["unpaywall"] = (None, "https://api.unpaywall.org/v2")
+    fetch_endpoints = {
+        "tinyfish": "https://api.fetch.tinyfish.ai",
+        "apify": "https://web-fetch.apify.actor",
+    }
+    proxies = {"firecrawl": True, "zhihu": False, "arxiv": True, "unpaywall": True}
+    for name, (key, url) in addresses.items():
+        settings: dict[str, object] = {}
+        if name in proxies:
+            settings["use_proxy"] = proxies[name]
+        if name == "arxiv":
+            settings["query_fields"] = ["ti", "abs"]
+        table = providers[name]
+        assert {k: v for k, v in table.items() if k not in {"credentials", "instances"}} == settings
+        member: dict[str, object] = {}
+        if name in fetch_endpoints:
+            member.update(search_api_url=url, fetch_api_url=fetch_endpoints[name])
+        else:
+            member["api_url"] = url
+        if key is not None:
+            member["api_key_env"] = key
+        if name == "brightdata":
+            member.update(search_zone="example_serp_zone", fetch_zone="example_unlocker_zone")
+        if name == "unpaywall":
+            member["contact_email_env"] = "UNPAYWALL_CONTACT_EMAIL"
+        if name in _WINDOWS:
+            member["rate_limits"] = [
+                {"requests": count, "period_seconds": period} for count, period in _WINDOWS[name]
+            ]
+        if name in _CAPACITIES:
+            member["max_concurrency"] = _CAPACITIES[name]
+        if name in _INTERVALS:
+            member["min_interval_seconds"] = _INTERVALS[name]
+        assert table["credentials"] == [member], name
 
 
 def assert_fresh_template(path: Path) -> None:
@@ -218,30 +372,13 @@ def assert_fresh_template(path: Path) -> None:
         if defaults:
             fields["extra_body"] = defaults
         assert row == fields, instance_key
-    assert providers["arxiv"]["query_fields"] == ["ti", "abs"]
-    fetch_endpoints = {
-        "tinyfish": "https://api.fetch.tinyfish.ai",
-        "apify": "https://web-fetch.apify.actor",
+    assert raw.keys() == {"providers", "input_limits", "fetch", "fetch_llm", "retry"}
+    assert raw["fetch"] == {}
+    assert raw["input_limits"] == {
+        "llm_request_body_bytes": 131072,
+        "agent_prompt_bytes": 98304,
     }
-    for name, _, _, key, endpoint in _WEB:
-        table = providers[name]
-        [member] = table["credentials"]
-        assert member.get("api_key_env") == key, name
-        if name in fetch_endpoints:
-            assert member["search_api_url"] == endpoint
-            assert member["fetch_api_url"] == fetch_endpoints[name]
-        else:
-            assert member["api_url"] == endpoint, name
-    for name, _, key, endpoint in _ACADEMIC:
-        [member] = providers[name]["credentials"]
-        assert member.get("api_key_env") == key and member["api_url"] == endpoint, name
-        assert "contact_email_env" not in member
-
-    assert {
-        name: table["use_proxy"]
-        for name, table in providers.items()
-        if "use_proxy" in table and name != "openai_main"
-    } == {"firecrawl": True, "zhihu": False, "arxiv": True, "unpaywall": True}
+    _assert_native_settings(providers)
     assert raw["retry"] == {
         "max_attempts": 3,
         "base_delay_seconds": 0.25,
@@ -276,19 +413,21 @@ def assert_fresh_template(path: Path) -> None:
         "providers": [{"provider": "openai_main", "instance": "processing"}],
     }
     assert providers["antigravity"] == {
-        "command": "agy",
-        "max_concurrency": 1,
-        "timeout_seconds": 300,
-        "pass_env": [],
+        "credential_strategy": "round_robin",
+        "credentials": [
+            {
+                "command": "agy",
+                "max_concurrency": 1,
+                "timeout_seconds": 300,
+                "pass_env": [],
+            }
+        ],
         "instances": [{"name": "web", "interface": "web", "enabled": True}],
     }
 
     unpaywall = providers["unpaywall"]
     contact = "UNPAYWALL_CONTACT_EMAIL"
     assert unpaywall["instances"][0]["enabled"] is False
-    [member] = unpaywall["credentials"]
-    assert member["api_url"] == "https://api.unpaywall.org/v2"
-    assert member["contact_email_env"] == contact
     env = stub_environment(raw)
     del env[contact]
     registry = builtin_definitions()
@@ -299,7 +438,7 @@ def assert_fresh_template(path: Path) -> None:
     [dblp] = [provider for provider in anonymous.providers if provider.name == "dblp"]
     [search] = dblp.instances
     assert search.enabled and search.defaults == {}
-    [credential] = dblp.credentials
+    [credential] = dblp.http_credentials
     rates = credential.rate_policy
     assert rates.min_interval_seconds == 1
     assert [(w.requests, w.period_seconds) for w in rates.windows] == [
@@ -319,4 +458,4 @@ def assert_fresh_template(path: Path) -> None:
         for p in active.providers
         if any(row.enabled and row.interface == "resolve" for row in p.instances)
     ]
-    assert resolver.name == "unpaywall" and resolver.credentials[0].contact_email is not None
+    assert resolver.name == "unpaywall" and resolver.http_credentials[0].contact_email is not None

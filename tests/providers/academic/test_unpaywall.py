@@ -10,7 +10,7 @@ from agent_search_gateway.providers.http import HttpStatusFailure
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.providers.native.unpaywall.doi import UnpaywallResolver
 from tests.support.http import RecordingJsonExecutor
-from tests.support.native_config import resolve_with_postprocessor
+from tests.support.instance_config import connect
 
 FIXTURES = Path(__file__).parents[2] / "fixtures" / "providers" / "academic" / "unpaywall"
 
@@ -44,7 +44,7 @@ def test_disabled_unpaywall_validates_resolve_defaults(key: str, value: object) 
     with pytest.raises(
         ConfigFailure, match=r"providers\.unpaywall\.instances\[0\]\.extra_body"
     ) as exc:
-        resolve_with_postprocessor(
+        connect(
             {"providers": {"unpaywall": table}},
             {},
         )
@@ -70,7 +70,7 @@ def test_enabled_resolve_options_cannot_override_member_identity_or_query(key: s
         ],
     }
     with pytest.raises(ConfigFailure, match=r"providers\.unpaywall\.instances\[0\]\.extra_body"):
-        resolve_with_postprocessor(
+        connect(
             {"providers": {"unpaywall": resolver}},
             {"FIRST": "first@example.test", "SECOND": "second@example.test"},
         )
@@ -102,14 +102,14 @@ def test_resolve_defaults_fit_each_credential_query(static_query: bool) -> None:
     }
     data = {"providers": {"unpaywall": resolver}}
     environ = {"SHORT": "a@example.test", "LONG": "long+tag@example.test"}
-    [instance] = resolve_with_postprocessor(data, environ).providers[0].instances
+    [instance] = connect(data, environ)[0].instances
     assert instance.interface == "resolve" and instance.enabled
 
     fields["filter"] += "y"
     with pytest.raises(
         ConfigFailure, match=r"providers\.unpaywall\.instances\[0\]\.extra_body"
     ) as exc:
-        resolve_with_postprocessor(data, environ)
+        connect(data, environ)
     assert "long+tag" not in str(exc.value)
     assert "filter" not in str(exc.value)
 

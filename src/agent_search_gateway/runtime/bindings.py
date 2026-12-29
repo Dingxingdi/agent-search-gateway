@@ -21,6 +21,7 @@ from ..fetch.processing import ProcessingCandidate, ProcessingPool, ProcessingSc
 from ..providers.agent.runner import AntigravityRunner
 from ..providers.llm.pooled import PooledLLMClient
 from ..providers.native.pooled import PooledAcademicProvider, PooledOAResolver, PooledWebProvider
+from .preflight import PreparedDependencies
 from .resources import (
     HttpClientFactory,
     HTTPPoolBuilder,
@@ -56,7 +57,7 @@ class BoundInstance:
                 self.target, invocation, key=self.resolved.key, protocol=protocol, endpoint=endpoint
             )
         if isinstance(self.target, AntigravityRunner) and isinstance(invocation, AgentInvocation):
-            return AgentFetchProvider(self.target, invocation)
+            return AgentFetchProvider(self.target, invocation, key=self.resolved.key)
         raise TypeError("Invalid Fetch binding")
 
 
@@ -160,19 +161,25 @@ def _bind_instance(shared: ProviderResources, item: ResolvedInstance) -> BoundIn
 
 
 async def build_bindings(
-    config: ResolvedConfig, *, http_client_factory: HttpClientFactory = httpx.AsyncClient
+    config: ResolvedConfig,
+    *,
+    prepared: PreparedDependencies | None = None,
+    http_client_factory: HttpClientFactory = httpx.AsyncClient,
 ) -> RuntimeBindings:
     """Own all transport state for one assembly, including a fresh quota index."""
     resources = RuntimeResources()
     active = tuple(p for p in config.providers if p.active)
-    needs_tls = any(not p.use_proxy for p in active if p.kind != "agent")
-    direct = _prepare_direct_ssl_context() if needs_tls else None
+    if prepared is not None:
+        direct = prepared.direct_ssl_context
+    else:
+        needs_tls = any(not p.use_proxy for p in active if p.kind != "agent")
+        direct = _prepare_direct_ssl_context() if needs_tls else None
     builder = HTTPPoolBuilder(resources, http_client_factory, direct, config.retry)
     async with resources.close_on_error():
         directory: dict[InstanceKey, BoundInstance] = {}
         resolver = None
         for provider in active:
-            shared = await ProviderResources.build(provider, builder, config.input_limits)
+            shared = await ProviderResources.build(provider, builder, config.input_limits, prepared)
             for item in provider.instances:
                 if not item.enabled:
                     continue

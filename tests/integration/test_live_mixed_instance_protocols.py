@@ -40,7 +40,7 @@ async def run_probe(
 ) -> None:
     config = mixed_config(env, group)
     (gateway,) = config.providers
-    members = enumerate(gateway.credentials, 1)
+    members = enumerate(gateway.http_credentials, 1)
     attempts: list[_Attempt] = []
 
     def client(**kwargs: Any) -> httpx.AsyncClient:
@@ -85,6 +85,8 @@ async def run_probe(
     bindings = await build_bindings(config, http_client_factory=client)
     try:
         for row in gateway.instances:
+            if row.interface != "processing":
+                continue
             attempts.clear()
             parsed = False
             try:

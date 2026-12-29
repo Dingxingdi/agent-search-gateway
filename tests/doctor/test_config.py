@@ -1,13 +1,15 @@
+import re
+import tomllib
 from hashlib import sha256
 from io import StringIO
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
 
 from agent_search_gateway.config.loader import load_toml
-from agent_search_gateway.config.resolve import resolve_config
+from agent_search_gateway.config.resolve import collect_config, resolve_config
 from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.doctor import DoctorCheck, DoctorStatus, render_doctor
 from agent_search_gateway.doctor import checks as doctor
@@ -17,6 +19,7 @@ from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.doctor._support import environment_name, write_instance_config
+from tests.support.agent_cli import fake_agent_path
 from tests.support.provider_option_cases import MIGRATIONS, MigrationCase
 from tests.support.template_config import stub_environment
 
@@ -31,6 +34,7 @@ async def test_doctor_matches_explicit_rows_without_rewriting_config(
     before = sha256(source).digest()
     raw = load_toml(paths.config_file)
     env = stub_environment(raw)
+    env["PATH"] = fake_agent_path(tmp_path)
     del env["UNPAYWALL_CONTACT_EMAIL"]
     forbidden = AsyncMock(side_effect=AssertionError("unexpected probe or runtime construction"))
     monkeypatch.setattr(httpx.AsyncClient, "send", forbidden)
@@ -44,13 +48,16 @@ async def test_doctor_matches_explicit_rows_without_rewriting_config(
     assert isinstance(providers, dict)
     expected = [
         DoctorCheck(
-            DoctorStatus.INFO, f"providers.{name}.instances[{index}]: interface={row['interface']}"
+            DoctorStatus.INFO,
+            f"providers.{name}.instances[{index}]: name={row['name']}, "
+            f"enabled={str(row['enabled']).lower()}, interface={row['interface']}"
+            + (f", endpoint={row['endpoint']}" if "endpoint" in row else ""),
         )
         for name, table in providers.items()
         for index, row in enumerate(table["instances"])
-        if row["enabled"]
     ]
-    assert len(expected) == 35
+    assert len(expected) == 67
+    assert sum("enabled=true" in item.message for item in expected) == 35
     assert [check for check in report.checks if ".instances[" in check.message] == expected
     assert "synthetic-" not in repr(report)
     assert sha256(paths.config_file.read_bytes()).digest() == before
@@ -146,20 +153,21 @@ async def test_doctor_rejects_mixed_search_defaults_before_runtime(
             '[[providers.primary.instances]]\nname = "web"\n'
             'interface = "web"\nprotocol = "openai"\n'
             'endpoint = "chat_completions"\nenabled = true\nmodel = "valid"\n'
-            "[providers.antigravity]\n"
+            "[[providers.antigravity.credentials]]\n"
             '[[providers.antigravity.instances]]\nname = "web"\n'
             'interface = "web"\nenabled = true\n'
             f'[[search_{kind}.providers]]\nprovider = "primary"\nmodel = "private-marker"\n'
         )
     original = paths.config_file.read_bytes()
-    environ = {environment_name(): "fixture"}
+    environ = {environment_name(): "fixture", "PATH": fake_agent_path(tmp_path)}
     build = AsyncMock(side_effect=AssertionError("unexpected runtime construction"))
     monkeypatch.setattr("agent_search_gateway.daemon.server.Runtime.build", build)
 
     report = await run_cli_doctor(paths, environ=environ)
     assert report.exit_code == 1
     assert report.checks[0].status is DoctorStatus.FAIL
-    assert report.checks[1:] == tuple(
+    assert all(check.status is DoctorStatus.INFO for check in report.checks[1:-3])
+    assert report.checks[-3:] == tuple(
         DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
         for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
     )
@@ -185,7 +193,7 @@ async def test_doctor_rejects_mixed_search_defaults_before_runtime(
             '[[providers.primary.instances]]\nname = "web"\n'
             'interface = "web"\nprotocol = "openai"\n'
             'endpoint = "chat_completions"\nenabled = true\n',
-            "providers.primary.instances[1].model",
+            "providers.primary.instances[2].model",
         ),
         ("[[providers.primary.web]]", "providers.primary.web"),
         (
@@ -193,17 +201,19 @@ async def test_doctor_rejects_mixed_search_defaults_before_runtime(
             'interface = "web"\nprotocol = "openai"\n'
             'endpoint = "chat_completions"\nenabled = true\nmodel = "ok"\n'
             'extra_body.model = "private-marker"',
-            "providers.primary.instances[1].extra_body.model",
+            "providers.primary.instances[2].extra_body.model",
         ),
         (
             '[providers.messages]\ntype = "llm"\n'
+            'credentials = [{api_url="https://messages.test", '
+            f'api_key_env="{environment_name()}"}}]\n'
             '[[providers.messages.instances]]\nname = "web"\n'
             'interface = "web"\nprotocol = "anthropic"\n'
             'endpoint = "messages"\nenabled = true\nmodel = "ok"',
             "providers.messages.instances[0].extra_body.max_tokens",
         ),
         (
-            "[providers.antigravity]\n"
+            "[[providers.antigravity.credentials]]\n"
             '[[providers.antigravity.instances]]\nname = "web"\n'
             'interface = "web"\nenabled = true\nmodel = "--private-marker"',
             "providers.antigravity.instances[0].model",
@@ -227,7 +237,7 @@ async def test_incomplete_defaults_prevent_startup(
     original = paths.config_file.read_bytes()
     build = AsyncMock(side_effect=AssertionError("unexpected provider construction"))
     monkeypatch.setattr("agent_search_gateway.daemon.server.Runtime.build", build)
-    environ = {environment_name(): "fixture"}
+    environ = {environment_name(): "fixture", "PATH": fake_agent_path(tmp_path)}
     daemon = ForegroundDaemon(paths, environ=environ)
     with pytest.raises(ConfigFailure) as caught:
         await daemon.start()
@@ -247,7 +257,8 @@ async def test_incomplete_defaults_prevent_startup(
     assert report.checks[0].status is DoctorStatus.FAIL
     assert path in report.checks[0].message
     assert "private-marker" not in repr(report)
-    assert report.checks[1:] == tuple(
+    assert all(check.status is DoctorStatus.INFO for check in report.checks[1:-3])
+    assert report.checks[-3:] == tuple(
         probe(directory)
         for directory in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
     )
@@ -260,10 +271,16 @@ async def test_doctor_reports_removed_provider_option(
     tmp_path: Path, migration: MigrationCase, variant: str
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    paths.config_file.parent.mkdir(parents=True, exist_ok=True)
-    original = migration.toml(variant)
-    paths.config_file.write_bytes(original)
-    report = await run_doctor(paths, environ={})
+    write_instance_config(paths.config_file)
+    # Keep the migration error independent of processing, public capability and credentials.
+    with paths.config_file.open("ab") as target:
+        target.write(migration.toml(variant))
+        target.write(f"\n[[{migration.provider}.credentials]]\n".encode())
+        if migration.provider in ("providers.firecrawl", "providers.parallel"):
+            target.write(b'api_url = "https://search.test"\napi_key_env = "SEARCH_KEY"\n')
+    original = paths.config_file.read_bytes()
+    env = {environment_name(): "fixture", "SEARCH_KEY": "search"}
+    report = await run_doctor(paths, environ=env)
 
     assert report.exit_code == 1
     failures = [check.message for check in report.checks if check.status is DoctorStatus.FAIL]
@@ -273,6 +290,48 @@ async def test_doctor_reports_removed_provider_option(
     assert migration.original not in failures[0]
     assert migration.conflict not in failures[0]
     assert paths.config_file.read_bytes() == original
+
+
+async def test_missing_file_has_the_same_safe_reason_at_both_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    await _assert_file_failure(paths, monkeypatch, f"config file not found: {paths.config_file}")
+
+
+async def _assert_file_failure(
+    paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch, reason: str, *, prefix: str = ""
+) -> None:
+    forbidden = Mock(side_effect=AssertionError("unexpected activity after a file error"))
+    monkeypatch.setattr(httpx, "AsyncClient", forbidden)
+    monkeypatch.setattr(doctor, "_probe_open_websearch_health", forbidden)
+    monkeypatch.setattr("asyncio.create_subprocess_exec", forbidden)
+    monkeypatch.setattr("agent_search_gateway.daemon.server.Runtime.build", forbidden)
+    monkeypatch.setattr(ForegroundDaemon, "_bind_socket", forbidden)
+
+    daemon = ForegroundDaemon(paths, environ={})
+    with patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
+        report = await run_doctor(paths, environ={})
+        opened.assert_called_once_with(paths.config_file, "rb")
+        opened.reset_mock()
+        with pytest.raises(ConfigFailure) as caught:
+            await daemon.start()
+        opened.assert_called_once_with(paths.config_file, "rb")
+
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    location = r"(?: at line [1-9]\d*, column [1-9]\d*)?"
+    assert re.fullmatch(re.escape(reason) + location, caught.value.message)
+    assert caught.value.__context__ is caught.value.__cause__ is None
+    assert report.exit_code == 1
+    assert report.checks[0] == DoctorCheck(DoctorStatus.FAIL, prefix + caught.value.message)
+    assert report.checks[1:] == tuple(
+        DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
+        for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
+    )
+    assert "private-marker" not in repr(report)
+    assert not daemon.ready.is_set() and daemon._runtime is None
+    assert not paths.socket_file.exists()
+    forbidden.assert_not_called()
 
 
 async def test_doctor_reports_missing_and_invalid_config_without_stopping_other_checks(
@@ -373,15 +432,18 @@ async def test_doctor_resolves_config_once_and_passes_enabled_target(
             "[[providers.open_websearch.credentials]]\n"
             'api_url = "http://example.test"\n'
         )
-    resolve = Mock(wraps=resolve_config)
-    monkeypatch.setattr(doctor, "resolve_config", resolve)
+    collect = Mock(wraps=collect_config)
+    monkeypatch.setattr(doctor, "collect_config", collect)
+    load = Mock(wraps=load_toml)
+    monkeypatch.setattr(doctor, "load_toml", load)
     healthy = DoctorCheck(DoctorStatus.OK, "open-webSearch daemon healthy")
     probe = AsyncMock(return_value=healthy)
     monkeypatch.setattr(doctor, "_probe_open_websearch_health", probe)
 
     report = await run_doctor(paths, environ={environment_name(): "present"})
 
-    resolve.assert_called_once()
+    load.assert_called_once_with(paths.config_file)
+    collect.assert_called_once()
     probe.assert_awaited_once_with("http://example.test")
     assert report.checks[0] == DoctorCheck(DoctorStatus.OK, "configuration valid")
     assert (
@@ -528,10 +590,14 @@ async def test_doctor_checks_paper_effort_without_probing_new_services(
         assert report.exit_code == 0
         messages = [check.message for check in report.checks]
         assert (
-            "providers.alphaxiv.instances[0]: interface=academic" in messages
-            and "providers.alphaxiv.instances[1]: interface=fetch" in messages
-            and "providers.alphaxiv: credential_strategy=round_robin" in messages
-        )
+            "providers.alphaxiv.instances[0]: name=discover_papers, enabled=true, "
+            "interface=academic, endpoint=discover_papers"
+        ) in messages
+        assert (
+            "providers.alphaxiv.instances[1]: name=get_paper_content, enabled=true, "
+            "interface=fetch, endpoint=get_paper_content"
+        ) in messages
+        assert "providers.alphaxiv: credential_strategy=round_robin" in messages
         for key in (
             "providers.alphaxiv",
             "providers.epochal",
@@ -578,7 +644,7 @@ async def test_doctor_reports_invalid_agent_configuration(tmp_path: Path, model_
     write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[providers.antigravity]\n"
+            "[[providers.antigravity.credentials]]\n"
             '[[providers.antigravity.instances]]\nname = "web"\n'
             'interface = "web"\nenabled = true\n' + model_line + "\n"
         )
@@ -631,16 +697,17 @@ async def test_doctor_validates_second_credential_of_every_fetch_only_reference(
     else:
         members[1]["max_concurrency"] = 0
     monkeypatch.setattr(doctor, "load_toml", lambda path: data)
-    resolve = Mock(wraps=resolve_config)
-    monkeypatch.setattr(doctor, "resolve_config", resolve)
+    collect = Mock(wraps=collect_config)
+    monkeypatch.setattr(doctor, "collect_config", collect)
 
     report = await run_doctor(paths, environ={environment_name(): "synthetic-value"})
 
-    resolve.assert_called_once()
+    collect.assert_called_once()
     assert report.exit_code == 1
     assert report.checks[0].status is DoctorStatus.FAIL
     assert "providers.fetch_only.credentials[1]" in report.checks[0].message
-    assert report.checks[1:] == tuple(
+    assert all(check.status is DoctorStatus.INFO for check in report.checks[1:-3])
+    assert report.checks[-3:] == tuple(
         DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
         for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
     )
@@ -672,7 +739,8 @@ async def test_doctor_reports_invalid_second_credential(
     assert report.checks[0].status is DoctorStatus.FAIL
     assert "providers.primary.credentials[1]" in report.checks[0].message
     assert "[REDACTED_SECRET]" not in repr(report)
-    assert report.checks[1:] == tuple(
+    assert all(check.status is DoctorStatus.INFO for check in report.checks[1:-3])
+    assert report.checks[-3:] == tuple(
         DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
         for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
     )
@@ -750,7 +818,7 @@ async def test_doctor_renders_member_checks_without_authentication_values(
         environ={environment_name(): first, second_name: second, email_name: email},
     )
     output = StringIO()
-    render_doctor(report, output)
+    render_doctor(report, output, verbose=True)
     rendered = output.getvalue()
     assert report.exit_code == int(invalid_member)
     assert "providers.primary.credentials[1]" in rendered
@@ -772,21 +840,49 @@ async def test_doctor_renders_member_checks_without_authentication_values(
 
 
 @pytest.mark.parametrize(
-    "invalid", [b"private-marker = \xff", b"[private-marker]\n[private-marker]\n"]
+    ("invalid", "detail"),
+    [
+        pytest.param(b"private-marker = 1\nprivate-marker = 2", "invalid TOML", id="duplicate"),
+        pytest.param(b"[private-marker]\n[private-marker]\n", "invalid TOML", id="table"),
+        pytest.param(b"private-marker = [", "invalid TOML", id="truncated"),
+        pytest.param(b"private-marker = \xff", "invalid UTF-8", id="encoding"),
+        pytest.param(
+            b"private-marker = " + b"[" * 4000 + b"]" * 4000,
+            "TOML nested too deeply",
+            id="nested",
+        ),
+    ],
 )
-async def test_doctor_and_start_mask_unreadable_toml(tmp_path: Path, invalid: bytes) -> None:
+async def test_doctor_and_start_mask_unreadable_toml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: bytes, detail: str
+) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    paths.config_file.parent.mkdir(parents=True, exist_ok=True)
+    paths.config_file.parent.mkdir(parents=True)
     paths.config_file.write_bytes(invalid)
-    report = await run_doctor(paths, environ={})
-    assert report.exit_code == 1
-    assert report.checks[0].message == "config parse failed: failed to load config"
-    daemon = ForegroundDaemon(paths, environ={})
-    with pytest.raises(ConfigFailure, match="^failed to load config$") as caught:
-        await daemon.start()
-    assert caught.value.__context__ is None
+    await _assert_file_failure(
+        paths, monkeypatch, f"failed to load config: {detail}", prefix="config parse failed: "
+    )
     assert paths.config_file.read_bytes() == invalid
-    assert not paths.socket_file.exists()
+
+
+@pytest.mark.parametrize(
+    ("line", "column", "suffix"),
+    [(2, 4, " at line 2, column 4"), (2, "private-marker", ""), (False, 4, ""), (2, -1, "")],
+)
+def test_loader_only_uses_positive_integer_parser_positions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line: object, column: object, suffix: str
+) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text("[private-marker]\n[private-marker]\n")
+    with pytest.raises(tomllib.TOMLDecodeError) as parser:
+        tomllib.loads(path.read_text())
+    monkeypatch.setattr(parser.value, "lineno", line, raising=False)
+    monkeypatch.setattr(parser.value, "colno", column, raising=False)
+    monkeypatch.setattr(tomllib, "load", Mock(side_effect=parser.value))
+    with pytest.raises(ConfigFailure) as caught:
+        load_toml(path)
+    assert caught.value.message == "failed to load config: invalid TOML" + suffix
+    assert caught.value.__context__ is caught.value.__cause__ is None
 
 
 async def test_doctor_and_start_identify_conflicting_members_without_values(tmp_path: Path) -> None:
@@ -845,6 +941,7 @@ async def test_doctor_and_start_identify_conflicting_members_without_values(tmp_
         ),
         (
             "[providers.unpaywall]\n"
+            'credentials = [{contact_email_env = "CONTACT"}]\n'
             '[[providers.unpaywall.instances]]\nname = "doi"\n'
             'interface = "resolve"\nendpoint = "doi"\nenabled = true\n'
             '[[providers.unpaywall.instances]]\nname = "private-marker"\n'
@@ -867,9 +964,9 @@ async def test_invalid_instances_match_startup_without_network(
             'interface = "fetch"\nendpoint = "fetch_web"\nenabled = false\n' + settings
         )
     before = paths.config_file.read_bytes()
-    env = {environment_name(): "private-marker"}
-    client = Mock(side_effect=AssertionError("unexpected health request"))
-    monkeypatch.setattr(httpx, "AsyncClient", client)
+    env = {environment_name(): "private-marker", "CONTACT": "reader@example.org"}
+    send = Mock(side_effect=AssertionError("unexpected health request"))
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
     with pytest.raises(ConfigFailure) as caught:
         resolve_config(load_toml(paths.config_file), builtin_definitions(), env)
     report = await run_doctor(paths, environ=env)
@@ -879,9 +976,10 @@ async def test_invalid_instances_match_startup_without_network(
         DoctorStatus.FAIL, f"configuration invalid: {caught.value.message}"
     )
     assert "private-marker" not in repr(report)
-    assert report.checks[1:] == tuple(
+    assert all(check.status is DoctorStatus.INFO for check in report.checks[1:-3])
+    assert report.checks[-3:] == tuple(
         DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
         for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
     )
     assert paths.config_file.read_bytes() == before
-    client.assert_not_called()
+    send.assert_not_called()

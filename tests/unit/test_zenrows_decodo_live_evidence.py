@@ -921,6 +921,14 @@ async def test_private_workflow_evidence(
         transport=httpx.MockTransport(respond),
     )
     assert report.get("category") == "verified"
+    assert report["attempt_count"] == len(requests) == 1
+    if provider == "zenrows":
+        (request,) = requests
+        assert request.method == "GET" and request.url.host == "api.zenrows.com"
+        assert request.url.path == report["endpoint"] == "/v1/"
+        assert request.url.params == _request(provider, stage).url.params
+        if stage == "search":
+            assert report["title_url_count"] == 1
     assert report["cleanup"] and report["accepted"] == len(requests) == 1
     assert report["commands"] == len(report["attempts"]) == 1
     assert report["llm_stages_mocked"] is (stage == "fetch")
@@ -1457,27 +1465,70 @@ async def test_decodo_fetch_keeps_content_private(
         assert marker not in public
 
 
+@pytest.mark.parametrize("stage", ["search", "fetch"])
+@pytest.mark.parametrize("mutation", ["method", "host", "key", "mode", "output", "target"])
 async def test_guard_rejects_before_transport(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    stage: str, mutation: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     calls = 0
 
     def forbidden(request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
-        raise AssertionError("transport must not run")
+        return httpx.Response(401)
 
     class WrongDispatch(httpx.AsyncClient):
         def build_request(self, method: str, url: httpx.URL | str, **kwargs: Any) -> httpx.Request:
-            return super().build_request("DELETE", url, **kwargs)
+            request = super().build_request(method, url, **kwargs)
+            if mutation == "method":
+                request.method = "DELETE"
+            elif mutation == "host":
+                request.headers["Host"] = "wrong.test"
+            elif mutation == "key":
+                request.headers["x-api-key"] = _SECRET
+            elif mutation == "mode":
+                request.url = (
+                    request.url.copy_remove_param("mode")
+                    if stage == "search"
+                    else request.url.copy_add_param("mode", "auto")
+                )
+            elif mutation == "output":
+                field = "extract" if stage == "search" else "response_type"
+                request.url = request.url.copy_set_param(field, "wrong")
+            else:
+                request.url = request.url.copy_set_param("url", "https://wrong.test")
+            return request
 
     def factory(**kwargs: Any) -> httpx.AsyncClient:
         return WrongDispatch(**kwargs, transport=httpx.MockTransport(forbidden))
 
     with pytest.raises(pytest.fail.Exception, match="request_contract"):
-        await _run_case("zenrows", "search", {_KEYS["zenrows"]: _SECRET}, _paths(tmp_path), factory)
+        await _run_case("zenrows", stage, {_KEYS["zenrows"]: _SECRET}, _paths(tmp_path), factory)
     report = json.loads(capsys.readouterr().out)
-    assert calls == 0 and report["cleanup"] and len(report["attempts"]) == 1
+    assert calls == report["attempt_count"] == 0
+    assert report["commands"] == 1 and report["cleanup"] and len(report["attempts"]) == 1
+
+
+async def test_zenrows_rejects_unmatched_title_without_logging_credentials(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    rows = [_row("zenrows", title=None), {"title": "Unrelated", "url": ""}]
+    payload = _payload("zenrows", rows)
+    with caplog.at_level(logging.DEBUG), pytest.raises(pytest.fail.Exception) as failure:
+        await _run_case(
+            "zenrows",
+            "search",
+            {_KEYS["zenrows"]: _SECRET},
+            _paths(tmp_path),
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload)),
+        )
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert report["category"] == "missing_title" and report["title_url_count"] == 0
+    assert report["attempt_count"] == 1 and report["cleanup"]
+    public = captured.out + captured.err + caplog.text + str(failure.value)
+    for marker in (_SECRET, "apikey=", "Unrelated", "Public abstract", _TARGET):
+        assert marker not in public
 
 
 _PRIVATE_URL = "https://sensitive.example.test/account?private_probe=hidden"
@@ -1566,7 +1617,7 @@ async def test_setup_deadline_is_bounded(
 async def test_request_failure_is_safe_and_does_not_retry(
     kind: str, tmp_path: Path, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
 ) -> None:
-    caplog.set_level(logging.CRITICAL + 1)
+    caplog.set_level(logging.DEBUG)
     calls = 0
 
     class BrokenStream(httpx.AsyncByteStream):

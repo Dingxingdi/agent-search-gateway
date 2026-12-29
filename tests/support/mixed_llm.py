@@ -11,6 +11,7 @@ import httpx
 from agent_search_gateway.contracts.execution import ChatMessage
 from agent_search_gateway.runtime.assembly import Runtime
 from tests.support.instance_gateway import CountingAsyncClient, HTTPHandler
+from tests.support.search_input_cases import unique_fields
 from tests.support.unified_quotas import quota_runtime
 
 ENDPOINTS = {
@@ -81,10 +82,10 @@ instance = "processor"
 def wire_body(
     endpoint: str, model: str, messages: Sequence[ChatMessage], **options: object
 ) -> dict[str, object]:
-    system, user = messages
+    system, user = (dict(message) for message in messages)
     body: dict[str, object] = {"model": model}
     if endpoint == "chat_completions":
-        body.update(messages=list(messages))
+        body.update(messages=[system, user])
     elif endpoint == "responses":
         body.update(instructions=system["content"], input=user["content"], store=False)
     elif endpoint == "messages":
@@ -99,7 +100,7 @@ def wire_bytes(
     endpoint: str, model: str, messages: Sequence[ChatMessage], **options: object
 ) -> bytes:
     """Encode the independent reference envelope, including JSON escaping and UTF-8."""
-    body = wire_body(endpoint, model, [dict(message) for message in messages], **options)
+    body = wire_body(endpoint, model, messages, **options)
     return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
 
 
@@ -121,8 +122,9 @@ class WireCall:
             expected.add("api-revision")
         assert self.path == path
         assert self.headers == expected
-        body = json.loads(self.content)
-        assert body == wire_body(endpoint, model, messages, **options)
+        body = json.loads(self.content, object_pairs_hook=unique_fields)
+        expected_body = wire_body(endpoint, model, messages, **options)
+        assert json.dumps(body, sort_keys=True) == json.dumps(expected_body, sort_keys=True)
         if endpoint == "messages":
             assert type(body["max_tokens"]) is int and body["max_tokens"] > 0
         if endpoint in ("responses", "interactions"):
@@ -141,11 +143,13 @@ async def mixed_runtime(
 
         async def record(request: httpx.Request) -> httpx.Response:
             assert request.method == "POST"
+            assert request.url.scheme == "https"
             assert request.url.host == f"{member.lower()}.test"
+            assert request.headers.get_list("content-type") == ["application/json"]
             auth = {"authorization", "x-api-key", "x-goog-api-key"} & request.headers.keys()
             [name] = auth
             prefix = "Bearer " if name == "authorization" else ""
-            if request.headers[name] != prefix + _ENV[f"MIXED_{member}"]:
+            if request.headers.get_list(name) != [prefix + _ENV[f"MIXED_{member}"]]:
                 raise AssertionError(f"Wrong credential for member {member}")
             headers = (auth | {"anthropic-version", "api-revision"}) & request.headers.keys()
             calls.append(WireCall(member, request.url.path, frozenset(headers), request.content))

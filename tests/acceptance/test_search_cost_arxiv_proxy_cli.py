@@ -29,6 +29,7 @@ from tests.acceptance.test_gateway_workflows import (
     _running_daemon,
     _successful_path,
 )
+from tests.support.instance_config import unused_web
 
 _TARGET = "https://article.test/page"
 _SEARCH = "https://firecrawl.test/v2/search"
@@ -61,7 +62,7 @@ _DEFAULT_INSTANCES: dict[str, list[dict[str, object]]] = {
     "exa": web_fetch_instances("search", "contents"),
     "linkup": web_fetch_instances("search", "fetch"),
     "brightdata": web_fetch_instances("request", "request"),
-    "zenrows": web_fetch_instances("scrape", "scrape"),
+    "zenrows": web_fetch_instances("fetch", "fetch"),
     "decodo": web_fetch_instances("search", "scrape"),
     "apify": web_fetch_instances("web_search", "web_fetch"),
     "deepseek": web_fetch_instances("search", "fetch"),
@@ -69,7 +70,7 @@ _DEFAULT_INSTANCES: dict[str, list[dict[str, object]]] = {
     "brave": [{"name": "web", "interface": "web", "endpoint": "web_search"}],
     "langsearch": [{"name": "web", "interface": "web", "endpoint": "web_search"}],
     "nimble": web_fetch_instances("search", "extract"),
-    "context_dev": web_fetch_instances("web_search", "web_scrape"),
+    "context_dev": web_fetch_instances("search", "web_scrape"),
     "valyu": web_fetch_instances("search", "contents"),
     "tinyfish": web_fetch_instances("search", "fetch"),
     "youcom": web_fetch_instances("search", "contents"),
@@ -107,6 +108,7 @@ async def _gateway(
     overrides: Mapping[str, object] | None = None,
     fetch_order: list[str] | None = None,
     environ: dict[str, str] | None = None,
+    include_chat_web: bool = False,
 ) -> AsyncIterator[Runtime]:
     additional = (overrides or {}).get(
         "providers",
@@ -121,6 +123,8 @@ async def _gateway(
     if "fetch_llm" not in (overrides or {}):
         chat = dict(additional["chat"])
         chat["instances"] = [*chat.get("instances", []), *processing_instances()]
+        if include_chat_web:
+            chat["instances"].append(unused_web())
         additional = {**additional, "chat": chat}
     raw: dict[str, object] = {
         "providers": {

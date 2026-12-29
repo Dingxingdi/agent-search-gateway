@@ -100,7 +100,7 @@ async def test_tavily_defaults_reach_pool_but_never_factory_kwargs(tmp_path: Pat
     resolved = resolve_config(raw, builtin_definitions(), {"A": "one", "B": "two", "LLM": "llm"})
     provider = resolved.providers[0]
     assert [item.interface for item in provider.instances] == ["web", "fetch"]
-    assert [member.options for member in provider.credentials] == [
+    assert [member.options for member in provider.http_credentials] == [
         {"api_url": "https://a.test"},
         {"api_url": "https://b.test"},
     ]
@@ -347,8 +347,8 @@ async def test_zenrows_validates_independent_endpoints_without_merging_queries(
     raw["providers"] = {
         "zenrows": {
             "instances": [
-                {"endpoint": "scrape", "name": "web", "interface": "web", "enabled": True},
-                {"endpoint": "scrape", "name": "fetch", "interface": "fetch", "enabled": True},
+                {"endpoint": "fetch", "name": "web", "interface": "web", "enabled": True},
+                {"endpoint": "fetch", "name": "fetch", "interface": "fetch", "enabled": True},
             ],
             "credential_strategy": "fill_first",
             "credentials": [

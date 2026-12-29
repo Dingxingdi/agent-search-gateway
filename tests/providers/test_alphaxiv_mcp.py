@@ -43,6 +43,56 @@ async def test_unprotected_mcp_endpoint_rejected_before_dispatch() -> None:
     assert not recorder.calls
 
 
+def test_recorder_rejects_a_non_tool_method() -> None:
+    request = httpx.Request(
+        "POST",
+        _URL,
+        json={
+            "jsonrpc": "2.0",
+            "id": "synthetic",
+            "method": "tools/list",
+            "params": {"name": "lookup_paper", "arguments": {"query": "paper"}},
+        },
+    )
+    with pytest.raises(AssertionError, match="tools/call"):
+        read_call(request)
+
+
+@pytest.mark.parametrize("tool", ["discover_papers", "lookup_paper", "get_paper_content"])
+@pytest.mark.parametrize("sse", [False, True])
+async def test_alpha_tool_rejects_a_replayed_reply(tool: mcp.ToolName, sse: bool) -> None:
+    from tests.support.provider_option_cases import CASES
+
+    recorder = AlphaXivRecorder()
+    arguments = CASES[
+        "alphaxiv", tool, "fetch" if tool == "get_paper_content" else "academic"
+    ].baseline
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        await recorder(request)
+        # Replay an otherwise valid reply from the previous call to this same tool.
+        return tool_response(recorder.calls[0].request, recorder.replies[tool], sse=sse)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        executor = HttpExecutor(client, RetryPolicy(1, 0, 0, 2), provider_name="alphaxiv")
+
+        async def invoke() -> str:
+            return await mcp.call_tool(
+                executor,
+                api_url=_URL,
+                secret=_SECRET,
+                stage="fetch" if tool == "get_paper_content" else "paper_search",
+                tool=tool,
+                arguments=arguments,
+            )
+
+        assert await invoke() == recorder.replies[tool]
+        with pytest.raises(ProtocolFailure):
+            await invoke()
+    assert recorder.tool_names == [tool, tool]
+    assert recorder.calls[0].id != recorder.calls[1].id
+
+
 async def test_stateless_call_matches_only_its_own_reply() -> None:
     recorder = AlphaXivRecorder({"lookup_paper": "  Paper\n", "get_paper_content": "  Body\n"})
     release = asyncio.Event()

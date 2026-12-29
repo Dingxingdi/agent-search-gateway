@@ -72,11 +72,19 @@ below checks a live Fetch pipeline. Reports omit full URLs.
   `lookup_paper` and `discover_papers` separately. The Baidu check selects
   `web_search` and `agentic_search` separately. Each allows one attempt per
   endpoint. A successful sibling cannot verify a failed endpoint.
-- The ZenRows search check requests adaptive access to Google, which can use
-  extra credits. The Fetch check keeps the example settings.
+- ZenRows uses the `fetch` endpoint for both `web` and `fetch` instances.
+  Both call `GET /v1/`. The search check requests adaptive access to Google,
+  which can use extra credits. The Fetch check keeps the example settings.
+- Context.dev keeps the `web_search` instance on endpoint `search` with
+  `POST /v1/search`. Use `limit` for a result count. The `web_scrape` instance
+  uses `POST /v1/web/scrape`. Nimble checks use `https://api.nimbleway.com`
+  with `POST /v2/search` and `POST /v2/extract`.
 - The You.com free MCP check uses its dedicated keyless endpoint. The local
   open-webSearch service needs an explicit endpoint.
-- The Agent check needs an authenticated installation of the configured CLI.
+- The Agent check uses the first `[[providers.antigravity.credentials]]` entry
+  and the `web` instance's model. Run `asg doctor --verbose` on the intended
+  configuration to check executable availability. Authenticate separately
+  before the live check. Doctor never launches the CLI.
 
 ## Search, Fetch and cache workflow
 

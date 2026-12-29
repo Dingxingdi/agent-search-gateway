@@ -1,10 +1,11 @@
-"""ContextDev web search endpoint."""
+"""ContextDev Search endpoint."""
 
 import logging
 from collections.abc import Mapping
 
 from ....contracts.options import (
     OperationPolicy,
+    OptionError,
     PreparedOptions,
     compose_parameters,
     prepare_options,
@@ -22,6 +23,17 @@ from ..web_common import (
     require_object,
 )
 from .common import ContextDevClient, _error_fields
+
+
+def valid_search_limit(value: object) -> bool:
+    return type(value) is int and 1 <= value <= 100
+
+
+def _validate_search_layer(fields: Mapping[str, object]) -> None:
+    if "numResults" in fields:
+        raise OptionError("Use limit instead of numResults")
+    if "limit" in fields and not valid_search_limit(fields["limit"]):
+        raise OptionError("limit must be an integer between 1 and 100")
 
 
 def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
@@ -42,6 +54,7 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
 class ContextDevWebSearch(ContextDevClient):
     search_policy = OperationPolicy(
         protected=(("query",), ("queries",), *OUT_OF_BAND_ACTIONS),
+        validate_layer=_validate_search_layer,
     )
 
     async def search(
@@ -52,7 +65,7 @@ class ContextDevWebSearch(ContextDevClient):
             raise failure(self.name, "search", "query must contain between 1 and 500 characters")
         payload = await self._http.request_json(
             "POST",
-            endpoint(self._api_url, "/v1/web/search"),
+            endpoint(self._api_url, "/v1/search"),
             stage="search",
             response_diagnostics=_search_response_diagnostics,
             headers=self._headers,
@@ -72,10 +85,6 @@ class ContextDevWebSearch(ContextDevClient):
                 diagnostics=best_effort_diagnostics(lambda: _error_fields(root)),
             )
         results = require_list(root.get("results"), self.name, "search", "results")
-        metadata = [
-            {"url": item.get("url"), "title": item.get("title"), "snippet": item.get("description")}
-            if isinstance(item, dict)
-            else item
-            for item in results
-        ]
-        return keyword_hits_from_results(metadata, self.name, logger=logging.getLogger(__name__))
+        return keyword_hits_from_results(
+            results, self.name, logger=logging.getLogger(__name__), snippet_key="description"
+        )

@@ -156,7 +156,8 @@ async def test_fetch_options_preflight_all_enabled_instances_and_transports(
         for name in ("first", "tail")
     )
     data["providers"]["antigravity"] = {
-        "instances": [{"name": "read", "interface": "fetch", "enabled": True}]
+        "credentials": [{}],
+        "instances": [{"name": "read", "interface": "fetch", "enabled": True}],
     }
     credentials = [
         {"api_url": "https://native.test", "api_key_env": "DIRECT"},
@@ -355,7 +356,7 @@ async def test_mixed_search_rejects_every_call_when_last_pair_forbids_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     providers: dict[str, object] = {
-        "antigravity": {"instances": [{"name": "web", "interface": "web"}]},
+        "antigravity": {"credentials": [{}], "instances": [{"name": "web", "interface": "web"}]},
         "mixed": {
             "type": "llm",
             "credentials": _members("mixed", 1, api_key_env="KEY"),
@@ -403,6 +404,68 @@ async def test_mixed_search_rejects_every_call_when_last_pair_forbids_override(
         assert caught.value.__context__ is None
         assert sent == []
         launch.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"numResults": 3},
+        {"numResults": 3, "limit": 10},
+        *[{"limit": value} for value in (0, 101, -1, True, False, 1.0, "10", None)],
+    ],
+)
+async def test_context_search_bad_override_prevents_all_dispatch(
+    tmp_path: Path, override: dict[str, object]
+) -> None:
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        return httpx.Response(200, json={"results": []})
+
+    providers = _web()
+    providers["context_dev"] = {
+        "credentials": _members("context", 1, api_key_env="KEY"),
+        "instances": [
+            {
+                "name": "web_search",
+                "interface": "web",
+                "endpoint": "search",
+                "extra_body": {"limit": 10},
+            }
+        ],
+    }
+    request = SearchRequest(
+        keywords=("query",),
+        providers={
+            "tavily": (SearchEntry(instance="search"),),
+            "context_dev": (SearchEntry(instance="web_search", extra_body=override),),
+        },
+    )
+    async with _runtime(tmp_path, respond, providers=providers) as runtime:
+        with pytest.raises(InputFailure) as caught:
+            await runtime.search_orchestrator.search(request, request_id="11111111")
+        assert caught.value.code is ErrorCode.BAD_REQUEST
+        assert caught.value.message == "Invalid provider options"
+        assert caught.value.__context__ is None
+        assert calls == []
+        _assert_idle(runtime, tmp_path)
+
+
+async def test_exa_highlights_is_not_an_override_target() -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    data["providers"]["exa"] = {
+        "credentials": [{"api_url": "https://exa.test", "api_key_env": "KEY"}],
+        "instances": [{"name": "contents", "interface": "fetch", "endpoint": "contents"}],
+    }
+    async with _idle_bindings(data, {"KEY": "synthetic"}) as bindings:
+        preflight = FetchPreflight(bindings.fetch_view)
+        options = FetchOverrides(instances={"highlights": FetchInstanceOverride({})})
+        with pytest.raises(InputFailure) as caught:
+            preflight.prepare_fetch_options(
+                {"exa": options}, url=normalize_url("https://page.test")
+            )
+        assert caught.value.code is ErrorCode.BAD_REQUEST
 
 
 async def test_invalid_last_target_prevents_first_provider_from_starting(tmp_path: Path) -> None:
@@ -488,8 +551,8 @@ async def test_zenrows_fallback_manual_flag_conflicts_with_explicit_auto(
     web: dict[str, object] = {
         "zenrows": {
             "instances": [
-                {"endpoint": "scrape", "enabled": True, "name": "search", "interface": "web"},
-                {"endpoint": "scrape", "enabled": True, "name": "reader", "interface": "fetch"},
+                {"endpoint": "fetch", "enabled": True, "name": "search", "interface": "web"},
+                {"endpoint": "fetch", "enabled": True, "name": "reader", "interface": "fetch"},
             ],
             "credential_strategy": "fill_first",
             "credentials": members,

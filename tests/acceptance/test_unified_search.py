@@ -171,7 +171,8 @@ async def test_documented_search_expansion_across_shared_clients(
                     ]
                     assert agent.await_count == int(len(expected) > 2)
                     if agent.await_args is not None:
-                        assert question in agent.await_args.args[1][-1]["content"]
+                        prompt = agent.await_args.args[1].content.decode("utf-8")
+                        assert question in prompt.partition("[USER]\n")[2]
                     for _, provider, name, body in sends:
                         if provider == "tavily":
                             assert body.get("max_results") == (5 if extra else None)

@@ -125,7 +125,7 @@ async def test_status_doctor_and_failed_calls_hide_connection_and_agent_details(
     model = "public-model"
     extra_body = {{user = "private-default"}}
 
-    [providers.antigravity]
+    [[providers.antigravity.credentials]]
     command = {json.dumps(str(command))}
     timeout_seconds = 72.987
     pass_env = ["AGENT_TEST_VAR"]
@@ -153,7 +153,7 @@ async def test_status_doctor_and_failed_calls_hide_connection_and_agent_details(
             )
             adapter = GatewayAdapter(paths)
             async with _running_daemon(daemon):
-                doctor = await _filtering_cli(paths, ["doctor"])
+                doctor = await _filtering_cli(paths, ["doctor", "--verbose"])
                 assert doctor[0] == 0 and "configuration valid" in doctor[1]
                 status = await _filtering_cli(paths, ["status"])
                 assert status[0] == 0 and 'protocol="openai"' in status[1]
@@ -434,11 +434,12 @@ async def test_oa_private_default_follows_resolver_into_shared_lookup(
     from agent_search_gateway.providers.native.registry import builtin_definitions
     from agent_search_gateway.runtime import build_bindings
     from tests.academic.test_oa_enrichment import _record
-    from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+    from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML, unused_web
 
     caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     data["retry"] = {"max_attempts": 1}
+    data["providers"]["local"]["instances"].append(unused_web())
     data["providers"]["unpaywall"] = {
         "credentials": [{"contact_email_env": "CONTACT"}],
         "instances": [
@@ -707,6 +708,12 @@ async def test_private_stage_only_fault_is_safe_over_socket_without_fallback(
     enabled = true
     model = "primary"
     extra_body = { tag = "private-tag" }
+    [[providers.review.instances]]
+    protocol = "openai"
+    endpoint = "responses"
+    name = "unused-web"
+    interface = "web"
+    model = "unused"
     [fetch_llm]
     providers = [{ provider = "review", instance = "backup" }]
     [fetch_llm.judge]

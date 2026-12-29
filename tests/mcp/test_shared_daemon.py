@@ -70,6 +70,7 @@ from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
     _metadata,
 )
 from tests.docs.test_installation_contract import mcp_request_examples
+from tests.doctor.test_validation_parity import _DISK_CONFIG, _disk_environment
 from tests.mcp._support import Frontend, captured_stdio, http_frontend, http_session, running_http
 from tests.mcp.test_stdio import _text
 from tests.mcp.wheel_smoke import _run
@@ -1489,7 +1490,13 @@ async def _status_runtime(
 class _StatusDaemon(ForegroundDaemon):
     """Trace bytes by accepted connection, including empty probes and repeated frames."""
 
-    def __init__(self, paths: RuntimePaths, runtime: Runtime) -> None:
+    def __init__(
+        self,
+        paths: RuntimePaths,
+        runtime: Runtime | None = None,
+        *,
+        environ: dict[str, str] | None = None,
+    ) -> None:
         self.received: list[bytearray] = []
         self.ids = 0
 
@@ -1497,7 +1504,12 @@ class _StatusDaemon(ForegroundDaemon):
             self.ids += 1
             return f"{self.ids:08x}"
 
-        super().__init__(paths, runtime_factory=lambda: runtime, request_id_factory=next_id)
+        super().__init__(
+            paths,
+            runtime_factory=(lambda: runtime) if runtime is not None else None,
+            request_id_factory=next_id,
+            environ=environ,
+        )
 
     async def _handle_connection(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -1652,6 +1664,102 @@ async def test_status_names_roundtrip_across_cli_stdio_and_http(mcp_home: Path) 
                     if alias == "PaperAlias":
                         paths.config_file.write_text(updated)
                         await check(daemon, alias, name)
+
+
+async def test_doctor_follows_disk_while_status_follows_the_running_inventory(
+    mcp_home: Path, frontend: Frontend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths.from_home(mcp_home)
+    paths.config_file.parent.mkdir(parents=True)
+    env = _disk_environment(mcp_home, monkeypatch)
+    changed = _DISK_CONFIG.replace("enabled=true", "enabled=false")
+    invalid = changed.replace('endpoint="fetch"', 'endpoint="scrape"')
+    paths.config_file.write_text(_DISK_CONFIG)
+
+    async def check(daemon: _StatusDaemon, *, web: bool) -> None:
+        providers = {
+            "zenrows": {
+                "type": "native",
+                "instances": {"page": {"interface": "fetch", "endpoint": "fetch"}},
+            },
+            "context_dev": {
+                "type": "native",
+                "instances": {"web_search": {"interface": "web", "endpoint": "search"}},
+            },
+            "antigravity": {
+                "type": "agent",
+                "instances": {
+                    "papers": {"interface": "academic", "model": "chosen"},
+                    "article": {"interface": "fetch"},
+                },
+            },
+        }
+        rows = [
+            '  provider="zenrows" type=native instance="page" interface=fetch endpoint="fetch"',
+            '  provider="context_dev" type=native instance="web_search" interface=web '
+            'endpoint="search"',
+            '  provider="antigravity" type=agent instance="papers" interface=academic '
+            'model="chosen"',
+            '  provider="antigravity" type=agent instance="article" interface=fetch',
+        ]
+        if not web:
+            del providers["context_dev"]
+            del rows[1]
+        start = len(daemon.received)
+        control = b'{"type":"status"}\n'
+        with patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
+            code, output, error = await _filtering_cli(paths, ["status"])
+            assert (code, error) == (0, "")
+            assert output.splitlines()[2:-1] == rows
+            assert daemon.received[start:] == [control]
+            result = json.loads(_text(await client.call_tool("status")))
+        assert all(call.args[0] != paths.config_file for call in opened.call_args_list)
+        assert result == {"running": True, "providers": providers}
+        assert list(result["providers"]) == list(providers)
+        assert daemon.received[start:] == [control, control]
+        assert daemon.ids == 0
+
+    async with asyncio.timeout(25), frontend("auto") as client:
+        with (
+            patch.object(Runtime, "build", wraps=Runtime.build) as build,
+            patch.object(Runtime, "aclose", autospec=True, side_effect=Runtime.aclose) as close,
+            patch.object(ForegroundDaemon, "_dispatch_business", side_effect=AssertionError) as run,
+            patch.object(HttpExecutor, "_request_response", side_effect=AssertionError) as send,
+            patch("subprocess.Popen", side_effect=AssertionError) as launch,
+        ):
+            first = _StatusDaemon(paths, environ=env)
+            async with _running_daemon(first):
+                await check(first, web=True)
+                for source, expected in (
+                    (invalid, 'must change from "scrape" to "fetch"'),
+                    (changed, "name=web_search, enabled=false"),
+                ):
+                    paths.config_file.write_text(source)
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    before = len(first.received)
+                    code = await run_command(
+                        build_parser().parse_args(["doctor", "--verbose"]),
+                        paths,
+                        environ=env,
+                        stdout=stdout,
+                        stderr=stderr,
+                    )
+                    assert code == int(source == invalid)
+                    assert expected in stdout.getvalue() and not stderr.getvalue()
+                    assert len(first.received) == before
+                    await check(first, web=True)
+                    assert paths.config_file.read_text() == source
+                assert build.await_count == 1 and close.await_count == 0
+            assert not paths.socket_file.exists() and first._runtime is None
+            assert close.await_count == 1
+            second = _StatusDaemon(paths, environ=env)
+            async with _running_daemon(second):
+                await check(second, web=False)
+            assert not paths.socket_file.exists() and second._runtime is None
+            assert build.await_count == close.await_count == 2
+            run.assert_not_called()
+            send.assert_not_called()
+            launch.assert_not_called()
 
 
 async def test_status_follows_daemon_restart_in_one_session(

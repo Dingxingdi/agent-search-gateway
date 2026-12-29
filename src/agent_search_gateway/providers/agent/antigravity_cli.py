@@ -7,7 +7,7 @@ import logging
 import os
 import signal
 import sys
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from decimal import Decimal
@@ -65,6 +65,14 @@ def _curated_environment(pass_env: Sequence[str]) -> dict[str, str]:
     }
 
 
+class AgentCleanupError(Exception):
+    """Leave credential selection without dispatching another process."""
+
+    def __init__(self, failure: ExecutionFailure) -> None:
+        super().__init__("Agent process cleanup could not be confirmed")
+        self.failure = failure
+
+
 def _execution_failure(reason: str) -> ExecutionFailure:
     return ExecutionFailure(
         ErrorCode.ALL_PROVIDERS_FAILED, "Agent invocation failed", reason=reason
@@ -75,14 +83,20 @@ def _reject_constant(value: str) -> None:
     raise ValueError("Nonstandard JSON constant")
 
 
-def _echoes_argv(output: bytes | bytearray) -> bool:
-    # Both switches are mandatory even for an unpinned launch. They survive quoting
-    # in JSON, shell commands and Python list representations of the argument list.
-    return b"--output-format" in output and b"--print-timeout" in output
+def _echoes_argv(output: bytes | bytearray, timeout: bytes | None = None) -> bool:
+    # A parser can echo just the offending option and its value. Match the actual
+    # launch value so mentioning a single switch in ordinary prose remains safe.
+    return b"--print-timeout" in output and (
+        b"--output-format" in output or (timeout is not None and timeout in output)
+    )
 
 
 def _decode_terminal_response(
-    stdout: bytes | bytearray, returncode: int, *, diagnostics: dict[str, object] | None = None
+    stdout: bytes | bytearray,
+    returncode: int,
+    *,
+    diagnostics: dict[str, object] | None = None,
+    timeout: bytes | None = None,
 ) -> str:
     if returncode != 0:
         raise _execution_failure("nonzero_exit")
@@ -97,7 +111,9 @@ def _decode_terminal_response(
         )
     # A failed CLI can repeat the entire command in its error message, which is
     # recorded separately from the optional stdout preview.
-    private = agent_model_is_private() or (envelope["status"] != "SUCCESS" and _echoes_argv(stdout))
+    private = agent_model_is_private() or (
+        envelope["status"] != "SUCCESS" and _echoes_argv(stdout, timeout)
+    )
     if diagnostics is not None:
         diagnostics.update(
             best_effort_diagnostics(
@@ -247,28 +263,38 @@ async def _cleanup_process(
     if not drained:
         reaped = await _drain_and_reap(process, _REAP_TIMEOUT_SECONDS)
         failed = failed or not reaped
-    if failed:
-        log_event(
-            logging.getLogger(__name__),
-            logging.DEBUG,
-            "agent_cleanup_failed",
-            stage="agent_process_cleanup",
-            reason="execution_failure",
-        )
-        return "execution_failure"
-    return None
+    return "execution_failure" if failed else None
 
 
 async def _finish_cleanup(task: asyncio.Task[str | None]) -> str | None:
-    # Retain and await the shielded task even when shutdown cancels us twice.
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        while not task.done():
-            with suppress(asyncio.CancelledError):
-                await asyncio.shield(task)
-        task.result()
-        raise
+    # Observe the cleanup outcome even when cancellation arrives while we wait.
+    cancelled = None
+    while True:
+        try:
+            reason = await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            if cancelled is None:
+                cancelled = exc
+            if not task.cancelled():
+                continue
+            reason = "execution_failure"
+        except Exception:
+            # Never expose the cleanup exception or let it replace the launch failure.
+            reason = "execution_failure"
+        break
+    if reason is not None:
+        with suppress(Exception):
+            log_event(
+                logging.getLogger(__name__),
+                logging.DEBUG,
+                "agent_cleanup_failed",
+                exc_info=False,
+                stage="agent_process_cleanup",
+                reason="execution_failure",
+            )
+    if cancelled is not None:
+        raise cancelled
+    return reason
 
 
 def _system_argument_limit() -> int | None:
@@ -284,20 +310,34 @@ def _system_argument_limit() -> int | None:
     return 32 * page_size - 1
 
 
-def _prepare_prompt(messages: Sequence[ChatMessage], max_bytes: int) -> PreparedInput:
+def _format_message(message: ChatMessage) -> str:
+    if not isinstance(message, Mapping):
+        raise InputBudgetUnfit()
+    role, content = message.get("role"), message.get("content")
+    if not isinstance(role, str) or not role.strip() or not isinstance(content, str):
+        raise InputBudgetUnfit()
+    return f"[{role.upper()}]\n{content}"
+
+
+def _prepare_prompt(
+    messages: Sequence[ChatMessage], max_bytes: int, *, model: str | None = None
+) -> PreparedInput:
     original_bytes: int | None = None
 
     def encode(candidate: Sequence[ChatMessage]) -> bytes:
         nonlocal original_bytes
-        content = "\n\n".join(
-            f"[{message['role'].upper()}]\n{message['content']}" for message in candidate
-        ).encode("utf-8")
+        content = "\n\n".join(_format_message(message) for message in candidate).encode("utf-8")
         if original_bytes is None:
             original_bytes = len(content)
+        # The first encoding covers the entire input, including any later omitted middle.
+        if b"\0" in content:
+            raise InputBudgetUnfit()
         return content
 
     system_limit: int | None = None
     try:
+        if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes, bytearray)):
+            raise InputBudgetUnfit()
         prepared = fit_messages_to_budget(
             messages,
             max_bytes=max_bytes,
@@ -309,9 +349,10 @@ def _prepare_prompt(messages: Sequence[ChatMessage], max_bytes: int) -> Prepared
             ),
         )
         system_limit = _system_argument_limit()
-        if system_limit is not None and len(prepared.content) > system_limit:
-            raise InputBudgetUnfit()
-        if b"\0" in prepared.content:
+        if system_limit is not None and (
+            len(prepared.content) > system_limit
+            or (model is not None and len(model.encode("utf-8")) > system_limit)
+        ):
             raise InputBudgetUnfit()
         return prepared
     except InputBudgetUnfit:
@@ -331,6 +372,15 @@ def _prepare_prompt(messages: Sequence[ChatMessage], max_bytes: int) -> Prepared
     raise _execution_failure("input_budget_unfit")
 
 
+def prepare_agent_input(
+    model: str | None, messages: Sequence[ChatMessage], prompt_max_bytes: int
+) -> PreparedInput:
+    """Validate and encode one invocation before selecting a launch slot."""
+    if model is not None and not is_safe_agent_model(model):
+        raise _execution_failure("execution_failure")
+    return _prepare_prompt(messages, prompt_max_bytes, model=model)
+
+
 class _SpawnReady(asyncio.Future[None]):
     """Forward parent cancellation to a launch that is still waiting for its rate permit."""
 
@@ -344,7 +394,7 @@ class _SpawnReady(asyncio.Future[None]):
 
 async def run_antigravity(
     model: str | None,
-    messages: Sequence[ChatMessage],
+    messages: Sequence[ChatMessage] | PreparedInput,
     *,
     provider_name: str,
     command: str,
@@ -354,14 +404,22 @@ async def run_antigravity(
     acquire_rate_permit: Callable[[], Awaitable[float]] | None = None,
     prompt_max_bytes: int = 98304,
 ) -> str:
-    if model is not None and not is_safe_agent_model(model):
-        raise _execution_failure("execution_failure")
+    """Run one process with raw messages or an already validated Agent prompt.
+
+    A PreparedInput must come from prepare_agent_input for this same model and invocation.
+    Its byte limits, truncation and private preview policy have already been applied.
+    """
+    prepared = (
+        messages
+        if isinstance(messages, PreparedInput)
+        else prepare_agent_input(model, messages, prompt_max_bytes)
+    )
     private = agent_model_is_private()
-    prepared = _prepare_prompt(messages, prompt_max_bytes)
     prompt = prepared.content.decode("utf-8")
     timeout_argument = format(Decimal(str(timeout_seconds)), "f")
     if "." in timeout_argument:
         timeout_argument = timeout_argument.rstrip("0").rstrip(".")
+    timeout_value = f"{timeout_argument}s"
     argv = [
         command,
         "-p",
@@ -369,7 +427,7 @@ async def run_antigravity(
         "--output-format",
         "json",
         "--print-timeout",
-        f"{timeout_argument}s",
+        timeout_value,
     ]
     if model is not None:
         argv.extend(["--model", model])
@@ -379,14 +437,13 @@ async def run_antigravity(
             spawn_attempted = False
             stdout_capture = bytearray()
             tasks: list[asyncio.Task[None] | asyncio.Task[int]] = []
-            succeeded = False
+            response: str | None = None
             process: asyncio.subprocess.Process | None = None
             stdout_count, stderr_count = _ByteCount(), _ByteCount()
             diagnostics: dict[str, object] = {}
-            env_redactor = SecretRedactor()
+            launch_redactor = SecretRedactor((SecretValue(command),))
             failure: ExecutionFailure | None = None
             cancelled = False
-            cleanup_failed = False
 
             def record_diagnostic() -> dict[str, object]:
                 # Cleanup may acquire the handle after cancellation during shielded spawn.
@@ -399,17 +456,15 @@ async def run_antigravity(
                     and spawn.exception() is None
                 ):
                     known_process = spawn.result()
-                reason: str | None = "success" if succeeded else "execution_failure"
+                reason: str | None = "execution_failure" if response is None else "success"
                 if failure is not None:
                     reason = failure.reason
                 category = diagnostics.get(
                     "category", failure.reason if failure is not None else "unknown"
                 )
-                if cleanup_failed:
-                    reason, category = "execution_failure", "unknown"
                 if cancelled:
                     reason, category = "cancelled", "cancelled"
-                failed = not succeeded or failure is not None or cancelled or cleanup_failed
+                failed = response is None or failure is not None or cancelled
                 fields = safe_diagnostic_fields(
                     {
                         **diagnostics,
@@ -425,7 +480,7 @@ async def run_antigravity(
                 # Scrub before the failure can carry reflected text into another event.
                 for key, value in fields.items():
                     if isinstance(value, DiagnosticText):
-                        fields[key] = value.redacted(env_redactor)
+                        fields[key] = value.redacted(launch_redactor)
                 if failure is not None:
                     failure.diagnostics = fields
                 log_event(
@@ -451,11 +506,9 @@ async def run_antigravity(
                 try:
                     env = _curated_environment(pass_env)
                     # Use this launch's snapshot without registering values process-wide.
-                    env_redactor.add_secrets(SecretValue(env[k]) for k in pass_env if k in env)
+                    launch_redactor.add_secrets(SecretValue(env[k]) for k in pass_env if k in env)
                     if acquire_rate_permit is not None:
                         await acquire_rate_permit()
-                except RateLimitWaitTimeout:
-                    raise _execution_failure("rate_limit_wait_timeout") from None
                 finally:
                     if not ready.done():
                         ready.set_result(None)
@@ -500,10 +553,13 @@ async def run_antigravity(
                     tasks.extend((stdout, stderr, wait))
                     await asyncio.gather(*tasks)
                     response = _decode_terminal_response(
-                        stdout_capture, wait.result(), diagnostics=diagnostics
+                        stdout_capture,
+                        wait.result(),
+                        diagnostics=diagnostics,
+                        timeout=timeout_value.encode(),
                     )
-                    succeeded = True
-                    return response
+            except RateLimitWaitTimeout:
+                failure = _execution_failure("rate_limit_wait_timeout")
             except TimeoutError:
                 failure = _execution_failure("timeout")
             except OSError as exc:
@@ -515,23 +571,20 @@ async def run_antigravity(
                 raise
             except ExecutionFailure as exc:
                 failure = exc
-                raise
             finally:
                 # Cleanup can force EOF on a pipe that was still open at interruption.
                 stdout_incomplete = not stdout_count.eof
                 cleanup = asyncio.create_task(_cleanup_process(spawn, tasks))
                 try:
                     cleanup_reason = await _finish_cleanup(cleanup)
-                    if succeeded and cleanup_reason is not None:
+                    if cleanup_reason is not None and failure is None:
                         diagnostics["category"] = "unknown"
-                        failure = _execution_failure(cleanup_reason)
-                        raise failure
+                        failure = _execution_failure("execution_failure")
                 except asyncio.CancelledError:
-                    cancelled = True
-                    raise
-                except Exception:
-                    cleanup_failed = True
-                    raise
+                    # When cancellation started cleanup, preserve that first exception.
+                    if not cancelled:
+                        cancelled = True
+                        raise
                 finally:
                     if spawn_attempted:
                         best_effort_diagnostics(record_diagnostic)
@@ -546,12 +599,18 @@ async def run_antigravity(
                                 transport="agent_cli",
                                 prepared_body=prepared,
                                 response_body=lambda: (
-                                    None if _echoes_argv(stdout_capture) else bytes(stdout_capture)
+                                    None
+                                    if _echoes_argv(stdout_capture, timeout_value.encode())
+                                    else bytes(stdout_capture)
                                 ),
                                 response_body_bytes=stdout_count.observed,
                                 response_incomplete=stdout_incomplete,
-                                extra_redactor=env_redactor,
+                                extra_redactor=launch_redactor,
                             )
-            # Raise outside the handler so a spawn error cannot expose argv via __context__.
-            assert failure is not None
-            raise failure
+            # Raise outside handlers so errors cannot expose argv or OS details via context.
+            if failure is not None:
+                if cleanup_reason is not None:
+                    raise AgentCleanupError(failure)
+                raise failure
+            assert response is not None
+            return response

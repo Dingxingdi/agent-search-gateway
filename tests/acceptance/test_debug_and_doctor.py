@@ -329,7 +329,7 @@ async def test_doctor_cli_enabled_open_websearch_reports_health_without_runtime(
     monkeypatch.setattr(httpx, "AsyncClient", partial(httpx.AsyncClient, transport=transport))
     stdout, stderr = StringIO(), StringIO()
     code = await run_command(
-        build_parser().parse_args(["doctor"]),
+        build_parser().parse_args(["doctor", "--verbose"]),
         paths,
         environ={environment_name(): "present"},
         stdout=stdout,
@@ -339,7 +339,7 @@ async def test_doctor_cli_enabled_open_websearch_reports_health_without_runtime(
     assert [(request.method, str(request.url)) for request in requests] == [
         ("GET", "http://127.0.0.1:3210/health")
     ]
-    health = stdout.getvalue().splitlines()[-1]
+    health = stdout.getvalue().splitlines()[-2]
     assert "providers.open_websearch.credentials[0]" in health
     assert health.startswith(line.split(" ", 1)[0])
     assert health.endswith(line.split(" ", 1)[1])
@@ -368,7 +368,7 @@ async def test_doctor_cli_acceptance_is_local_aggregating_and_side_effect_free(
     stdout = StringIO()
     stderr = StringIO()
     code = await run_command(
-        parser.parse_args(["doctor"]),
+        parser.parse_args(["doctor", "--verbose"]),
         paths,
         environ=env,
         stdout=stdout,
@@ -400,7 +400,7 @@ async def test_doctor_cli_acceptance_is_local_aggregating_and_side_effect_free(
     failed_stdout = StringIO()
     failed_stderr = StringIO()
     failed_code = await run_command(
-        parser.parse_args(["doctor"]),
+        parser.parse_args(["doctor", "--verbose"]),
         paths,
         environ={},
         stdout=failed_stdout,
@@ -484,7 +484,8 @@ async def test_doctor_and_status_are_independent_of_gateway_socket_state(
     config_bytes = paths.config_file.read_bytes()
     credential = "diagnostic-environment-sentinel"
     parser = build_parser()
-    doctor_args, status_args = parser.parse_args(["doctor"]), parser.parse_args(["status"])
+    doctor_args = parser.parse_args(["doctor", "--verbose"])
+    status_args = parser.parse_args(["status"])
     connections = 0
     received: list[bytes] = []
     disconnected = asyncio.Event()
@@ -496,7 +497,7 @@ async def test_doctor_and_status_are_independent_of_gateway_socket_state(
         pytest.fail("diagnostic must not initialize runtime or invoke an unrelated operation")
 
     monkeypatch.setattr(Runtime, "build", forbidden)
-    monkeypatch.setattr(httpx, "AsyncClient", forbidden)
+    monkeypatch.setattr(httpx.AsyncClient, "send", forbidden)
     monkeypatch.setattr(httpx, "Client", forbidden)
 
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -550,7 +551,10 @@ async def test_doctor_and_status_are_independent_of_gateway_socket_state(
         assert doctor_stderr.getvalue() == ""
         assert doctor_stdout.getvalue().splitlines() == [
             "[ok] configuration valid",
-            "[info] providers.primary.instances[0]: interface=processing",
+            "[info] providers.primary.instances[0]: name=processing, enabled=true, "
+            "interface=processing, endpoint=chat_completions",
+            "[info] providers.primary.instances[1]: name=doctor-web, enabled=true, "
+            "interface=web, endpoint=chat_completions",
             "[info] providers.primary: credential_strategy=round_robin",
             "[ok] providers.primary.credentials[0]: configuration valid",
             "[info] providers.primary.credentials[0]: max_concurrency=unlimited, "
@@ -559,6 +563,7 @@ async def test_doctor_and_status_are_independent_of_gateway_socket_state(
             f"[ok] directory writable: {paths.socket_file.parent}",
             f"[ok] directory is creatable: {paths.results_dir}",
             f"[ok] directory is creatable: {paths.logs_dir}",
+            "[ok] all checks passed",
         ]
         assert connections == 0
         assert received == []
@@ -569,6 +574,7 @@ async def test_doctor_and_status_are_independent_of_gateway_socket_state(
 
         status_stdout, status_stderr = StringIO(), StringIO()
         with monkeypatch.context() as status_guard:
+            status_guard.setattr(httpx, "AsyncClient", forbidden)
             if entry_type == "symlink":
                 status_guard.setattr(
                     asyncio.get_running_loop(), "create_unix_connection", forbidden
@@ -653,7 +659,8 @@ async def test_status_is_independent_of_invalid_configuration(
     credential = "diagnostic-environment-sentinel"
     environ = {} if config_kind == "missing_environment" else {environment_name(): credential}
     parser = build_parser()
-    doctor_args, status_args = parser.parse_args(["doctor"]), parser.parse_args(["status"])
+    doctor_args = parser.parse_args(["doctor", "--verbose"])
+    status_args = parser.parse_args(["status"])
     connections = 0
     received: list[bytes] = []
     disconnected = asyncio.Event()
@@ -706,10 +713,12 @@ async def test_status_is_independent_of_invalid_configuration(
         assert doctor_lines[0].startswith(failure_prefix)
         if config_kind == "missing_environment":
             assert f"environment variable {environment_name()} is required" in doctor_lines[0]
-        assert doctor_lines[1:] == [
+        assert all(line.startswith("[info] ") for line in doctor_lines[1:-4])
+        assert doctor_lines[-4:] == [
             f"[ok] directory writable: {paths.socket_file.parent}",
             f"[ok] directory is creatable: {paths.results_dir}",
             f"[ok] directory is creatable: {paths.logs_dir}",
+            "[info] 1 check failed",
         ]
         assert connections == 0
         assert received == []
@@ -720,9 +729,11 @@ async def test_status_is_independent_of_invalid_configuration(
 
         status_stdout, status_stderr = StringIO(), StringIO()
         with monkeypatch.context() as status_guard:
-            for module in (config, daemon, doctor):
+            for module in (config, daemon):
                 status_guard.setattr(module, "load_toml", forbidden)
                 status_guard.setattr(module, "resolve_config", forbidden)
+            status_guard.setattr(doctor, "load_toml", forbidden)
+            status_guard.setattr(doctor, "collect_config", forbidden)
             status_guard.setattr(os, "environ", UnreadableEnvironment())
             status_guard.setattr(SecretValue, "reveal", forbidden)
             status_guard.setattr(httpx, "AsyncClient", forbidden)
@@ -787,7 +798,8 @@ async def test_status_is_independent_of_open_websearch_health_failure(
     config_bytes = paths.config_file.read_bytes()
     credential = "diagnostic-environment-sentinel"
     parser = build_parser()
-    doctor_args, status_args = parser.parse_args(["doctor"]), parser.parse_args(["status"])
+    doctor_args = parser.parse_args(["doctor", "--verbose"])
+    status_args = parser.parse_args(["status"])
     requests: list[httpx.Request] = []
     connections = 0
     received: list[bytes] = []
@@ -846,7 +858,7 @@ async def test_status_is_independent_of_open_websearch_health_failure(
             )
 
         assert (doctor_code, doctor_stderr.getvalue()) == (1, "")
-        assert doctor_stdout.getvalue().splitlines()[-1] == (
+        assert doctor_stdout.getvalue().splitlines()[-2] == (
             "[fail] providers.open_websearch.credentials[0]: open-webSearch daemon unhealthy (503)"
         )
         assert doctor_stdout.getvalue().count("[fail]") == 1

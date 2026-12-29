@@ -1,4 +1,7 @@
 import asyncio
+import fcntl
+import socket
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -17,7 +20,7 @@ from agent_search_gateway.contracts.requests import (
 from agent_search_gateway.contracts.results import ErrorResponse, SuccessResponse
 from agent_search_gateway.daemon.protocol import encode_request, parse_response_frame, send_request
 from agent_search_gateway.daemon.server import ForegroundDaemon
-from agent_search_gateway.errors import ErrorCode, ProtocolFailure
+from agent_search_gateway.errors import ConfigFailure, ErrorCode, ProtocolFailure
 from agent_search_gateway.runtime.assembly import Runtime
 from agent_search_gateway.runtime.privacy import OptionPrivacy
 from agent_search_gateway.search.selection import SelectionIndex
@@ -376,3 +379,175 @@ async def test_shutdown_joins_oa_children_before_runtime_close(
     assert snapshots == [(2, 0, 0, False)]
     assert clients and all(client.is_closed for client in clients)
     assert not paths.socket_file.exists()
+
+
+@pytest.mark.parametrize("unlink_failure", [False, True])
+async def test_shutdown_never_exposes_a_refused_socket_before_unlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unlink_failure: bool
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    daemon = ForegroundDaemon(paths, runtime_factory=_Runtime)
+    await daemon._initialize()
+    server = daemon._server
+    assert isinstance(server, asyncio.Server)
+    unlink = Path.unlink
+    probes: list[int] = []
+
+    def observe_unlink(path: Path, missing_ok: bool = False) -> None:
+        if path == paths.socket_file:
+            # A simultaneous startup probe must still see a live socket at this point.
+            with socket.socket(socket.AF_UNIX) as probe:
+                probe.settimeout(1)
+                probes.append(probe.connect_ex(str(path)))
+            if unlink_failure:
+                raise PermissionError("private-unlink")
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", observe_unlink)
+    await asyncio.wait_for(daemon.stop_for_test(), timeout=3)
+    assert probes == [0]
+    assert not server.is_serving() and not server.sockets
+    assert paths.socket_file.exists() is unlink_failure
+
+
+async def test_concurrent_start_cannot_remove_socket_between_bind_and_listen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    first = ForegroundDaemon(paths, runtime_factory=_Runtime)
+    second = ForegroundDaemon(paths, runtime_factory=_Runtime)
+    loop = asyncio.get_running_loop()
+    bound = asyncio.Event()
+    resume = threading.Event()
+    bind = socket.socket.bind
+
+    def pause_after_bind(listener: socket.socket, address: str) -> None:
+        bind(listener, address)
+        if address == str(paths.socket_file) and not bound.is_set():
+            loop.call_soon_threadsafe(bound.set)
+            assert resume.wait(timeout=5)
+
+    async def run_first() -> None:
+        try:
+            await first._initialize()
+            status = await send_request(paths.socket_file, StatusRequest())
+            assert isinstance(status, SuccessResponse)
+        finally:
+            await first.stop_for_test()
+
+    monkeypatch.setattr(socket.socket, "bind", pause_after_bind)
+    async with asyncio.timeout(8):
+        worker = asyncio.create_task(asyncio.to_thread(asyncio.run, run_first()))
+        try:
+            await bound.wait()
+            original = paths.socket_file.lstat()
+            with pytest.raises(ConfigFailure):
+                await second._initialize()
+            assert original.st_ino == paths.socket_file.lstat().st_ino
+            assert second._runtime is None
+        finally:
+            resume.set()
+            try:
+                await worker
+            finally:
+                await second.stop_for_test()
+    assert set(paths.socket_file.parent.iterdir()) == {paths.results_dir}
+
+
+@pytest.mark.parametrize("kind", ["contended", "nonempty", "symlink", "hardlink"])
+async def test_start_leaves_busy_or_unsafe_socket_lock_untouched(tmp_path: Path, kind: str) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    lock = paths.socket_file.with_name(".daemon.sock.lock")
+    lock.parent.mkdir(parents=True)
+    target = tmp_path / "private"
+    target.touch(mode=0o600)
+    if kind == "symlink":
+        lock.symlink_to(target)
+    elif kind == "hardlink":
+        lock.hardlink_to(target)
+    else:
+        lock.touch(mode=0o600)
+    if kind == "nonempty":
+        lock.write_text("private")
+    daemon = ForegroundDaemon(paths, runtime_factory=_Runtime)
+    with lock.open("rb") as holder:
+        if kind == "contended":
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with pytest.raises(ConfigFailure, match="Unable to inspect daemon socket"):
+                await daemon._initialize()
+        finally:
+            await daemon.stop_for_test()
+    assert lock.is_symlink() is (kind == "symlink")
+    assert lock.read_bytes() == (b"private" if kind == "nonempty" else b"")
+    assert target.read_bytes() == b"" and not paths.socket_file.exists()
+
+
+async def test_cancelled_socket_probe_preserves_replaced_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    lock = paths.socket_file.with_name(".daemon.sock.lock")
+    daemon = ForegroundDaemon(paths, runtime_factory=_Runtime)
+
+    async def interrupt() -> None:
+        assert lock.exists()
+        lock.unlink()
+        lock.write_text("replacement")
+        raise asyncio.CancelledError("stop probing")
+
+    monkeypatch.setattr(daemon, "_prepare_socket_path", interrupt)
+    with pytest.raises(asyncio.CancelledError, match="stop probing"):
+        await daemon.start()
+    assert lock.read_text() == "replacement"
+    assert not daemon.ready.is_set() and daemon._runtime is None
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+@pytest.mark.parametrize("close_error", [RuntimeError, asyncio.CancelledError])
+async def test_cancelled_bind_cleanup_preserves_the_original_cancellation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    replacement: bool,
+    close_error: type[BaseException],
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+
+    class FailingRuntime(_Runtime):
+        async def aclose(self) -> None:
+            await super().aclose()
+            raise close_error("private-runtime")
+
+    runtime = FailingRuntime()
+    daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
+    with socket.socket(socket.AF_UNIX) as competitor:
+
+        async def interrupt(*args: object, sock: socket.socket, **kwargs: object) -> None:
+            if replacement:
+                paths.socket_file.unlink()
+                competitor.bind(str(paths.socket_file))
+                competitor.listen()
+            close = socket.socket.close
+
+            def fail_close(listener: socket.socket) -> None:
+                close(listener)
+                if listener is sock:
+                    raise OSError("private-listener")
+
+            monkeypatch.setattr(socket.socket, "close", fail_close)
+            raise asyncio.CancelledError("stop binding")
+
+        monkeypatch.setattr(asyncio, "start_unix_server", interrupt)
+        with pytest.raises(asyncio.CancelledError, match="stop binding"):
+            await asyncio.create_task(daemon.start())
+        assert paths.socket_file.is_socket() is replacement
+        assert not paths.socket_file.with_name(".daemon.sock.lock").exists()
+    assert runtime.close_calls == 1
+    assert not daemon.ready.is_set()
+    assert daemon._runtime is None and daemon._server is None
+    assert "private-" not in caplog.text
+    assert {getattr(r, "gateway_event", None) for r in caplog.records} >= {
+        "daemon_socket_close_failed",
+        "daemon_runtime_close_failed",
+    }

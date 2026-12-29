@@ -30,9 +30,41 @@ from agent_search_gateway.providers.native.arxiv.query import ArxivProvider
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
-from tests.support.instance_config import native
+from tests.support.instance_config import connect, native
 from tests.support.native_config import resolve_with_postprocessor
 from tests.support.response_decoding import wire_decode_counts
+
+
+@pytest.mark.parametrize("limit", [0, 101, -1, True, False, 1.0, "10", None, [], {}])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_context_search_limit_has_an_indexed_config_error(limit: object, enabled: bool) -> None:
+    with pytest.raises(ConfigFailure) as caught:
+        native(
+            "context_dev",
+            "search",
+            name="web_search",
+            interface="web",
+            enabled=enabled,
+            extra_body={"limit": limit},
+        )
+    assert "providers.context_dev.instances[0].extra_body.limit" in caught.value.message
+    assert "1" in caught.value.message and "100" in caught.value.message
+
+
+def test_context_search_option_migration_is_scoped_to_the_operation_and_root() -> None:
+    options = {"limit": False, "numResults": 7}
+    for provider, endpoint, interface, extra in (
+        ("context_dev", "web_scrape", "fetch", options),
+        ("context_dev", "search", "web", {"filters": options}),
+        ("exa", "search", "web", {"numResults": 7}),
+    ):
+        declaration = native(
+            provider, endpoint, name="web_search", interface=interface, extra_body=extra
+        )
+        assert declaration.instances[0].defaults == extra
+
+    with pytest.raises(ConfigFailure, match="endpoint"):
+        native("exa", "highlights", name="web", interface="web")
 
 
 def test_native_declaration_owns_each_default_tree() -> None:
@@ -91,7 +123,7 @@ async def test_migrated_arxiv_sorting_preserves_compiled_query() -> None:
         api_url = "https://arxiv.test/api/query"
     """)
     [source, _] = resolve_with_postprocessor(data, {}).providers
-    [credential] = source.credentials
+    [credential] = source.http_credentials
     assert credential.options == {
         "api_url": "https://arxiv.test/api/query",
         "query_fields": ("abs",),
@@ -131,10 +163,10 @@ def test_disabled_supported_operation_validates_without_credentials() -> None:
             }
         ]
     }
-    group = resolve_with_postprocessor({"providers": {"tavily": config}}, {})
-    assert [i.enabled for i in group.providers[0].instances] == [False]
-    assert not group.providers[0].active
-    assert group.providers[0].credentials == ()
+    group = connect({"providers": {"tavily": config}}, {})
+    assert [i.enabled for i in group[0].instances] == [False]
+    assert not group[0].active
+    assert group[0].credentials == ()
 
 
 @pytest.mark.parametrize(
@@ -275,8 +307,8 @@ def test_native_instance_only_identifies_known_misplaced_fields(key: str, suffix
 
 def test_no_policy_and_unregistered_disabled_providers() -> None:
     registry = {"custom": _custom_web(None)}
-    group = resolve_with_postprocessor({"providers": {"custom": {}}}, {}, catalog=registry)
-    assert not group.providers[0].instances
+    group = connect({"providers": {"custom": {}}}, {}, catalog=registry)
+    assert not group[0].instances
     with pytest.raises(ConfigFailure, match=r"custom.instances\[0\].extra_body"):
         resolve_with_postprocessor(
             {
@@ -343,7 +375,7 @@ def test_enabled_academic_search_requires_configured_default(extra: dict[str, ob
             }
         }
     }
-    assert not resolve_with_postprocessor(disabled, {}, catalog=registry).providers[0].active
+    assert not connect(disabled, {}, catalog=registry)[0].active
     active = {
         "instances": [
             {
@@ -566,7 +598,7 @@ def test_academic_and_oa_keep_native_fields_out_of_credentials() -> None:
         ("academic", values),
         ("resolve", values),
     ]
-    assert source.credentials[0].options == {}
+    assert source.http_credentials[0].options == {}
     assert "private-marker" not in repr(source)
     with pytest.raises(
         ConfigFailure,
@@ -778,7 +810,7 @@ def test_academic_and_oa_defaults_respect_endpoint_queries() -> None:
         "credentials": [{**endpoint, "contact_email_env": "CONTACT"}],
     }
     with pytest.raises(ConfigFailure, match=r"providers.unpaywall.instances\[0\].extra_body"):
-        resolve_with_postprocessor(
+        connect(
             {"providers": {"unpaywall": resolver}},
             {"CONTACT": "someone@example.test"},
         )
@@ -836,14 +868,14 @@ api_key_env = "KEY"
 api_url = "https://second.test?tenant=private-marker&{query}"
 api_key_env = "KEY"
 [[providers.zenrows.instances]]
-endpoint = "scrape"
+endpoint = "fetch"
 name = "web"
 interface = "web"
 enabled = true
 [providers.zenrows.instances.extra_body]
 {web}
 [[providers.zenrows.instances]]
-endpoint = "scrape"
+endpoint = "fetch"
 name = "fetch"
 interface = "fetch"
 enabled = true
@@ -951,8 +983,8 @@ async def test_invalid_defaults_stop_doctor_and_start_before_assembly(
         ),
         (
             "zenrows",
-            "scrape",
-            "scrape",
+            "fetch",
+            "fetch",
             {"api_url": "https://direct.test", "api_key_env": "A"},
             {"api_url": "https://second.test?mode=auto", "api_key_env": "B"},
             {"js_render": True},
@@ -1042,7 +1074,7 @@ def test_instance_resolver_validates_defaults_with_each_contact() -> None:
     data = {"providers": {"unpaywall": table}}
     env = {"A": "a@example.test", "B": "b@example.test"}
     (provider,) = connect(data, env)
-    assert [c.contact_email.reveal() for c in provider.credentials if c.contact_email] == [
+    assert [c.contact_email.reveal() for c in provider.http_credentials if c.contact_email] == [
         env["A"],
         env["B"],
     ]
@@ -1053,3 +1085,41 @@ def test_instance_resolver_validates_defaults_with_each_contact() -> None:
     assert "credentials[1]" in failure.value.message
     assert "PRIVATE" not in failure.value.message
     assert failure.value.__context__ is None
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_member_query_conflicts_keep_both_source_paths(enabled: bool) -> None:
+    from agent_search_gateway.config.resolve import collect_config
+    from tests.support.instance_config import EXAMPLE_ENV, EXAMPLE_TOML
+
+    data = tomllib.loads(EXAMPLE_TOML)
+    row = {
+        "interface": "web",
+        "endpoint": "search",
+        "extra_body": {"tenant": "PRIVATE"},
+        "enabled": enabled,
+    }
+    url = "https://one.test/?ten%61nt=PRIVATE"
+    member = {"search_api_url": url, "fetch_api_url": "https://two.test"}
+    data["providers"]["tinyfish"] = {
+        "instances": [dict(row, name="a"), dict(row, name="b")],
+        "credentials": [
+            False,
+            {**member, "api_key_env": "MISSING"},
+            {**member, "api_key_env": "TAVILY_KEY"},
+        ],
+    }
+    result = collect_config(data, builtin_definitions(), EXAMPLE_ENV)
+    members = "providers.tinyfish.credentials"
+    expected = [(f"{members}[0]", None)]
+    if enabled:
+        expected.append((f"{members}[1].api_key_env", None))
+    assert [(i.path, i.related) for i in result.issues] == [
+        *expected,
+        *[
+            (f"providers.tinyfish.instances[{i}].extra_body", f"{members}[{j}]")
+            for i in (0, 1)
+            for j in (1, 2)
+        ],
+    ]
+    assert result.config is None and "PRIVATE" not in repr(result)

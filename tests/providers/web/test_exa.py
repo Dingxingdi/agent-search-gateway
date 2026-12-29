@@ -84,6 +84,8 @@ async def test_exa_adapter_maps_search_and_contents_without_deprecated_fields() 
         "query": "query",
         "contents": {"highlights": True},
     }
+    assert fetch_request.method == "POST"
+    assert fetch_request.headers == {"x-api-key": "x"}
     assert fetch_request.url == "https://exa.example.test/contents"
     assert fetch_request.json_body == {"urls": ["https://example.com/exa"], "text": True}
     for deprecated in ("context", "livecrawl", "tokensNum"):

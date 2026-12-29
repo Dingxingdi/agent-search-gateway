@@ -10,7 +10,8 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
-from agent_search_gateway.config import resolve_config
+from agent_search_gateway.config import AgentCredential, resolve_config
+from agent_search_gateway.config.connections import ResolvedCredential
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.inventory import PublicInventory
 from agent_search_gateway.contracts.options import PreparedOptions
@@ -31,12 +32,14 @@ from agent_search_gateway.observability import SecretValue, configure_debug_logg
 from agent_search_gateway.providers.native.pooled import PooledWebProvider
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime import Runtime
+from agent_search_gateway.runtime.preflight import PreparedDependencies
 from agent_search_gateway.runtime.privacy import OptionPrivacy
 from agent_search_gateway.search.selection import SelectionIndex
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.runtime.test_academic_runtime_assembly import build_oa_runtime
 from tests.runtime.test_provider_options import _config
+from tests.support.agent_cli import fake_agent_path
 
 
 class _Search:
@@ -116,12 +119,17 @@ async def test_normal_daemon_does_not_create_debug_log(tmp_path: Path) -> None:
     assert not paths.debug_log_file.exists()
 
 
-async def test_runtime_failure_before_bind_has_no_successful_session_marker(tmp_path: Path) -> None:
+@pytest.mark.parametrize("unexpected", [False, True])
+async def test_runtime_failure_before_bind_has_no_successful_session_marker(
+    tmp_path: Path, unexpected: bool
+) -> None:
     paths = RuntimePaths.from_home(tmp_path)
     session = configure_debug_logging(paths.debug_log_file, stderr=StringIO())
 
     def fail_runtime() -> _Runtime:
-        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "runtime failed")
+        if unexpected:
+            raise RuntimeError("private-runtime")
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "runtime failed") from OSError("private-cause")
 
     daemon = ForegroundDaemon(
         paths,
@@ -130,12 +138,15 @@ async def test_runtime_failure_before_bind_has_no_successful_session_marker(tmp_
         logging_session=session,
     )
     try:
-        with pytest.raises(ConfigFailure, match="runtime failed"):
+        expected = "Failed to initialize daemon runtime" if unexpected else "runtime failed"
+        with pytest.raises(ConfigFailure, match=expected) as caught:
             await daemon.start()
+        assert caught.value.__cause__ is caught.value.__context__ is None
     finally:
         session.close()
 
     text = paths.debug_log_file.read_text(encoding="utf-8")
+    assert "private-" not in text
     assert "event=session_started" not in text
     assert "event=session_stopped" not in text
 
@@ -150,17 +161,27 @@ async def test_default_runtime_registers_resolved_secrets_before_runtime_build(
     third_secret = SecretValue("academic-secret-value")
     fourth_secret = SecretValue("contact-secret-value")
 
-    def member(key: SecretValue | None = None, email: SecretValue | None = None) -> SimpleNamespace:
-        return SimpleNamespace(api_key=key, contact_email=email)
+    def member(
+        key: SecretValue | None = None, email: SecretValue | None = None
+    ) -> ResolvedCredential:
+        return ResolvedCredential({}, api_key=key, contact_email=email)
 
+    def http_provider(*credentials: ResolvedCredential) -> SimpleNamespace:
+        return SimpleNamespace(active=True, kind="native", use_proxy=True, credentials=credentials)
+
+    command_path = fake_agent_path(tmp_path)
     config = SimpleNamespace(
         providers=(
-            SimpleNamespace(active=True, credentials=(member(), member(first_secret), member())),
-            SimpleNamespace(active=True, credentials=(member(), member(second_secret))),
-            SimpleNamespace(active=True, credentials=(member(), member(third_secret))),
+            http_provider(member(), member(first_secret), member()),
             SimpleNamespace(
-                active=True, credentials=(member(), member(), member(email=fourth_secret))
+                active=True,
+                kind="agent",
+                name="antigravity",
+                credentials=(AgentCredential(), AgentCredential()),
             ),
+            http_provider(member(), member(second_secret)),
+            http_provider(member(), member(third_secret)),
+            http_provider(member(), member(), member(email=fourth_secret)),
         ),
     )
     registry = object()
@@ -182,8 +203,13 @@ async def test_default_runtime_registers_resolved_secrets_before_runtime_build(
     async def fake_build(
         config_value: object,
         runtime_paths: RuntimePaths,
+        *,
+        prepared: PreparedDependencies,
     ) -> _Runtime:
         assert config_value is config and runtime_paths is paths
+        assert prepared.commands == {
+            ("antigravity", index): str(Path(command_path) / "agy") for index in (0, 1)
+        }
         log_event(
             logging.getLogger("agent_search_gateway.runtime"),
             logging.DEBUG,
@@ -197,12 +223,16 @@ async def test_default_runtime_registers_resolved_secrets_before_runtime_build(
 
     monkeypatch.setattr(Runtime, "build", staticmethod(fake_build))
     session = configure_debug_logging(paths.debug_log_file, stderr=StringIO())
-    daemon = ForegroundDaemon(paths, debug=True, logging_session=session, environ={})
-    task = asyncio.create_task(daemon.start())
-    await daemon.ready.wait()
-    await daemon.stop_for_test()
-    await task
-    session.close()
+    daemon = ForegroundDaemon(
+        paths, debug=True, logging_session=session, environ={"PATH": command_path}
+    )
+    try:
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            group.create_task(daemon.start())
+            await daemon.ready.wait()
+            await daemon.stop_for_test()
+    finally:
+        session.close()
 
     text = paths.debug_log_file.read_text(encoding="utf-8")
     assert "web-secret-value" not in text

@@ -186,7 +186,7 @@ async def test_isolated_simulation_is_safe_and_disclosed(
     provider, postprocessor = config.providers
     assert provider.kind == "native" and postprocessor.kind == "llm"
     assert [row.interface for row in postprocessor.instances] == ["processing"]
-    (member,) = provider.credentials
+    (member,) = provider.http_credentials
     assert provider.name == "brightdata" and not provider.use_proxy
     assert [row.interface for row in provider.instances] == [
         "web" if stage == "search" else "fetch"

@@ -1,15 +1,17 @@
 import os
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.doctor import (
     DoctorCheck,
     DoctorStatus,
     probe_directory_writable,
 )
 from agent_search_gateway.doctor.checks import run_doctor
+from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.storage.paths import RuntimePaths
 
 
@@ -60,27 +62,34 @@ def test_directory_probe_rejects_dangling_symlink_targets_and_parents(tmp_path: 
     assert dangling_parent.is_symlink()
 
 
-async def test_doctor_inspection_denied_still_checks_all_directories_without_network(
+async def test_read_denied_still_checks_all_directories_without_network(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    exists = Path.exists
-
-    def denied(path: Path) -> bool:
-        if path == paths.config_file:
-            raise PermissionError("private diagnostic")
-        return exists(path)
-
-    monkeypatch.setattr(Path, "exists", denied)
+    paths.config_file.parent.mkdir(parents=True)
+    paths.config_file.write_bytes(b"private-marker")
     health = AsyncMock(side_effect=AssertionError("unexpected health check"))
     monkeypatch.setattr("agent_search_gateway.doctor.checks._probe_open_websearch_health", health)
-    report = await run_doctor(paths, environ={})
+    denied = PermissionError("private-marker")
+    with patch.object(Path, "open", autospec=True, side_effect=denied) as opened:
+        report = await run_doctor(paths, environ={})
+        opened.assert_called_once_with(paths.config_file, "rb")
+        opened.reset_mock()
+        with pytest.raises(ConfigFailure) as caught:
+            await ForegroundDaemon(paths, environ={}).start()
+        opened.assert_called_once_with(paths.config_file, "rb")
+
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    assert caught.value.message == f"unable to read config file: {paths.config_file}"
+    assert caught.value.__context__ is caught.value.__cause__ is None
     assert report.exit_code == 1
-    assert report.checks[0] == DoctorCheck(DoctorStatus.FAIL, "unable to inspect config file")
+    assert report.checks[0] == DoctorCheck(DoctorStatus.FAIL, caught.value.message)
     assert report.checks[1:] == tuple(
         DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
         for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
     )
+    assert paths.config_file.read_bytes() == b"private-marker"
+    assert not paths.socket_file.exists()
     health.assert_not_called()
 
 
@@ -132,9 +141,7 @@ def test_doctor_directory_probe_cleanup_failure_is_reported(
 
         assert check.status is DoctorStatus.FAIL
         prefix = f"directory probe cleanup failed: {directory}: "
-        assert check.message.startswith(prefix + "synthetic cleanup failure ")
-        assert "\n" not in check.message and "\t" not in check.message
-        assert len(check.message.removeprefix(prefix)) <= 300
+        assert check.message == prefix + "permission denied"
         (probe,) = owned_probes
         assert probe.read_bytes() == b"probe"
     finally:
@@ -159,6 +166,7 @@ def test_probe_leaves_replaced_entry_intact(
         guard.setattr(os, "write", replace_probe)
         check = probe_directory_writable(tmp_path)
     assert check.status is DoctorStatus.FAIL
+    assert "probe file was replaced" in check.message
     (preserved,) = tmp_path.iterdir()
     assert preserved.read_bytes() == b"foreign file"
 
@@ -170,4 +178,52 @@ def test_probe_detects_failed_readback_and_cleans_up(
         guard.setattr(os, "read", lambda fd, size: b"")
         check = probe_directory_writable(tmp_path)
     assert check.status is DoctorStatus.FAIL
+    assert "readback failed" in check.message
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_probe_keeps_existing_file_on_name_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    existing = tmp_path / ".agent-search-gateway-doctor-collision"
+    existing.write_bytes(b"foreign file")
+    monkeypatch.setattr(
+        "agent_search_gateway.doctor.filesystem.secrets.token_hex", lambda n: "collision"
+    )
+
+    check = probe_directory_writable(tmp_path / "missing" / "nested")
+
+    assert check.status is DoctorStatus.FAIL
+    assert "creation failed" in check.message and "EEXIST" in check.message
+    assert list(tmp_path.iterdir()) == [existing]
+    assert existing.read_bytes() == b"foreign file"
+
+
+@pytest.mark.parametrize("operation", ["write", "read"])
+def test_probe_reports_safe_operation_failures_and_cleans_up(
+    tmp_path: Path, operation: str
+) -> None:
+    with patch.object(os, operation, side_effect=OSError("private-reason")):
+        check = probe_directory_writable(tmp_path)
+    stage = "write" if operation == "write" else "readback"
+    assert check == DoctorCheck(
+        DoctorStatus.FAIL, f"directory probe {stage} failed: {tmp_path}: OS error"
+    )
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_probe_detects_short_write_and_cleans_up(tmp_path: Path) -> None:
+    with patch.object(os, "write", return_value=1):
+        check = probe_directory_writable(tmp_path)
+    assert check.status is DoctorStatus.FAIL
+    assert "write failed" in check.message
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_probe_handles_failure_inspecting_directory_type(tmp_path: Path) -> None:
+    with patch.object(Path, "is_dir", side_effect=PermissionError("private-reason")):
+        check = probe_directory_writable(tmp_path)
+    assert check == DoctorCheck(
+        DoctorStatus.FAIL, f"unable to inspect directory path: {tmp_path}: permission denied"
+    )
     assert list(tmp_path.iterdir()) == []

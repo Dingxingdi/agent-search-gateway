@@ -45,6 +45,7 @@ async def test_production_start_serves_instance_config_and_rejects_legacy_wire(
 
     import httpx
 
+    from tests.support.agent_cli import fake_agent_path
     from tests.support.http import recording_response_transport
     from tests.support.instance_config import EXAMPLE_ENV, EXAMPLE_TOML
 
@@ -73,7 +74,8 @@ async def test_production_start_serves_instance_config_and_rejects_legacy_wire(
     spawn.assert_not_called()
 
     paths.config_file.write_text(EXAMPLE_TOML, encoding="utf-8")
-    daemon = ForegroundDaemon(paths, environ=EXAMPLE_ENV)
+    env = {**EXAMPLE_ENV, "PATH": fake_agent_path(tmp_path)}
+    daemon = ForegroundDaemon(paths, environ=env)
     async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
         tasks.create_task(daemon.start())
         await daemon.ready.wait()

@@ -227,9 +227,9 @@ def _config(command: Path, slots: int) -> dict[str, object]:
                 ],
             },
             "antigravity": {
-                "command": str(command),
-                "max_concurrency": 1,
-                "timeout_seconds": 20,
+                "credentials": [
+                    {"command": str(command), "max_concurrency": 1, "timeout_seconds": 20}
+                ],
                 "instances": [
                     {"name": "web", "enabled": True, "interface": "web", "model": "assistant"}
                 ],
@@ -488,7 +488,6 @@ class Scenario:
         assert self.retrievals == ([PAPER] if fetched and not self.with_body else [])
         assert self.events.counts["quota_acquired"] == expected
         assert self.events.counts["quota_released"] == expected
-        del expected["antigravity"]
         assert self.events.counts["rate_gate_acquired"] == expected
 
     def check_result(self, result: str, expected: bytes, *, mcp: bool = False) -> None:
@@ -845,7 +844,7 @@ class InterfaceTraffic:
 async def interface_gateway(
     home: Path, settings: dict[str, Any], traffic: InterfaceTraffic
 ) -> AsyncIterator[Runtime]:
-    settings["providers"]["antigravity"]["command"] = str(traffic.command)
+    settings["providers"]["antigravity"]["credentials"][0]["command"] = str(traffic.command)
     async with _registered_gateway(
         home, settings, dict(builtin_definitions()), traffic.respond, environment=MIGRATION_ENV
     ) as runtime:

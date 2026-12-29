@@ -44,7 +44,10 @@ def test_agent_binding_rejects_unsafe_entries(entry: SearchEntry) -> None:
     (provider,) = declare(
         {
             "providers": {
-                "antigravity": {"instances": [{"interface": "web", "name": "web", "enabled": True}]}
+                "antigravity": {
+                    "credentials": [{}],
+                    "instances": [{"interface": "web", "name": "web", "enabled": True}],
+                }
             }
         }
     )
