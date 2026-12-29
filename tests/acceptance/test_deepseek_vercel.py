@@ -99,7 +99,7 @@ def _options(
 
 
 async def _startup_error(
-    paths: RuntimePaths, options: dict[str, dict[str, object]]
+    paths: RuntimePaths, options: dict[str, dict[str, object]], *, include_chat_web: bool = False
 ) -> ConfigFailure:
     calls: list[httpx.Request] = []
     with pytest.raises(ConfigFailure) as caught:
@@ -109,6 +109,7 @@ async def _startup_error(
             web=("deepseek",),
             web_options=options,
             environ=_POOL_ENV,
+            include_chat_web=include_chat_web,
         ):
             pytest.fail("Invalid credential reached daemon startup")
 
@@ -205,7 +206,7 @@ async def test_disabled_gateway_needs_no_key_or_member(paths: RuntimePaths, suff
     calls: list[httpx.Request] = []
     if suffix:
         failure = await _startup_error(
-            paths, _options(web=False, fetch=False, credentials=[member])
+            paths, _options(web=False, fetch=False, credentials=[member]), include_chat_web=True
         )
         assert "credentials[0] has incompatible settings" in failure.message
         return
@@ -214,8 +215,9 @@ async def test_disabled_gateway_needs_no_key_or_member(paths: RuntimePaths, suff
         _no_network(calls),
         web=("deepseek",),
         web_options=_options(web=False, fetch=False, credentials=[member]),
+        include_chat_web=True,
     ) as runtime:
-        assert not runtime.bindings.search_view
+        assert [key.provider for key in runtime.bindings.search_view] == ["chat"]
         assert not runtime.bindings.fetch_view
         search = await send_request(paths.socket_file, SearchRequest(keywords=("example",)))
         fetch = await send_request(paths.socket_file, URLFetchRequest(_TARGET))
@@ -727,9 +729,9 @@ async def test_template_requires_only_the_enabled_member_key(
     options = {"deepseek": table}
     calls: list[httpx.Request] = []
     async with _gateway(
-        paths, _no_network(calls), web=("deepseek",), web_options=options
+        paths, _no_network(calls), web=("deepseek",), web_options=options, include_chat_web=True
     ) as runtime:
-        assert not runtime.bindings.search_view
+        assert [key.provider for key in runtime.bindings.search_view] == ["chat"]
         assert not runtime.bindings.fetch_view
     assert not calls
 

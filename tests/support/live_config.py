@@ -26,6 +26,7 @@ from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime.resources import _create_adapter, native_adapter_key
+from tests.support.instance_config import unused_web
 from tests.support.native_config import resolve_with_postprocessor
 
 TEMPLATE = Path(__file__).resolve().parents[2] / "config.example.toml"
@@ -109,6 +110,10 @@ def mixed_config(env: Mapping[str, str], group: MixedGroup) -> ResolvedConfig:
         selected[ref] = key
 
     provider["instances"] = [provider["instances"][row.order] for row in pair]
+    public_name = "unused-web"
+    while public_name in names:
+        public_name += "-"
+    provider["instances"].append(unused_web(public_name))
     refs = [{"provider": gateway.name, "instance": row.key.instance} for row in pair]
     template = _example(TEMPLATE)
     return resolve_config(

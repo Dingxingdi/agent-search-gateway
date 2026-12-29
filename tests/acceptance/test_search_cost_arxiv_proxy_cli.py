@@ -29,6 +29,7 @@ from tests.acceptance.test_gateway_workflows import (
     _running_daemon,
     _successful_path,
 )
+from tests.support.instance_config import unused_web
 
 _TARGET = "https://article.test/page"
 _SEARCH = "https://firecrawl.test/v2/search"
@@ -107,6 +108,7 @@ async def _gateway(
     overrides: Mapping[str, object] | None = None,
     fetch_order: list[str] | None = None,
     environ: dict[str, str] | None = None,
+    include_chat_web: bool = False,
 ) -> AsyncIterator[Runtime]:
     additional = (overrides or {}).get(
         "providers",
@@ -121,6 +123,8 @@ async def _gateway(
     if "fetch_llm" not in (overrides or {}):
         chat = dict(additional["chat"])
         chat["instances"] = [*chat.get("instances", []), *processing_instances()]
+        if include_chat_web:
+            chat["instances"].append(unused_web())
         additional = {**additional, "chat": chat}
     raw: dict[str, object] = {
         "providers": {

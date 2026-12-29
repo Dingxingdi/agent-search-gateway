@@ -57,6 +57,7 @@ from tests.support.http import (
     provider_response,
     recording_response_transport,
 )
+from tests.support.instance_config import connect
 from tests.support.logging import structured_test_logger
 from tests.support.native_config import resolve_with_postprocessor
 from tests.support.provider_option_cases import CASES, OperationCase, operation_keys
@@ -115,7 +116,7 @@ def test_youcom_validate_declared_options_and_free_transport_controls(operation:
     }
     table: dict[str, object] = {"instances": [row]}
     raw = {"providers": {"youcom": table}}
-    [disabled, _] = resolve_with_postprocessor(raw, {}).providers
+    (disabled,) = connect(raw, {})
     assert disabled.credentials == ()
     assert disabled.transport_kinds == ()
     assert not disabled.active and not disabled.instances[0].enabled
@@ -137,7 +138,7 @@ def test_youcom_validate_declared_options_and_free_transport_controls(operation:
         fields = {key: _REFLECTION}
         row["extra_body"] = fields
         with pytest.raises(ConfigFailure, match=r"youcom\.instances\[0\]\.extra_body") as config:
-            resolve_with_postprocessor(raw, {})
+            connect(raw, {})
         with pytest.raises(provider_options.OptionError) as request:
             provider_options.prepare_options(policy, {}, fields)
         assert _REFLECTION not in str(config.value) + str(request.value)

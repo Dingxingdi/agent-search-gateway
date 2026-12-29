@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from ..contracts.instances import InstanceKey, ProviderDefinition
 from ..credentials.retry import RetryPolicy
 from .connections import ResolvedProvider, validate_connections
-from .declarations import validate_declarations
+from .declarations import validate_declarations, validate_public_capability
 from .diagnostics import ConfigIssue, Validation
 from .loader import ResolvedInputLimits, validate_globals
 from .migration import check_roots
@@ -64,6 +64,7 @@ def _validate(
     check_roots(data, validation)
     retry, limits = validate_globals(data, validation)
     facts = validate_declarations(data, catalog, validation)
+    validate_public_capability(facts, validation)
     order = validate_fetch_order(data, facts, catalog, validation)
     pools = validate_processing_pools(data, facts, validation)
     if not facts.providers_readable:

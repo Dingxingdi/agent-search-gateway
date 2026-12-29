@@ -85,6 +85,8 @@ async def run_probe(
     bindings = await build_bindings(config, http_client_factory=client)
     try:
         for row in gateway.instances:
+            if row.interface != "processing":
+                continue
             attempts.clear()
             parsed = False
             try:

@@ -30,7 +30,7 @@ from agent_search_gateway.providers.native.arxiv.query import ArxivProvider
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
-from tests.support.instance_config import native
+from tests.support.instance_config import connect, native
 from tests.support.native_config import resolve_with_postprocessor
 from tests.support.response_decoding import wire_decode_counts
 
@@ -131,10 +131,10 @@ def test_disabled_supported_operation_validates_without_credentials() -> None:
             }
         ]
     }
-    group = resolve_with_postprocessor({"providers": {"tavily": config}}, {})
-    assert [i.enabled for i in group.providers[0].instances] == [False]
-    assert not group.providers[0].active
-    assert group.providers[0].credentials == ()
+    group = connect({"providers": {"tavily": config}}, {})
+    assert [i.enabled for i in group[0].instances] == [False]
+    assert not group[0].active
+    assert group[0].credentials == ()
 
 
 @pytest.mark.parametrize(
@@ -275,8 +275,8 @@ def test_native_instance_only_identifies_known_misplaced_fields(key: str, suffix
 
 def test_no_policy_and_unregistered_disabled_providers() -> None:
     registry = {"custom": _custom_web(None)}
-    group = resolve_with_postprocessor({"providers": {"custom": {}}}, {}, catalog=registry)
-    assert not group.providers[0].instances
+    group = connect({"providers": {"custom": {}}}, {}, catalog=registry)
+    assert not group[0].instances
     with pytest.raises(ConfigFailure, match=r"custom.instances\[0\].extra_body"):
         resolve_with_postprocessor(
             {
@@ -343,7 +343,7 @@ def test_enabled_academic_search_requires_configured_default(extra: dict[str, ob
             }
         }
     }
-    assert not resolve_with_postprocessor(disabled, {}, catalog=registry).providers[0].active
+    assert not connect(disabled, {}, catalog=registry)[0].active
     active = {
         "instances": [
             {
@@ -778,7 +778,7 @@ def test_academic_and_oa_defaults_respect_endpoint_queries() -> None:
         "credentials": [{**endpoint, "contact_email_env": "CONTACT"}],
     }
     with pytest.raises(ConfigFailure, match=r"providers.unpaywall.instances\[0\].extra_body"):
-        resolve_with_postprocessor(
+        connect(
             {"providers": {"unpaywall": resolver}},
             {"CONTACT": "someone@example.test"},
         )

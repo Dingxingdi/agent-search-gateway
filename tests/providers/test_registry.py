@@ -1019,7 +1019,9 @@ async def test_explicit_native_matrix_matches_independent_binding_cases(
     path = tmp_path / "config.toml"
     path.write_text(_native_toml(name, keys), encoding="utf-8")
     env = {"KEY": "PRIVATE_AUTH", "CONTACT": "contact@example.test"}
-    config = resolve_with_postprocessor(load_toml(path), env, catalog=catalog)
+    config = resolve_with_postprocessor(
+        load_toml(path), env, catalog=catalog, include_web=name == "unpaywall"
+    )
     requests: list[httpx.Request] = []
     rpc = AlphaXivRecorder()
 
@@ -1050,3 +1052,4 @@ async def test_explicit_native_matrix_matches_independent_binding_cases(
                 assert call.name == key[1] and call.arguments == case.baseline
             else:
                 assert_request(request, case, case.baseline)
+        assert len(requests) == len(keys)

@@ -9,6 +9,7 @@ import pytest
 
 from agent_search_gateway.config.declarations import ProviderDeclaration, parse_declarations
 from agent_search_gateway.config.loader import load_toml
+from agent_search_gateway.config.references import resolve_fetch_order
 from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
 from agent_search_gateway.contracts.execution import AgentInvocation, LLMInvocation
 from agent_search_gateway.contracts.instances import InstanceKey
@@ -20,6 +21,7 @@ from tests.support.instance_config import (
     PUBLIC_POOL_TOML,
     connect,
     declare,
+    unused_web,
 )
 
 
@@ -769,7 +771,7 @@ def test_valyu_defaults_are_owned_by_each_enabled_interface() -> None:
     ],
 )
 def test_omitted_or_disabled_interface_is_inactive(table: dict[str, object]) -> None:
-    provider = _resolve(_with_common_pool("linkup", table)).providers[0]
+    (provider,) = declare({"providers": {"linkup": table}})
     assert not provider.active
     assert not any(item.enabled for item in provider.instances)
 
@@ -949,7 +951,7 @@ def test_invalid_declaration_identifies_field_without_value(
     table: dict[str, object], field: str
 ) -> None:
     with pytest.raises(ConfigFailure) as failure:
-        _resolve(_with_common_pool("valyu", table))
+        connect({"providers": {"valyu": table}}, {})
     assert failure.value.code == ErrorCode.CONFIG_ERROR
     assert f"providers.valyu.{field}" in failure.value.message
     assert "PRIVATE" not in failure.value.message
@@ -1012,7 +1014,7 @@ def test_required_defaults_apply_only_when_enabled(
 )
 def test_invalid_fetch_preference_points_to_item(order: object, path: str) -> None:
     with pytest.raises(ConfigFailure) as failure:
-        _resolve({"fetch": {"order": order}})
+        resolve_fetch_order({"fetch": {"order": order}}, (), builtin_definitions())
     assert path in failure.value.message
     assert "PRIVATE" not in failure.value.message
 
@@ -1311,6 +1313,12 @@ def test_stage_only_llm_loads_without_becoming_a_search_or_fetch_target() -> Non
         interface = "processing"
         enabled = true
         model = "base"
+        [[providers.common.instances]]
+        name = "web"
+        protocol = "openai"
+        endpoint = "responses"
+        interface = "web"
+        model = "base"
         [fetch_llm]
         providers = [{provider = "common", instance = "processing"}]
         [fetch_llm.judge]
@@ -1322,6 +1330,7 @@ def test_stage_only_llm_loads_without_becoming_a_search_or_fetch_target() -> Non
     assert [i.interface for p in result.providers for i in p.instances if i.enabled] == [
         "processing",
         "processing",
+        "web",
     ]
     assert not result.fetch_order
     assert result.fetch_llm.judge.provider_strategy == "fill_first"
@@ -1682,7 +1691,7 @@ def test_disabled_anthropic_interface_may_omit_required_values() -> None:
             }
         ]
     )
-    provider = _resolve(_with_common_pool("local", table)).providers[0]
+    (provider,) = declare({"providers": {"local": table}})
     assert not provider.active
     assert not any(item.enabled for item in provider.instances)
 
@@ -1759,8 +1768,8 @@ def test_processing_instance_preserves_nested_custom_fields() -> None:
         "extra_body": body,
     }
     table = _llm(instances=[row])
-    result = _resolve_with_processor("primary", table)
-    assert result.providers[1].instances[0].invocation == LLMInvocation("primary", "same", body)
+    (provider,) = declare({"providers": {"primary": table}})
+    assert provider.instances[0].invocation == LLMInvocation("primary", "same", body)
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -1789,7 +1798,7 @@ def test_instance_rejects_url_invalid_for_httpx(name: str, enabled: bool, host: 
     )
     table["credentials"] = [{"api_url": f"https://{host}/PRIVATE", "api_key_env": "KEY_C"}]
     with pytest.raises(ConfigFailure) as failure:
-        _resolve_with_processor(name, table)
+        connect({"providers": {name: table}}, {"KEY_C": "test"})
     assert f"providers.{name}.credentials[0].api_url" in failure.value.message
     assert host not in failure.value.message and "PRIVATE" not in failure.value.message
     assert failure.value.__context__ is None
@@ -1857,7 +1866,7 @@ def test_invalid_second_credential_fails_before_any_client_is_created(
     assert "providers.tinyfish.credentials[1].fetch_api_url" in failure.value.message
     assert "private.test" not in failure.value.message
     table.pop("instances")
-    assert not _resolve(data, _OnlyCommonKey()).providers[0].active
+    assert not connect(data, _OnlyCommonKey())[0].active
     http.assert_not_called()
     process.assert_not_called()
 
@@ -1933,7 +1942,7 @@ def test_disabled_member_still_checks_explicit_fields(
     name: str, member: dict[str, object], field: str
 ) -> None:
     with pytest.raises(ConfigFailure) as failure:
-        _resolve(_with_common_pool(name, {"credentials": [member]}), _OnlyCommonKey())
+        connect({"providers": {name: {"credentials": [member]}}}, _OnlyCommonKey())
     assert f"providers.{name}.credentials[0].{field}" in failure.value.message
     assert failure.value.__context__ is None
     assert "PRIVATE" not in failure.value.message
@@ -1997,7 +2006,7 @@ def test_active_members_require_valid_authentication_and_transport(
         entry["extra_body"] = {"difficulty": 3}
     table = {"instances": [entry], "credentials": [member]}
     with pytest.raises(ConfigFailure) as failure:
-        _resolve(_with_common_pool(name, table))
+        connect({"providers": {name: table}}, {"KEY_C": "synthetic"})
     assert f"providers.{name}.credentials[0]" in failure.value.message
     assert field in failure.value.message
     assert failure.value.__context__ is None
@@ -2027,6 +2036,9 @@ def test_stage_only_llm_checks_every_connection(member: dict[str, object], field
     )
     table["credentials"] = [member]
     data = _with_common_pool("reviewer", table)
+    providers = data["providers"]
+    assert isinstance(providers, dict)
+    providers["common"]["instances"].append(unused_web())
     data["fetch_llm"] = {"providers": [{"provider": "reviewer", "instance": "processing"}]}
     with pytest.raises(ConfigFailure) as failure:
         _resolve(data)
@@ -2115,14 +2127,14 @@ def test_unpaywall_checks_defaults_with_each_resolved_contact() -> None:
         ],
         "credentials": [{"contact_email_env": "FIRST"}, {"contact_email_env": "SECOND"}],
     }
-    data = _with_common_pool("unpaywall", table)
+    data = {"providers": {"unpaywall": table}}
     env = {"KEY_C": "synthetic", "FIRST": "one@example.test", "SECOND": "two@example.test"}
-    first, second = _resolve(data, env).providers[0].credentials
+    first, second = connect(data, env)[0].credentials
     assert first.contact_email is not None and first.contact_email.reveal() == env["FIRST"]
     assert second.contact_email is not None and second.contact_email.reveal() == env["SECOND"]
     env["SECOND"] = "PRIVATE" * 10_000
     with pytest.raises(ConfigFailure) as failure:
-        _resolve(data, env)
+        connect(data, env)
     assert "providers.unpaywall.instances[0].extra_body" in failure.value.message
     assert "credentials[1]" in failure.value.message
     assert "PRIVATE" not in failure.value.message
@@ -2130,8 +2142,8 @@ def test_unpaywall_checks_defaults_with_each_resolved_contact() -> None:
 
 
 def test_disabled_youcom_does_not_require_a_transport() -> None:
-    data = _with_common_pool("youcom", {"credentials": [{}]})
-    provider = _resolve(data, _OnlyCommonKey()).providers[0]
+    data: dict[str, object] = {"providers": {"youcom": {"credentials": [{}]}}}
+    (provider,) = connect(data, _OnlyCommonKey())
     assert not provider.active and not provider.credentials
 
 

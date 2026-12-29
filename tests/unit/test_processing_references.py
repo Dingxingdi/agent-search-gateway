@@ -161,6 +161,7 @@ def test_explicit_stage_pools_need_coverage_without_public_refs(stage: str) -> N
 def test_two_processing_instances_of_one_model_are_distinct_references() -> None:
     result = resolve(
         PROCESSOR_TOML
+        + WEB_ONLY_TOML
         + """
         [[providers.local.instances]]
         protocol = "openai"
@@ -176,7 +177,7 @@ def test_two_processing_instances_of_one_model_are_distinct_references() -> None
         providers = [{provider = "local", instance = "A"}]
     """
     )
-    (provider,) = result.providers
+    provider, _ = result.providers
     assert provider.active
     assert all(item.interface not in PUBLIC_INTERFACES for item in provider.instances)
     assert result.fetch_llm.public_pool.keys == (InstanceKey("local", "B"), A)
@@ -187,7 +188,7 @@ def test_two_processing_instances_of_one_model_are_distinct_references() -> None
 @pytest.mark.parametrize("public", [False, True])
 @pytest.mark.parametrize("dedicated", [False, True])
 def test_every_stage_needs_effective_candidates(stage: str, public: bool, dedicated: bool) -> None:
-    source = PROCESSOR_TOML + (PUBLIC_POOL_TOML if public else "")
+    source = PROCESSOR_TOML + WEB_ONLY_TOML + (PUBLIC_POOL_TOML if public else "")
     for name in STAGES:
         if name != stage or dedicated:
             source += f"""
@@ -210,7 +211,7 @@ def test_every_stage_needs_effective_candidates(stage: str, public: bool, dedica
 
 @pytest.mark.parametrize("path", ["fetch_llm", *(f"fetch_llm.{s}" for s in STAGES)])
 def test_same_key_cannot_appear_twice_in_one_pool(path: str) -> None:
-    source = PROCESSOR_TOML + (PUBLIC_POOL_TOML if path != "fetch_llm" else "")
+    source = PROCESSOR_TOML + WEB_ONLY_TOML + (PUBLIC_POOL_TOML if path != "fetch_llm" else "")
     with pytest.raises(ConfigFailure) as failure:
         resolve(
             source
@@ -292,7 +293,7 @@ def test_bad_stage_references_never_fall_back_to_public(entry: str) -> None:
 )
 def test_invalid_pool_settings(setting: str, path: str) -> None:
     with pytest.raises(ConfigFailure) as failure:
-        resolve(PROCESSOR_TOML + PUBLIC_POOL_TOML + setting)
+        resolve(PROCESSOR_TOML + WEB_ONLY_TOML + PUBLIC_POOL_TOML + setting)
     assert path in failure.value.message
     assert "PRIVATE" not in failure.value.message
 
@@ -319,7 +320,97 @@ def test_two_enabled_resolvers_in_one_provider_fail_before_credentials() -> None
     assert "providers.unpaywall.instances[1]" in failure.value.message
 
 
-def test_internal_only_configuration_preserves_settings_and_declaration_order() -> None:
+def test_internal_roles_alone_are_not_a_startable_gateway() -> None:
+    with pytest.raises(ConfigFailure, match="at least one enabled.*web.*academic.*fetch"):
+        resolve_config(tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML), builtin_definitions(), ENV)
+
+
+RESOLVER_TOML = """
+    [providers.unpaywall]
+    credentials = [{contact_email_env = "CONTACT"}]
+    instances = [{name = "doi", interface = "resolve", endpoint = "doi"}]
+"""
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "[providers]",
+        RESOLVER_TOML,
+        PROCESSOR_TOML + PUBLIC_POOL_TOML + RESOLVER_TOML,
+        WEB_ONLY_TOML.replace('name="search"', 'name="search", enabled=false'),
+    ],
+    ids=["empty", "resolve", "processing-and-resolve", "disabled"],
+)
+def test_public_capability_is_required_independently_of_pool_coverage(source: str) -> None:
+    data = tomllib.loads(source)
+    result = collect_config(data, builtin_definitions(), ENV)
+    assert result.config is None
+    expected = ["providers"]
+    if "fetch_llm" not in data:
+        expected.extend(f"fetch_llm.{stage}" for stage in STAGES)
+    assert [issue.path for issue in result.issues] == expected
+    with pytest.raises(ConfigFailure) as failure:
+        resolve(source)
+    assert failure.value.message == result.issues[0].message
+    assert "at least one enabled" in failure.value.message
+
+
+@pytest.mark.parametrize(
+    ("source", "path"),
+    [
+        ("providers = false", "providers"),
+        ("providers.tavily = false", "providers.tavily"),
+        ("[providers.tavily]\ninstances = false", "providers.tavily.instances"),
+        ("[providers.tavily]\ninstances = [1]", "providers.tavily.instances[0]"),
+        (
+            WEB_ONLY_TOML.replace('interface="web"', 'interface="bad"'),
+            "providers.tavily.instances[0].interface",
+        ),
+        (
+            WEB_ONLY_TOML.replace('name="search"', 'name="search", enabled=1'),
+            "providers.tavily.instances[0].enabled",
+        ),
+        (
+            WEB_ONLY_TOML.replace('endpoint="search"', 'endpoint="bad"'),
+            "providers.tavily.instances[0].endpoint",
+        ),
+    ],
+    ids=["providers", "provider", "instances", "row", "interface", "enabled", "endpoint"],
+)
+def test_unresolved_public_capability_keeps_only_the_declaration_error(
+    source: str, path: str
+) -> None:
+    data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
+    if path == "providers":
+        data.update(tomllib.loads(source))
+    else:
+        data["providers"].update(tomllib.loads(source)["providers"])
+    result = collect_config(data, builtin_definitions(), ENV)
+    assert result.config is None
+    assert [issue.path for issue in result.issues] == [path]
+
+
+@pytest.mark.parametrize("interface", ["web", "academic", "fetch"])
+def test_one_enabled_public_interface_is_sufficient(interface: str) -> None:
+    result = resolve(
+        PROCESSOR_TOML
+        + PUBLIC_POOL_TOML
+        + f"""
+        [[providers.local.instances]]
+        name = "public"
+        interface = "{interface}"
+        model = "same"
+        protocol = "openai"
+        endpoint = "responses"
+        """
+    )
+    (provider,) = result.providers
+    assert provider.instances[1].interface == interface
+    assert result.fetch_llm.public_pool.keys == (A,)
+
+
+def test_public_configuration_preserves_settings_and_declaration_order() -> None:
     config = resolve(
         PROCESSOR_TOML
         + PUBLIC_POOL_TOML
@@ -336,8 +427,10 @@ def test_internal_only_configuration_preserves_settings_and_declaration_order() 
         [input_limits]
         agent_prompt_bytes = 300
     """
+        + WEB_ONLY_TOML
     )
-    llm, resolver = config.providers
+    llm, resolver, web = config.providers
+    assert web.name == "tavily" and web.active
     assert llm.name == "local" and llm.active
     assert resolver.name == "unpaywall" and resolver.active
     assert config.fetch_order == ()
@@ -435,7 +528,19 @@ def test_removed_shapes_have_safe_corrections_without_rewriting_files(
     tmp_path: Path, old: str, fixed: str, path: str, hint: str
 ) -> None:
     config = tmp_path / "config.toml"
-    original = (PROCESSOR_TOML + PUBLIC_POOL_TOML + old).encode()
+    base = (
+        PROCESSOR_TOML
+        + PUBLIC_POOL_TOML
+        + """
+        [[providers.local.instances]]
+        name = "public"
+        interface = "web"
+        protocol = "openai"
+        endpoint = "responses"
+        model = "same"
+    """
+    )
+    original = (base + old).encode()
     config.write_bytes(original)
     with pytest.raises(ConfigFailure) as failure:
         resolve_config(load_toml(config), builtin_definitions(), ENV)
@@ -444,7 +549,7 @@ def test_removed_shapes_have_safe_corrections_without_rewriting_files(
     assert hint in failure.value.message
     assert "PRIVATE" not in failure.value.message
     assert config.read_bytes() == original
-    resolve(PROCESSOR_TOML + PUBLIC_POOL_TOML + fixed)
+    resolve(base + fixed)
 
 
 @pytest.mark.parametrize(
@@ -461,7 +566,7 @@ def test_removed_shapes_have_safe_corrections_without_rewriting_files(
 )
 def test_legacy_public_pool_fields_point_to_processing_instances(setting: str, path: str) -> None:
     with pytest.raises(ConfigFailure) as failure:
-        resolve(PROCESSOR_TOML + "[fetch_llm]\n" + setting)
+        resolve(PROCESSOR_TOML + WEB_ONLY_TOML + "[fetch_llm]\n" + setting)
     assert path in failure.value.message
     assert "processing" in failure.value.message
     assert "PRIVATE" not in failure.value.message

@@ -81,6 +81,7 @@ from tests.support.instance_config import (
     PUBLIC_POOL_TOML,
     runtime_config,
     runtime_environment,
+    unused_web,
 )
 from tests.support.instance_gateway import CountingAsyncClient, example_runtime
 from tests.support.logging import structured_test_logger
@@ -229,11 +230,12 @@ async def test_runtime_selects_one_search_and_processes_ordered_fetch_fallbacks(
         ("gemini", "interactions", "/v1beta/interactions"),
     ],
 )
-async def test_processing_only_binds_protocol_without_probing(
+async def test_processing_binds_protocol_without_probing(
     protocol: str, endpoint: str, path: str
 ) -> None:
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     local = data["providers"]["local"]
+    local["instances"].append(unused_web())
     local["instances"][0].update(protocol=protocol, endpoint=endpoint)
     if protocol == "anthropic":
         local["instances"][0]["extra_body"] = {"max_tokens": 64}
@@ -248,8 +250,10 @@ async def test_processing_only_binds_protocol_without_probing(
         await build_bindings(config, http_client_factory=partial(CountingAsyncClient, respond))
     ) as views:
         key = InstanceKey("local", "A")
-        assert tuple(views.directory) == (key,)
-        assert not views.search_view and not views.fetch_view and not requests
+        public = InstanceKey("local", "unused-web")
+        assert tuple(views.directory) == (key, public)
+        assert tuple(views.search_view) == (public,)
+        assert not views.fetch_view and not requests
         bound = views.directory[key]
         assert (bound.resolved.protocol, bound.resolved.endpoint) == (protocol, endpoint)
         assert isinstance(bound.target, PooledLLMClient)
@@ -1836,7 +1840,10 @@ async def test_runtime_rejects_unknown_resolved_llm_pair(tmp_path: Path) -> None
         ],
     }
     raw = {
-        "providers": {"ready": alias, "unknown": alias},
+        "providers": {
+            "ready": {**alias, "instances": [*alias["instances"], unused_web()]},
+            "unknown": alias,
+        },
         "fetch_llm": {
             "providers": [
                 {"provider": name, "instance": "processing"} for name in ("ready", "unknown")
@@ -1851,7 +1858,7 @@ async def test_runtime_rejects_unknown_resolved_llm_pair(tmp_path: Path) -> None
     clients: list[CountingAsyncClient] = []
 
     def factory(**kwargs: object) -> httpx.AsyncClient:
-        client = CountingAsyncClient()
+        client = CountingAsyncClient(lambda _: pytest.fail("unexpected upstream request"))
         clients.append(client)
         return client
 
@@ -2573,27 +2580,30 @@ async def test_runtime_public_interfaces(tmp_path: Path, visible: bool) -> None:
                 {"provider": "MyModel", "instance": "processing"},
             ]
         }
+    else:
+        providers["primary"]["instances"].append(unused_web())
     config = resolve_config(
         raw, builtin_definitions(), {**runtime_environment(), "OA_CONTACT": "tester@example.test"}
     )
     runtime = await Runtime.build(
         config,
         RuntimePaths.from_home(tmp_path),
-        http_client_factory=lambda **_: CountingAsyncClient(),
+        http_client_factory=lambda **_: CountingAsyncClient(
+            lambda _: pytest.fail("unexpected upstream request")
+        ),
     )
     try:
         expected = (("alphaxiv", ("fetch",)), ("MyModel", ("web", "academic", "fetch")))
         assert tuple(
             (provider.name, tuple(item.interface for item in provider.instances))
             for provider in runtime.public_providers
-        ) == (expected if visible else ())
+        ) == (expected if visible else (("primary", ("web",)),))
         resolver = runtime.bindings.directory[InstanceKey("unpaywall", "doi")].target
         assert runtime.search_orchestrator._paper_resolver is runtime.bindings.resolver is resolver
         assert "MyModel" not in repr(runtime)
-        if runtime.public_providers:
-            with pytest.raises(AttributeError):
-                item = runtime.public_providers[0].instances[0]
-                item.interface = "web"  # type: ignore[misc]
+        with pytest.raises(AttributeError):
+            item = runtime.public_providers[0].instances[0]
+            item.interface = "web"  # type: ignore[misc]
         with pytest.raises(AttributeError):
             runtime.public_providers = ()  # type: ignore[misc]
     finally:

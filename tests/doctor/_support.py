@@ -24,6 +24,13 @@ def write_instance_config(path: Path) -> None:
         enabled = true
         model = "test-model"
 
+        [[providers.primary.instances]]
+        name = "doctor-web"
+        protocol = "openai"
+        endpoint = "chat_completions"
+        interface = "web"
+        model = "web-model"
+
         [[fetch_llm.providers]]
         provider = "primary"
         instance = "processing"

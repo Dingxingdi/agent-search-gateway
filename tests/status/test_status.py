@@ -25,7 +25,7 @@ from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime.bindings import build_bindings
 from agent_search_gateway.runtime.inventory import public_inventory
 from tests.support.http import recording_response_transport
-from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
+from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML, unused_web
 
 _NOTE = (
     "Read-only snapshot. Restart after configuration changes. "
@@ -483,9 +483,9 @@ async def test_inventory_exposes_public_instances_in_declaration_order() -> None
     assert json.loads(encode_inventory(snapshot)) == {"running": True, "providers": expected}
 
 
-@pytest.mark.parametrize("only_internal", [True, False])
+@pytest.mark.parametrize("shared_pool", [True, False])
 async def test_inventory_excludes_internal_providers_and_keeps_explicit_models(
-    only_internal: bool,
+    shared_pool: bool,
 ) -> None:
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     providers = data["providers"]
@@ -494,8 +494,22 @@ async def test_inventory_excludes_internal_providers_and_keeps_explicit_models(
         "instances": [{"name": "doi", "interface": "resolve", "endpoint": "doi", "enabled": True}],
     }
     catalog = dict(builtin_definitions())
-    expected = {}
-    if not only_internal:
+    if shared_pool:
+        providers["local"]["instances"].append(unused_web())
+        expected = {
+            "local": {
+                "type": "llm",
+                "instances": {
+                    "unused-web": {
+                        "interface": "web",
+                        "protocol": "openai",
+                        "endpoint": "responses",
+                        "model": "unused",
+                    }
+                },
+            }
+        }
+    else:
         catalog["other"] = replace(catalog["jina"], name="other")
         providers["other"] = {
             "credentials": [{"api_url": "https://reader.test"}],
@@ -518,7 +532,7 @@ async def test_inventory_excludes_internal_providers_and_keeps_explicit_models(
         }
 
     config = resolve_config(data, catalog, {"CONTACT": "a@test.org", "POST_KEY": "synthetic"})
-    snapshot = await _snapshot(config, enabled=2 if only_internal else 4)
+    snapshot = await _snapshot(config, enabled=3 if shared_pool else 4)
     encoded = encode_inventory(snapshot)
     assert json.loads(encoded) == {"running": True, "providers": expected}
     assert parse_inventory(encoded) == snapshot

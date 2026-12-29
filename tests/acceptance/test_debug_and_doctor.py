@@ -551,6 +551,7 @@ async def test_doctor_and_status_are_independent_of_gateway_socket_state(
         assert doctor_stdout.getvalue().splitlines() == [
             "[ok] configuration valid",
             "[info] providers.primary.instances[0]: interface=processing",
+            "[info] providers.primary.instances[1]: interface=web",
             "[info] providers.primary: credential_strategy=round_robin",
             "[ok] providers.primary.credentials[0]: configuration valid",
             "[info] providers.primary.credentials[0]: max_concurrency=unlimited, "

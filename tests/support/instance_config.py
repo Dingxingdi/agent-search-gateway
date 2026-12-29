@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from agent_search_gateway.config.connections import ResolvedProvider, bind_connections
 from agent_search_gateway.config.declarations import ProviderDeclaration, parse_declarations
 from agent_search_gateway.config.references import resolve_fetch_order
-from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.instances import InstanceKey, ProviderDefinition
 from agent_search_gateway.providers.native.registry import builtin_definitions
 
 PROCESSOR_TOML = """
@@ -25,6 +25,18 @@ PUBLIC_POOL_TOML = """
     [fetch_llm]
     providers = [{provider = "local", instance = "A"}]
 """
+
+
+def unused_web(name: str = "unused-web") -> dict[str, object]:
+    """Supply a public row on an existing LLM pool for internal-only probes."""
+    return {
+        "name": name,
+        "interface": "web",
+        "protocol": "openai",
+        "endpoint": "responses",
+        "model": "unused",
+    }
+
 
 # Architecture §6.1. All addresses and credentials are test-only.
 EXAMPLE_ENV = {
@@ -138,8 +150,14 @@ def native(provider: str, endpoint: str, **row: object) -> ProviderDeclaration:
     return declare({"providers": {provider: {"instances": [{"endpoint": endpoint, **row}]}}})[0]
 
 
-def connect(data: Mapping[str, object], environ: Mapping[str, str]) -> tuple[ResolvedProvider, ...]:
-    catalog = builtin_definitions()
+def connect(
+    data: Mapping[str, object],
+    environ: Mapping[str, str],
+    *,
+    catalog: Mapping[str, ProviderDefinition] | None = None,
+) -> tuple[ResolvedProvider, ...]:
+    if catalog is None:
+        catalog = builtin_definitions()
     return bind_connections(data, parse_declarations(data, catalog), catalog, environ)
 
 

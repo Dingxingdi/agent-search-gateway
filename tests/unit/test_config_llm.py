@@ -466,7 +466,7 @@ def _processor(name: str, model: str, **fields: object) -> dict[str, object]:
     }
 
 
-def _config(*, search: bool = True) -> dict[str, object]:
+def _config(*, search: bool = True, fetch: bool = False) -> dict[str, object]:
     primary = [_processor("common", "fetch-model", extra_body={"scope": {"name": "fetch"}})]
     secondary = [
         _processor("common", "fetch-model", extra_body={"scope": {"name": "fetch"}}),
@@ -495,6 +495,8 @@ def _config(*, search: bool = True) -> dict[str, object]:
                 "extra_body": {"scope": {"name": "global"}},
             }
         )
+    if fetch:
+        primary.append(_processor("reader", "read-model", interface="fetch"))
     aliases: dict[str, dict[str, object]] = {
         "primary": {
             "instances": primary,
@@ -627,7 +629,7 @@ def test_native_pair_resolves_for_referenced_alias(
 @pytest.mark.parametrize("invocation", [True, False])
 @pytest.mark.parametrize("field", ["max_concurrency", "api_key_env", "private-key"])
 def test_fetch_llm_rejects_unknown_fields(stage: str, invocation: bool, field: str) -> None:
-    data = _config(search=False)
+    data = _config(search=False, fetch=True)
     table = data["fetch_llm"]
     assert isinstance(table, dict)
     path = "fetch_llm"
@@ -803,6 +805,7 @@ def test_stage_pools_can_supply_all_four_models_without_public_entries(
     assert isinstance(aliases, dict)
     aliases["primary"]["instances"] = []
     aliases["secondary"]["instances"] = [_processor(stage, stage) for stage in _STAGES]
+    aliases["secondary"]["instances"].append(_processor("reader", "read-model", interface="fetch"))
     data = {
         "providers": aliases,
         "fetch_llm": {
@@ -1100,7 +1103,9 @@ def test_fetch_only_alias_resolves_and_validates_every_credential(stage: str | N
         {"api_url": "https://backup.example.test", "api_key_env": "BACKUP_ENV"}
     )
     aliases["secondary"]["instances"] = [_processor("common", "m")]
-    aliases["primary"]["instances"] = [] if stage is None else [_processor("common", "m")]
+    aliases["primary"]["instances"] = [_processor("reader", "read-model", interface="fetch")]
+    if stage is not None:
+        aliases["primary"]["instances"].append(_processor("common", "m"))
     only = {"providers": [{"provider": "secondary", "instance": "common"}]}
     fetch = (
         only
@@ -1677,8 +1682,9 @@ def test_llm_config_rejects_invalid_referenced_provider(mutate: Mutator, message
 
 
 def test_llm_config_allows_absent_search_tables() -> None:
-    data = _config(search=False)
+    data = _config(search=False, fetch=True)
     resolved = resolve_config(data, {}, _environment())
+    assert resolved.fetch_order == (InstanceKey("primary", "reader"),)
     assert _web_invocations(resolved) == ()
 
 

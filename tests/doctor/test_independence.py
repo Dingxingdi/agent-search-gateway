@@ -82,6 +82,7 @@ async def test_doctor_is_independent_of_gateway_socket_state(
                 DoctorStatus.INFO,
                 "providers.primary.instances[0]: interface=processing",
             ),
+            DoctorCheck(DoctorStatus.INFO, "providers.primary.instances[1]: interface=web"),
             DoctorCheck(
                 DoctorStatus.INFO,
                 "providers.primary: credential_strategy=round_robin",

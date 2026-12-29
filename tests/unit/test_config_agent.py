@@ -348,7 +348,7 @@ def test_search_namespaces_are_independently_optional(
     agent_enabled: bool,
     llm_enabled: bool,
 ) -> None:
-    data = _config(search=llm_enabled)
+    data = _config(search=llm_enabled, fetch=not (llm_enabled or agent_enabled))
     if agent_enabled:
         tables = data["providers"]
         assert isinstance(tables, dict)

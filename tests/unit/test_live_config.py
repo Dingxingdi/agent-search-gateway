@@ -83,7 +83,11 @@ def test_mixed_probe_preserves_one_provider_and_shared_credentials(
     source = path.read_text(encoding="utf-8")
     config = live.mixed_config(env, "openai")
     (provider,) = config.providers
-    assert [row.key.instance for row in provider.instances] == ["answer", "chat"]
+    answer, chat, web = provider.instances
+    assert [row.key.instance for row in (answer, chat)] == ["answer", "chat"]
+    assert config.fetch_llm.public_pool.keys == (answer.key, chat.key)
+    assert answer.interface == chat.interface == "processing"
+    assert web.enabled and web.interface == "web"
     assert provider.name == "gateway" and not provider.use_proxy
     assert provider.credential_strategy == "fill_first"
     assert [member.api_key_env for member in provider.credentials] == ["MEMBER_A", "MEMBER_B"]
@@ -93,8 +97,11 @@ def test_mixed_probe_preserves_one_provider_and_shared_credentials(
     assert provider.credentials[0].rate_policy.windows[0].requests == 7
     cross = live.mixed_config(env, "cross")
     (other,) = cross.providers
-    assert [row.key.instance for row in other.instances] == ["answer", "other"]
-    assert other.instances[-1].defaults == {"max_tokens": 64}
+    answer, messages, web = other.instances
+    assert [row.key.instance for row in (answer, messages)] == ["answer", "other"]
+    assert cross.fetch_llm.public_pool.keys == (answer.key, messages.key)
+    assert messages.defaults == {"max_tokens": 64}
+    assert web.enabled and web.interface == "web"
     assert path.read_text(encoding="utf-8") == source
 
 

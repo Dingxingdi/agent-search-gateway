@@ -14,7 +14,7 @@ from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from tests.support.endpoint_cases import ENDPOINT_CASES
-from tests.support.instance_config import native
+from tests.support.instance_config import connect, fetch_order, native
 from tests.support.native_config import resolve_with_postprocessor
 
 _SEARCH = {
@@ -393,10 +393,7 @@ def test_fetch_order_prioritizes_then_appends_enabled_providers(
 )
 def test_fetch_order_rejects_invalid_entries(order: object) -> None:
     with pytest.raises(ConfigFailure, match="fetch.order"):
-        resolve_with_postprocessor(
-            {"fetch": {"order": order}},
-            {},
-        )
+        fetch_order({"order": order})
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -686,7 +683,7 @@ def test_web_credentials_reject_unregistered_overrides(
     }
     registry = builtin_definitions()
     environment = {"KEY": "synthetic-key"}
-    resolve_with_postprocessor(config, environment, catalog=registry)
+    connect(config, environment, catalog=registry)
 
     member[field] = "private.invalid"
     message = (
@@ -695,7 +692,7 @@ def test_web_credentials_reject_unregistered_overrides(
         else "contains an unknown credential option"
     )
     with pytest.raises(ConfigFailure, match=message) as error:
-        resolve_with_postprocessor(config, environment, catalog=registry)
+        connect(config, environment, catalog=registry)
     assert f"providers.{name}.credentials[0]" in str(error.value)
     assert "private.invalid" not in str(error.value)
 
@@ -741,10 +738,10 @@ def test_dual_endpoint_credentials_keep_member_options(
         ],
     }
     environment = {"FIRST": "one", "SECOND": "two"} if search or fetch else {}
-    [provider, _] = resolve_with_postprocessor(
+    (provider,) = connect(
         {"providers": {name: table}},
         environment,
-    ).providers
+    )
     assert [(i.interface, i.enabled) for i in provider.instances] == [
         ("web", search),
         ("fetch", fetch),
@@ -868,7 +865,7 @@ def test_apify_rejects_unknown_options_and_invalid_limits(
         **extra,
     }
     with pytest.raises(ConfigFailure, match=reason):
-        resolve_with_postprocessor(
+        connect(
             {"providers": {"apify": table}},
             {},
         )
@@ -1351,12 +1348,11 @@ def test_disabled_service_key_search_provider_skips_credentials(
         credential["api_key_env"] = api_key_env
     provider_data["credentials"] = [credential]
 
-    resolved = resolve_with_postprocessor(
+    (provider,) = connect(
         {"providers": {provider_name: provider_data}},
         UnreadableEnvironment(),
     )
 
-    [provider, _] = resolved.providers
     assert provider.name == provider_name
     assert any(i.interface == "web" and i.enabled for i in provider.instances) is False
     assert any(i.interface == "fetch" and i.enabled for i in provider.instances) is False
@@ -1383,10 +1379,10 @@ def test_baiduqianfan_example_key_is_required_only_for_enabled_search(enabled: b
         }
     }
     environment = {key_env: "example-service-key"} if enabled else {}
-    [provider, _] = resolve_with_postprocessor(
+    (provider,) = connect(
         config,
         environment,
-    ).providers
+    )
 
     assert any(i.interface == "web" and i.enabled for i in provider.instances) is enabled
     assert any(i.interface == "fetch" and i.enabled for i in provider.instances) is False
@@ -1425,15 +1421,14 @@ def test_disabled_parallel_requires_no_credential_and_preserves_allowed_options(
         }
     }
 
-    resolved = resolve_with_postprocessor(data, {})
+    (parallel,) = connect(data, {})
 
-    [parallel, _] = resolved.providers
     assert parallel.name == "parallel"
     assert parallel.credentials == ()
     assert not any(i.enabled for i in parallel.instances) and not parallel.active
     web["enabled"] = fetch["enabled"] = True
     member["api_key_env"] = "KEY"
-    active, _ = resolve_with_postprocessor(data, {"KEY": "fixture"}).providers
+    (active,) = connect(data, {"KEY": "fixture"})
     assert active.instances[0].defaults == {"mode": "fast"}
     assert active.instances[1].defaults == {
         "advanced_settings": {"fetch_policy": {"max_age_seconds": 600}}
@@ -1607,7 +1602,7 @@ def test_disabled_new_provider_validates_explicit_options(field: str) -> None:
     else:
         table[field] = " "
     with pytest.raises(ConfigFailure, match=field):
-        resolve_with_postprocessor({"providers": {"brightdata": table}}, {})
+        connect({"providers": {"brightdata": table}}, {})
 
 
 _NEW_KEYED_PROVIDERS = (
@@ -1631,7 +1626,7 @@ def test_new_provider_rejects_invalid_concurrency_override(
     value: object,
 ) -> None:
     with pytest.raises(ConfigFailure, match="positive integer"):
-        resolve_with_postprocessor(
+        connect(
             {"providers": {provider_name: {"credentials": [{"max_concurrency": value}]}}},
             {},
         )
@@ -1730,10 +1725,10 @@ def test_disabled_open_websearch_validates_engines_without_resolving_credentials
         "credentials": [{"api_url": "https://local.test"}],
     }
     data = {"providers": {"open_websearch": table}}
-    provider, _ = resolve_with_postprocessor(data, {}).providers
+    (provider,) = connect(data, {})
     assert not provider.active and provider.credentials == ()
     web["enabled"] = True
-    active, _ = resolve_with_postprocessor(data, {}).providers
+    (active,) = connect(data, {})
     defaults = active.instances[0].defaults
     assert defaults == {"engines": engines}
     assert defaults["engines"] is not engines
@@ -1818,10 +1813,10 @@ def test_new_provider_independent_capability_switches(
         member["api_key_env"] = "KEY"
         if search or fetch:
             environment["KEY"] = "fixture-value"
-    [provider, _] = resolve_with_postprocessor(
+    (provider,) = connect(
         {"providers": {provider_name: table}},
         environment,
-    ).providers
+    )
     assert [(i.key.instance, i.interface, i.enabled) for i in provider.instances] == [
         ("web", "web", search),
         ("fetch", "fetch", fetch),
@@ -2075,7 +2070,7 @@ def test_web_rate_policy_rejects_invalid_window_structure(
     enabled: bool,
 ) -> None:
     with pytest.raises(ConfigFailure) as caught:
-        resolve_with_postprocessor(
+        connect(
             {
                 "providers": {
                     "dual": {
@@ -2118,7 +2113,7 @@ def test_web_rate_policy_rejects_invalid_window_structure(
 )
 def test_web_rate_policy_rejects_invalid_requests(value: object, enabled: bool) -> None:
     with pytest.raises(ConfigFailure) as caught:
-        resolve_with_postprocessor(
+        connect(
             {
                 "providers": {
                     "dual": {
@@ -2192,7 +2187,7 @@ def test_web_rate_policy_rejects_invalid_seconds(
         else {"min_interval_seconds": value}
     )
     with pytest.raises(ConfigFailure) as caught:
-        resolve_with_postprocessor(
+        connect(
             {
                 "providers": {
                     "dual": {
@@ -2220,7 +2215,7 @@ def test_web_rate_policy_rejects_invalid_seconds(
 
 @pytest.mark.parametrize("name", ["dual", "disabled_custom"])
 def test_disabled_web_rate_policy_needs_no_credentials(name: str) -> None:
-    [provider, _] = resolve_with_postprocessor(
+    (provider,) = connect(
         {
             "providers": {
                 name: {
@@ -2236,7 +2231,7 @@ def test_disabled_web_rate_policy_needs_no_credentials(name: str) -> None:
         },
         {},
         catalog=_catalog(),
-    ).providers
+    )
     assert provider.credentials == ()
     assert not any(i.enabled for i in provider.instances) and not provider.active
 
@@ -2245,7 +2240,7 @@ def test_disabled_custom_web_rate_policy_is_still_validated() -> None:
     with pytest.raises(
         ConfigFailure, match=r"providers\.disabled_custom\.credentials\[0\]\.rate_limits"
     ):
-        resolve_with_postprocessor(
+        connect(
             {"providers": {"disabled_custom": {"credentials": [{"rate_limits": "unused"}]}}},
             {},
             catalog=_catalog(),
@@ -2378,10 +2373,10 @@ def test_web_provider_use_proxy_defaults_and_boolean_values(
         ]
         member["api_key_env"] = "TEST_KEY"
         environment["TEST_KEY"] = "fixture-value"
-    [provider, _] = resolve_with_postprocessor(
+    (provider,) = connect(
         {"providers": {name: table}},
         environment,
-    ).providers
+    )
     assert provider.use_proxy is expected
     if branch != "disabled":
         assert dict(provider.credentials[0].options) == {"api_url": "https://provider.example.test"}
@@ -2417,7 +2412,7 @@ def test_web_provider_use_proxy_is_strict_boolean(name: str, enabled: bool, valu
         ]
         table["credentials"] = [{"api_key_env": "TEST_KEY"}]
     with pytest.raises(ConfigFailure) as caught:
-        resolve_with_postprocessor(
+        connect(
             {"providers": {name: table}},
             {"TEST_KEY": "fixture-value"} if enabled else {},
             catalog=_catalog() if name == "disabled_custom" else builtin_definitions(),
@@ -2453,7 +2448,7 @@ def test_web_provider_use_proxy_is_strict_boolean(name: str, enabled: bool, valu
 def test_firecrawl_options_are_validated_before_runtime(
     options: dict[str, dict[str, object]], enabled: bool
 ) -> None:
-    [provider, _] = resolve_with_postprocessor(
+    (provider,) = connect(
         {
             "providers": {
                 "firecrawl": {
@@ -2479,7 +2474,7 @@ def test_firecrawl_options_are_validated_before_runtime(
             }
         },
         {"TEST_KEY": "x"} if enabled else {},
-    ).providers
+    )
     assert all(
         member.options == {"api_url": "https://fire.test"} for member in provider.credentials
     )

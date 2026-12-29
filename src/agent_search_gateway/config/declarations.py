@@ -275,6 +275,19 @@ def validate_declarations(
     return facts
 
 
+def validate_public_capability(facts: DeclarationFacts, validation: Validation) -> None:
+    """Only a complete gateway needs a public instance. Keep uncertain rows inconclusive."""
+    if not facts.providers_readable or facts.unreadable_providers:
+        return
+    for row in facts.rows:
+        if row.enabled is not False and (
+            row.interface is None or row.interface in PUBLIC_INTERFACES
+        ):
+            return
+    reason = "providers must include at least one enabled public instance (web, academic or fetch)"
+    validation.add(ConfigIssue("providers", "public_instance", reason))
+
+
 def _register_name(
     row: InstanceFact,
     name: object,

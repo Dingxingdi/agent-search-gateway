@@ -187,7 +187,7 @@ async def test_doctor_rejects_mixed_search_defaults_before_runtime(
             '[[providers.primary.instances]]\nname = "web"\n'
             'interface = "web"\nprotocol = "openai"\n'
             'endpoint = "chat_completions"\nenabled = true\n',
-            "providers.primary.instances[1].model",
+            "providers.primary.instances[2].model",
         ),
         ("[[providers.primary.web]]", "providers.primary.web"),
         (
@@ -195,7 +195,7 @@ async def test_doctor_rejects_mixed_search_defaults_before_runtime(
             'interface = "web"\nprotocol = "openai"\n'
             'endpoint = "chat_completions"\nenabled = true\nmodel = "ok"\n'
             'extra_body.model = "private-marker"',
-            "providers.primary.instances[1].extra_body.model",
+            "providers.primary.instances[2].extra_body.model",
         ),
         (
             '[providers.messages]\ntype = "llm"\n'
@@ -265,16 +265,6 @@ async def test_doctor_reports_removed_provider_option(
     write_instance_config(paths.config_file)
     # Keep the migration error independent of processing, public capability and credentials.
     with paths.config_file.open("ab") as target:
-        target.write(
-            b"""
-            [[providers.primary.instances]]
-            name = "search"
-            interface = "web"
-            protocol = "openai"
-            endpoint = "responses"
-            model = "test-model"
-            """
-        )
         target.write(migration.toml(variant))
         target.write(f"\n[[{migration.provider}.credentials]]\n".encode())
         if migration.provider in ("providers.firecrawl", "providers.parallel"):
