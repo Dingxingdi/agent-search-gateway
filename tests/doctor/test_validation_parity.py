@@ -217,3 +217,59 @@ async def test_disabled_rows_still_validate_explicit_values(tmp_path: Path) -> N
     assert any("scrapingant.instances[0].extra_body" in s for s in failures)
     assert "PRIVATE" not in repr(failures)
     assert "x" * 40 not in repr(failures)
+
+
+async def test_invalid_identity_suppresses_only_its_dependent_reference(tmp_path: Path) -> None:
+    source = (
+        EXAMPLE_TOML.replace('endpoint = "extract"', 'endpoint = "PRIVATE"', 1)
+        .replace('instance = "advanced"', 'instance = "missing"')
+        .replace('instance = "processor"', 'instance = "missing"')
+    )
+    failures = await _failures(
+        tmp_path, source + '\n[fetch_llm.safety]\nprovider_strategy = "PRIVATE"\n'
+    )
+    assert [message.split()[0] for message in failures] == [
+        "providers.tavily.instances[2].endpoint",
+        "fetch.order[2].instance",
+        "fetch_llm.providers[0]",
+        "fetch_llm.safety.provider_strategy",
+    ]
+    assert "PRIVATE" not in repr(failures)
+
+
+async def test_bad_reference_parents_skip_only_dependent_targets(tmp_path: Path) -> None:
+    failures = await _failures(
+        tmp_path,
+        """
+        providers = false
+        [fetch]
+        order = [
+            {provider="local", instance="missing"},
+            {provider="local"},
+            {provider=false, instance=0, PRIVATE="PRIVATE"},
+            {provider="local", PRIVATE="PRIVATE"},
+        ]
+        PRIVATE = 1
+        [fetch_llm]
+        providers = [{provider="local", instance="missing"}]
+        judge = 1
+        content_clean.providers = {}
+        """,
+    )
+    assert [message.split()[0] for message in failures] == [
+        "providers",
+        "fetch.order[2].provider",
+        "fetch.order[2].instance",
+        "fetch.order[2]",
+        "fetch.order[3]",
+        "fetch",
+        "fetch_llm.judge",
+        "fetch_llm.content_clean.providers",
+    ]
+    assert "PRIVATE" not in repr(failures)
+
+
+async def test_invalid_fetch_tables_do_not_imply_empty_pools(tmp_path: Path) -> None:
+    source = "fetch = false\nfetch_llm = false\n" + EXAMPLE_TOML.split("[fetch]")[0]
+    failures = await _failures(tmp_path, source)
+    assert failures == ["fetch must be a table", "fetch_llm must be a table"]

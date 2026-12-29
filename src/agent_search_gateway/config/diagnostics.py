@@ -28,7 +28,7 @@ class ConfigIssue:
     @property
     def message(self) -> str:
         parts = [self.reason]
-        if self.related:
+        if self.related and not self.reason.endswith(f" {self.related}"):
             parts.append(f"(see {self.related})")
         if self.hint:
             parts.append(self.hint)
@@ -64,6 +64,12 @@ class Validation:
     def unknown(self, path: str, position: int, allowed: Iterable[str]) -> None:
         reason = f"{path} only accepts {', '.join(sorted(allowed))}"
         self.add(ConfigIssue(path, "unknown_key", reason), position=position)
+
+    def table_array(self, value: object, path: str) -> list[object] | None:
+        if not isinstance(value, list):
+            self.add(ConfigIssue(path, "array", f"{path} must be an array of tables"))
+            return None
+        return value
 
     def check(
         self, path: str, rule: str, check: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs

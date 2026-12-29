@@ -36,16 +36,23 @@ def check_fetch_reference(value: object, path: str) -> None:
         )
 
 
-def check_processing_fields(value: object, path: str, *, entry: bool = False) -> None:
-    if isinstance(value, dict):
-        _reject_removed_default_limit(value, path)
-        fields = ("model", "extra_body") if entry else ("model", "extra_body", "provider")
-        for key in fields:
-            if key in value:
-                raise _config_error(
-                    f"{path}.{key} was removed. Configure an LLM processing instance and "
-                    "reference it by provider and instance in the pool's providers array."
-                )
+def check_processing_fields(
+    table: Mapping[str, object], path: str, validation: Validation, *, entry: bool = False
+) -> None:
+    """Preserve the legacy model migration before diagnosing a paired inline provider."""
+    if "default_max_concurrency" in table:
+        validation.explained.setdefault(path, set()).add("default_max_concurrency")
+        label = f"{path}.default_max_concurrency"
+        validation.check(label, "removed", _reject_removed_default_limit, table, path)
+    fields = ("model", "extra_body") if entry else ("model", "extra_body", "provider")
+    for key in fields:
+        if key in table:
+            validation.explain(
+                path,
+                key,
+                f"{path}.{key} was removed. Configure an LLM processing instance and "
+                "reference it by provider and instance in the pool's providers array.",
+            )
 
 
 def check_roots(data: Mapping[str, object], validation: Validation | None = None) -> None:

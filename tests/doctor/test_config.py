@@ -262,10 +262,26 @@ async def test_doctor_reports_removed_provider_option(
     tmp_path: Path, migration: MigrationCase, variant: str
 ) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    paths.config_file.parent.mkdir(parents=True, exist_ok=True)
-    original = migration.toml(variant)
-    paths.config_file.write_bytes(original)
-    report = await run_doctor(paths, environ={})
+    write_instance_config(paths.config_file)
+    # Keep the migration error independent of processing, public capability and credentials.
+    with paths.config_file.open("ab") as target:
+        target.write(
+            b"""
+            [[providers.primary.instances]]
+            name = "search"
+            interface = "web"
+            protocol = "openai"
+            endpoint = "responses"
+            model = "test-model"
+            """
+        )
+        target.write(migration.toml(variant))
+        target.write(f"\n[[{migration.provider}.credentials]]\n".encode())
+        if migration.provider in ("providers.firecrawl", "providers.parallel"):
+            target.write(b'api_url = "https://search.test"\napi_key_env = "SEARCH_KEY"\n')
+    original = paths.config_file.read_bytes()
+    env = {environment_name(): "fixture", "SEARCH_KEY": "search"}
+    report = await run_doctor(paths, environ=env)
 
     assert report.exit_code == 1
     failures = [check.message for check in report.checks if check.status is DoctorStatus.FAIL]
@@ -920,6 +936,7 @@ async def test_doctor_and_start_identify_conflicting_members_without_values(tmp_
         ),
         (
             "[providers.unpaywall]\n"
+            'credentials = [{contact_email_env = "CONTACT"}]\n'
             '[[providers.unpaywall.instances]]\nname = "doi"\n'
             'interface = "resolve"\nendpoint = "doi"\nenabled = true\n'
             '[[providers.unpaywall.instances]]\nname = "private-marker"\n'
@@ -942,7 +959,7 @@ async def test_invalid_instances_match_startup_without_network(
             'interface = "fetch"\nendpoint = "fetch_web"\nenabled = false\n' + settings
         )
     before = paths.config_file.read_bytes()
-    env = {environment_name(): "private-marker"}
+    env = {environment_name(): "private-marker", "CONTACT": "reader@example.org"}
     client = Mock(side_effect=AssertionError("unexpected health request"))
     monkeypatch.setattr(httpx, "AsyncClient", client)
     with pytest.raises(ConfigFailure) as caught:

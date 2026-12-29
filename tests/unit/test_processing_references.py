@@ -7,7 +7,7 @@ import pytest
 from agent_search_gateway.config.declarations import parse_declarations
 from agent_search_gateway.config.loader import load_toml
 from agent_search_gateway.config.references import resolve_processing_pools
-from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
+from agent_search_gateway.config.resolve import ResolvedConfig, collect_config, resolve_config
 from agent_search_gateway.contracts.instances import PUBLIC_INTERFACES, InstanceKey
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.providers.native.registry import builtin_definitions
@@ -16,6 +16,11 @@ from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 STAGES = ("judge", "safety", "content_clean", "focus_summary")
 ENV = {"POST_KEY": "test-post", "CONTACT": "reader@example.org"}
 A = InstanceKey("local", "A")
+WEB_ONLY_TOML = """
+    [providers.tavily]
+    credentials = [{api_key_env="POST_KEY", api_url="https://search.test"}]
+    instances = [{name="search", interface="web", endpoint="search"}]
+"""
 
 
 def resolve(source: str) -> ResolvedConfig:
@@ -496,3 +501,96 @@ def test_complete_snapshot_keeps_fetch_order_and_owns_processing_defaults() -> N
     (provider,) = config.providers
     assert len(provider.credentials) == 1
     assert provider.instances[0].defaults == {"temperature": 0.5}
+
+
+def test_broken_pool_entries_keep_independent_fields_and_original_indices() -> None:
+    data = tomllib.loads(
+        PROCESSOR_TOML
+        + WEB_ONLY_TOML
+        + """
+        [[providers.local.instances]]
+        name = "off"
+        interface = "processing"
+        protocol = "openai"
+        endpoint = "responses"
+        enabled = false
+        [fetch_llm]
+        providers = [
+            {provider="local", instance="A"},
+            {provider="local", instance="off"},
+            {provider="local", model="PRIVATE", extra_body={}},
+            {provider=0, instance=false, PRIVATE="PRIVATE"},
+            false,
+            {provider="local", instance="A"},
+        ]
+        provider_strategy = "PRIVATE"
+        [fetch_llm.focus_summary]
+        providers = false
+        [fetch_llm.safety]
+        PRIVATE = true
+        [fetch_llm.judge]
+        providers = [{provider="local", instance="off"}]
+        [fetch_llm.content_clean]
+        providers = [{provider="local", instance="missing"}]
+        """
+    )
+    result = collect_config(data, builtin_definitions(), ENV)
+    assert result.config is None
+    assert [issue.path for issue in result.issues] == [
+        "fetch_llm.providers[1]",
+        "fetch_llm.providers[2].model",
+        "fetch_llm.providers[2].extra_body",
+        "fetch_llm.providers[3].provider",
+        "fetch_llm.providers[3].instance",
+        "fetch_llm.providers[3]",
+        "fetch_llm.providers[4]",
+        "fetch_llm.providers[5]",
+        "fetch_llm.provider_strategy",
+        "fetch_llm.judge.providers[0]",
+        "fetch_llm.safety",
+        "fetch_llm.content_clean.providers[0]",
+        "fetch_llm.focus_summary.providers",
+    ]
+    assert result.issues[7].related == "fetch_llm.providers[0]"
+    assert "PRIVATE" not in repr(result.issues)
+
+
+def test_invalid_processing_identity_does_not_imply_missing_stage_coverage() -> None:
+    data = tomllib.loads(
+        PROCESSOR_TOML.replace('endpoint = "responses"', 'endpoint = "missing"')
+        + WEB_ONLY_TOML
+        + PUBLIC_POOL_TOML
+        + """
+        [fetch_llm.judge]
+        providers = [{provider="local", instance="A"}]
+        [fetch_llm.content_clean]
+        providers = [{provider="local", instance="missing"}]
+        """
+    )
+    result = collect_config(data, builtin_definitions(), ENV)
+    assert result.config is None
+    assert [issue.path for issue in result.issues] == [
+        "providers.local.instances[0].protocol",
+        "fetch_llm.content_clean.providers[0]",
+    ]
+
+
+def test_empty_pools_report_only_uncovered_stages_without_fetch() -> None:
+    data = tomllib.loads(
+        PROCESSOR_TOML
+        + WEB_ONLY_TOML
+        + """
+        [fetch_llm.content_clean]
+        providers = [{provider="local", instance="A"}]
+        """
+    )
+    result = collect_config(data, builtin_definitions(), ENV)
+    assert result.config is None
+    assert [issue.path for issue in result.issues] == [
+        "fetch_llm.judge",
+        "fetch_llm.safety",
+        "fetch_llm.focus_summary",
+    ]
+    for issue in result.issues:
+        assert f"{issue.path}.providers" in issue.message
+        assert "fetch_llm.providers" in issue.message

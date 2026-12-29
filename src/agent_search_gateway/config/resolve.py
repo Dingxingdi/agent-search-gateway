@@ -10,7 +10,7 @@ from .declarations import validate_declarations
 from .diagnostics import ConfigIssue, Validation
 from .loader import ResolvedInputLimits, validate_globals
 from .migration import check_roots
-from .references import ResolvedFetchLLM, resolve_fetch_order, resolve_processing_pools
+from .references import ResolvedFetchLLM, validate_fetch_order, validate_processing_pools
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,16 +61,13 @@ def _validate(
 ) -> ValidationResult:
     check_roots(data, validation)
     retry, limits = validate_globals(data, validation)
-    before = validation.issue_count
     facts = validate_declarations(data, catalog, validation)
-    if validation.issue_count != before:
+    order = validate_fetch_order(data, facts, catalog, validation)
+    pools = validate_processing_pools(data, facts, validation)
+    if not facts.providers_readable:
         return ValidationResult(validation.issues, None)
-    declarations = facts.providers
-
-    order = validation.check("fetch", "order", resolve_fetch_order, data, declarations, catalog)
-    pools = validation.check("fetch_llm", "pools", resolve_processing_pools, data, declarations)
     providers = validation.check(
-        "providers", "credentials", bind_connections, data, declarations, catalog, environ
+        "providers", "credentials", bind_connections, data, facts.providers, catalog, environ
     )
     if validation.issues:
         return ValidationResult(validation.issues, None)

@@ -9,7 +9,7 @@ from agent_search_gateway.config.declarations import parse_declarations, validat
 from agent_search_gateway.config.diagnostics import Validation
 from agent_search_gateway.config.loader import load_toml
 from agent_search_gateway.config.references import resolve_fetch_order
-from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
+from agent_search_gateway.config.resolve import ResolvedConfig, collect_config, resolve_config
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.requests import parse_search_request
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
@@ -339,3 +339,31 @@ def test_generated_fetch_preserves_exact_names_and_filters_other_interfaces() ->
         InstanceKey("antigravity", "A.b:/ c"),
         InstanceKey("local", "A.b:/ c"),
     )
+
+
+def test_order_distinguishes_duplicate_groups_exact_references_and_overlap() -> None:
+    data = load_toml(FIXTURES / "unified.toml")
+    basic = {"provider": "tavily", "instance": "basic"}
+    group = {"provider": "tavily"}
+    data["fetch"] = {
+        "order": [
+            basic,
+            False,
+            {"provider": "tavily", "instance": "advanced"},
+            group,
+            basic,
+            group,
+            {"provider": "exa"},
+            {"provider": "exa"},
+        ]
+    }
+    result = collect_config(data, builtin_definitions(), EXAMPLE_ENV)
+    assert result.config is None
+    assert [(issue.path, issue.rule, issue.related) for issue in result.issues] == [
+        ("fetch.order[1]", "table", None),
+        ("fetch.order[3]", "overlap", "fetch.order[0]"),
+        ("fetch.order[3]", "overlap", "fetch.order[2]"),
+        ("fetch.order[4]", "duplicate", "fetch.order[0]"),
+        ("fetch.order[5]", "duplicate", "fetch.order[3]"),
+        ("fetch.order[7]", "duplicate", "fetch.order[6]"),
+    ]
