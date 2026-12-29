@@ -22,8 +22,8 @@ from agent_search_gateway.providers.native.brightdata.request import (
     BrightDataFetch,
     BrightDataSearch,
 )
+from agent_search_gateway.providers.native.context_dev.search import ContextDevWebSearch
 from agent_search_gateway.providers.native.context_dev.web_scrape import ContextDevWebScrape
-from agent_search_gateway.providers.native.context_dev.web_search import ContextDevWebSearch
 from agent_search_gateway.providers.native.decodo.scrape import DecodoScrape
 from agent_search_gateway.providers.native.decodo.search import DecodoSearch
 from agent_search_gateway.providers.native.deepseek.fetch import DeepSeekFetch
@@ -113,7 +113,7 @@ _WEB_FACTORIES: dict[str, list[tuple[str, NativeInterface, type[object]]]] = {
     "serpapi": [("search", "web", SerpApiAdapter)],
     "jina": [("reader", "fetch", JinaReaderAdapter)],
     "context_dev": [
-        ("web_search", "web", ContextDevWebSearch),
+        ("search", "web", ContextDevWebSearch),
         ("web_scrape", "fetch", ContextDevWebScrape),
     ],
     "doubao": [("web_search", "web", DoubaoWebSearch), ("fetch", "fetch", DoubaoFetch)],

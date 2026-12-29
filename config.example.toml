@@ -605,12 +605,12 @@ api_key_env = "NIMBLE_API_KEY"
 [[providers.context_dev.instances]]
 name = "web_search"
 interface = "web"
-endpoint = "web_search"
+endpoint = "search"
 enabled = false
-# Legacy /v1/web/search requests 1–100 hits (default 10). Keep numResults here.
+# POST /v1/search accepts a limit of 1–100 hits. Omit it for the service default of 10.
 # Free includes 1,000 credits/month, then pay-as-you-go costs USD 2 per 1,000 credits.
-# Confirm legacy access and credits per call with your organization.
-# extra_body.numResults = 10
+# Confirm the credits per search with your organization.
+# extra_body.limit = 10
 
 [[providers.context_dev.instances]]
 name = "web_scrape"

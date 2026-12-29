@@ -195,7 +195,7 @@ _WEB_SEARCH_CASES: list[tuple[str, str, str, str | dict[str, object], list[str]]
         {"organic": [{"link": "https://example.com/a", "title": "A", "description": "Snippet A"}]},
         ["A"],
     ),
-    ("context_dev", "POST", "/v1/web/search", "search", ["First", "Second"]),
+    ("context_dev", "POST", "/v1/search", "search", ["First", "Second"]),
     (
         "decodo",
         "POST",

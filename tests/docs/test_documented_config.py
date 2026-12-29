@@ -973,7 +973,8 @@ def test_native_option_review_covers_registered_operations() -> None:
         assert all(term in zenrows for term in ("mode=auto", "js_render", "premium_proxy"))
         youcom = rows["youcom", endpoint, interface]
         assert "REST" in youcom and "/mcp/free" in youcom
-    assert "numResults" in rows["context_dev", "web_search", "web"]
+    context = rows["context_dev", "search", "web"]
+    assert all(term in context for term in ("POST /v1/search", "`limit`", "1–100"))
     for term in ("DOI", "retries", "failover", "`include_others", "separate call", "focus"):
         assert term in review
 
@@ -1765,6 +1766,8 @@ def _v9_request_options() -> dict[str, Any]:
         instance = endpoint
         if (name, endpoint) in {("valyu", "search"), ("zenrows", "fetch")}:
             instance = role
+        elif (name, endpoint) == ("context_dev", "search"):
+            instance = "web_search"
         if not rows or (rows[-1]["endpoint"], rows[-1]["interface"]) != (endpoint, role):
             rows.append(
                 {
@@ -2338,9 +2341,12 @@ def test_opt_in_web_example_enables_one_capability(
     assert table["credentials"] == [{"api_url": base, "api_key_env": key_env, **gates}]
     cases = [case for case in ENDPOINT_CASES if case.provider == name]
     assert table.keys() == {"credentials", "instances"}
+    names = {("context_dev", "search"): "web_search"}
     assert table["instances"] == [
         {
-            "name": role if len(case.interfaces) > 1 else case.endpoint,
+            "name": names.get(
+                (name, case.endpoint), role if len(case.interfaces) > 1 else case.endpoint
+            ),
             "endpoint": case.endpoint,
             "interface": role,
             "enabled": False,

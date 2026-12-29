@@ -1267,7 +1267,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         protected={"formats": ["markdown"]},
     ),
-    _case_key("context_dev", "web_search", "web"): OperationCase(
+    _case_key("context_dev", "search", "web"): OperationCase(
         target="graph",
         fixture="search.json",
         result=[
@@ -1275,16 +1275,16 @@ CASES: dict[CaseKey, OperationCase] = {
             KeywordSearchHit("https://example.test/second", "Second", "Second description"),
         ],
         method="POST",
-        path="/v1/web/search",
+        path="/v1/search",
         headers={"Authorization": "Bearer PRIVATE_AUTH"},
         baseline={"query": "graph"},
         configured=Probe(
-            {"numResults": 4, "language": "en"},
-            {"query": "graph", "numResults": 4, "language": "en"},
+            {"limit": 4, "index": "web"},
+            {"query": "graph", "limit": 4, "index": "web"},
         ),
         override=Probe(
-            {"numResults": 2},
-            {"query": "graph", "numResults": 2, "language": "en"},
+            {"limit": 2},
+            {"query": "graph", "limit": 2, "index": "web"},
         ),
         synthetic=Probe(
             {"future": [True, "b"]},

@@ -138,11 +138,16 @@ async def test_verified_contract_through_private_cli(
     def success(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         calls.append((request.method, str(request.url), body))
-        payload = (
-            _markdown(provider, _TARGET, " extracted Markdown ")
-            if fetch
-            else {"success": True, "results": [_PAPER_ITEM if label == "L7" else _HIT]}
-        )
+        if fetch:
+            payload = _markdown(provider, _TARGET, " extracted Markdown ")
+        elif label == "L3":
+            payload = {
+                "results": [{**_HIT, "description": "Search snippet"}, {"url": None}],
+                "next_cursor": None,
+                "request_id": "00000000-0000-4000-8000-000000000001",
+            }
+        else:
+            payload = {"success": True, "results": [_PAPER_ITEM if label == "L7" else _HIT]}
         return httpx.Response(
             206 if provider == "valyu" else 200,
             json={**payload, "warnings": [_MARKER], "error": _MARKER, "partial": True},
@@ -186,6 +191,11 @@ async def test_verified_contract_through_private_cli(
     assert _MARKER not in output and "private body" not in output and "private_marker" not in output
     e = json.loads(output)
     assert (e["label"], e["category"], e["accepted"]) == (label, "verified", 1)
+    if label == "L3":
+        assert e["endpoint"] == "/v1/search"
+        assert e["attempts"][0]["received"] == 2
+        [output_path] = paths.results_dir.glob("search-*.jsonl")
+        assert json.loads(output_path.read_text())["abstract"] == "Search snippet"
     assert len(e["attempts"]) == e["commands"] == len(calls)
     assert all(c.is_closed for c in clients) and e["cleanup"] and not paths.socket_file.exists()
     if fetch:
@@ -209,6 +219,8 @@ async def test_verified_contract_through_private_cli(
         ("L1", 401, {}, "authentication"),
         ("L2", 200, {"status": "failed"}, "business_failure"),
         ("L3", 200, {"error_code": "X", "results": []}, "business_failure"),
+        ("L3", 200, {"results": {}}, "schema"),
+        ("L3", 200, {"results": [{"url": _TARGET, "description": []}]}, "unusable_results"),
         ("L4", 200, _markdown("context_dev", _TARGET + "#other", "body"), "identity"),
         ("L5", 200, {"success": 1, "results": []}, "schema"),
         (
@@ -548,6 +560,35 @@ async def test_paper_empty_primary_selects_at_most_one_alternate(
     assert len(queries) == report["commands"] == report["attempt_count"] == 2
     assert queries[0] != queries[1]
     assert report["accepted"] == int(category == "verified")
+
+
+async def test_context_dev_probe_checks_admitted_description_against_the_response(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tests.integration._live_nimble_context_valyu import Probe
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"results": [{**_HIT, "description": "Search snippet"}]})
+
+    observe = Probe.response
+
+    async def mismatched(probe: Probe, response: httpx.Response) -> None:
+        # Give the observer a different description from the one seen by the adapter.
+        payload = {"results": [{**_HIT, "description": "Different snippet"}]}
+        await observe(probe, httpx.Response(response.status_code, json=payload))
+
+    with (
+        patch.object(Probe, "response", mismatched),
+        pytest.raises(pytest.fail.Exception, match="metadata_mismatch"),
+    ):
+        await _run(
+            _CASES["L3"],
+            _env("L3"),
+            _paths(tmp_path),
+            _client_factory(httpx.MockTransport(respond)),
+        )
+    report = json.loads(capsys.readouterr().out)
+    assert report["commands"] == report["accepted"] == 1
 
 
 async def test_alternate_only_after_empty_can_verify_second_query(

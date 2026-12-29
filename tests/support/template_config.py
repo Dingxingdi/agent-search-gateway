@@ -109,6 +109,8 @@ def expected_template_instances(*, free_youcom: bool) -> list[TemplateInstance]:
                 continue
             for interface in case.interfaces:
                 instance = interface if len(case.interfaces) > 1 else case.endpoint
+                if (name, case.endpoint) == ("context_dev", "search"):
+                    instance = "web_search"
                 expected.append(
                     (
                         InstanceKey(name, instance),

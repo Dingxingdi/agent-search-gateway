@@ -14,6 +14,34 @@ from agent_search_gateway.url_normalization import normalize_url
 from tests.support.instance_config import runtime_config, runtime_environment
 
 
+def test_disabled_context_dev_search_migration_preserves_name() -> None:
+    catalog = builtin_definitions()
+    env = runtime_environment()
+    row = {"name": "web_search", "interface": "web", "endpoint": "web_search", "enabled": False}
+    data = runtime_config(
+        {
+            "context_dev": {"instances": [row]},
+            "brave": {
+                "instances": [{**row, "enabled": True}],
+                "credentials": [{"api_url": "https://brave.test", "api_key_env": "ENV_A"}],
+            },
+        }
+    )
+    path = "providers.context_dev.instances[0].endpoint"
+    result = collect_config(data, catalog, env)
+    assert result.config is None
+    assert [issue.path for issue in result.issues] == [path]
+    assert 'from "web_search" to "search"' in result.issues[0].message
+    assert "Keep the instance name" in result.issues[0].message
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_config(data, catalog, env)
+    assert caught.value.message == result.issues[0].message
+    assert set(catalog["context_dev"].endpoints) == {"search", "web_scrape"}
+
+    row["endpoint"] = "search"
+    resolve_config(data, catalog, env)
+
+
 async def test_disabled_zenrows_scrape_points_to_fetch_without_alias() -> None:
     catalog = builtin_definitions()
     env = runtime_environment()

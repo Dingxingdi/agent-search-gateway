@@ -768,7 +768,7 @@ Nimble Search leaves `search_depth` to the service unless you supply it. Its cur
 
 Valyu's standard Search may retrieve and charge for upstream content even when the gateway discards it. Explicit `response_length` and `max_num_results` settings bound individual requests. Web, Academic and Fetch share one local credential pool. The gateway limits attempts per key. The upstream account can still incur charges across keys.
 
-Context.dev Search accepts queries of 1–500 characters. The adapter rejects queries outside this range before sending an HTTP request. When using `--providers '{"context_dev":[{"instance":"web_search"}]}'`, shorten an overlong query or select another enabled Search provider.
+Context.dev Search accepts queries of 1–500 characters. Keep `name = "web_search"` and set `endpoint = "search"` for `POST /v1/search`. Use `extra_body.limit` to request 1–100 results. Omitting it leaves the service default of 10. The `web_scrape` instance continues to use `POST /v1/web/scrape`. The adapter rejects queries outside this range before sending an HTTP request. When using `--providers '{"context_dev":[{"instance":"web_search"}]}'`, shorten an overlong query or select another enabled Search provider.
 
 #### Enabling Apify Web Search and Web Fetch
 
@@ -1291,9 +1291,9 @@ extra_body.count = 10
 [[providers.context_dev.instances]]
 name = "web_search"
 interface = "web"
-endpoint = "web_search"
+endpoint = "search"
 enabled = false
-extra_body.numResults = 10
+extra_body.limit = 10
 
 [[providers.context_dev.instances]]
 name = "web_scrape"

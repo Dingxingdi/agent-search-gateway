@@ -69,7 +69,7 @@ ENDPOINT_CASES = (
     EndpointCase("scrapegraphai", "scrape", "fetch", ("fetch",)),
     EndpointCase("serpapi", "search", "web", ("web",)),
     EndpointCase("jina", "reader", "fetch", ("fetch",)),
-    EndpointCase("context_dev", "web_search", "web", ("web",)),
+    EndpointCase("context_dev", "search", "web", ("web",)),
     EndpointCase("context_dev", "web_scrape", "fetch", ("fetch",)),
     EndpointCase("doubao", "web_search", "web", ("web",)),
     EndpointCase("doubao", "fetch", "fetch", ("fetch",)),

@@ -211,7 +211,7 @@ class Probe:
                 attempt.outcome, self.extracted = self.case.extract(obj)
                 attempt.received = int(bool(self.extracted))
             elif isinstance(obj.get("results"), list):
-                if self.report.provider == "valyu":
+                if self.report.provider in {"context_dev", "valyu"}:
                     self.items = obj["results"]
                 attempt.received = len(obj["results"])
                 attempt.outcome = "success"
@@ -314,6 +314,26 @@ async def _exercise_papers(probe: Probe, paths: RuntimePaths) -> None:
     e.category = "empty_results"
 
 
+def _context_matches(items: list[Any], runtime: Runtime) -> int:
+    """Cross-check admitted URLs and summaries independently of the search adapter."""
+    matched = set()
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("url"), str):
+            continue
+        title, description = item.get("title"), item.get("description")
+        if any(value is not None and not isinstance(value, str) for value in (title, description)):
+            continue
+        try:
+            url = normalize_url(unwrap_search_result_url(item["url"]))
+        except (InvalidSearchResultRedirect, InputFailure):
+            continue
+        record = runtime.store.get(url)
+        expected = (description or "").strip() or (title or "").strip()
+        if record is not None and expected and record.abstract == expected:
+            matched.add(url)
+    return len(matched)
+
+
 async def _exercise(probe: Probe, runtime: Runtime, paths: RuntimePaths) -> None:
     e = probe.report
     if e.family == "academic":
@@ -352,6 +372,9 @@ async def _exercise(probe: Probe, runtime: Runtime, paths: RuntimePaths) -> None
                 e.category = "count_mismatch"
                 return
             e.empty_bodies = True
+            if e.provider == "context_dev" and _context_matches(probe.items, runtime) != e.accepted:
+                e.category = "metadata_mismatch"
+                return
             if e.provider == "valyu":
                 titled_urls = set()
                 for item in probe.items:

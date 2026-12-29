@@ -51,7 +51,7 @@ V9_FIELDS = (
     V9Field(("web", "youcom", "search"), ("count",), 10, 7, "10"),
     V9Field(("web", "nimble", "search"), ("max_results",), 10, 6, "10"),
     V9Field(("web", "nimble", "search"), ("search_depth",), "lite", "standard", '"lite"'),
-    V9Field(("web", "context_dev", "search"), ("numResults",), 10, 4, "10"),
+    V9Field(("web", "context_dev", "search"), ("limit",), 10, 4, "10"),
     V9Field(
         ("web", "context_dev", "fetch"), ("sharedParams", "mainContentOnly"), True, False, "true"
     ),

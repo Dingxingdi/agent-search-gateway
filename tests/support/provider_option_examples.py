@@ -68,7 +68,7 @@ EXAMPLES: list[tuple[CaseKey, str, object]] = [
     (("nimble", "search", "web"), "search_depth", "lite"),
     (("nimble", "search", "web"), "max_results", 10),
     (("nimble", "extract", "fetch"), "driver", "auto"),
-    (("context_dev", "web_search", "web"), "numResults", 10),
+    (("context_dev", "search", "web"), "limit", 10),
     (("valyu", "search", "web"), "max_num_results", 10),
     (("valyu", "contents", "fetch"), "extract_effort", "normal"),
     (("deepseek", "search", "web"), "count", 5),

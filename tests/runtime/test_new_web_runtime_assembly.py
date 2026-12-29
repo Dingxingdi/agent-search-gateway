@@ -57,7 +57,7 @@ _OPERATIONS = {
     "deepseek": ("search", "fetch"),
     "tinyfish": ("search", "fetch"),
     "nimble": ("search", "extract"),
-    "context_dev": ("web_search", "web_scrape"),
+    "context_dev": ("search", "web_scrape"),
     "valyu": ("search", "contents"),
 }
 _ENDPOINTS = {

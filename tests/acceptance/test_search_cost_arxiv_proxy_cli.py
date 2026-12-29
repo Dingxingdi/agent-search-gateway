@@ -70,7 +70,7 @@ _DEFAULT_INSTANCES: dict[str, list[dict[str, object]]] = {
     "brave": [{"name": "web", "interface": "web", "endpoint": "web_search"}],
     "langsearch": [{"name": "web", "interface": "web", "endpoint": "web_search"}],
     "nimble": web_fetch_instances("search", "extract"),
-    "context_dev": web_fetch_instances("web_search", "web_scrape"),
+    "context_dev": web_fetch_instances("search", "web_scrape"),
     "valyu": web_fetch_instances("search", "contents"),
     "tinyfish": web_fetch_instances("search", "fetch"),
     "youcom": web_fetch_instances("search", "contents"),

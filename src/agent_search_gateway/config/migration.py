@@ -202,6 +202,13 @@ def check_native_migration(
             validation.explain(
                 path, "endpoint", f'{path}.endpoint must change from "scrape" to "fetch"'
             )
+        elif definition.name == "context_dev" and row.get("endpoint") == "web_search":
+            validation.explain(
+                path,
+                "endpoint",
+                f'{path}.endpoint must change from "web_search" to "search". '
+                "Keep the instance name.",
+            )
         _check_removed_native_body(row, path, label, definition, validation)
 
 

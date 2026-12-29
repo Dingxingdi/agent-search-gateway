@@ -1,4 +1,4 @@
-"""ContextDev web search endpoint."""
+"""ContextDev Search endpoint."""
 
 import logging
 from collections.abc import Mapping
@@ -52,7 +52,7 @@ class ContextDevWebSearch(ContextDevClient):
             raise failure(self.name, "search", "query must contain between 1 and 500 characters")
         payload = await self._http.request_json(
             "POST",
-            endpoint(self._api_url, "/v1/web/search"),
+            endpoint(self._api_url, "/v1/search"),
             stage="search",
             response_diagnostics=_search_response_diagnostics,
             headers=self._headers,
@@ -72,10 +72,6 @@ class ContextDevWebSearch(ContextDevClient):
                 diagnostics=best_effort_diagnostics(lambda: _error_fields(root)),
             )
         results = require_list(root.get("results"), self.name, "search", "results")
-        metadata = [
-            {"url": item.get("url"), "title": item.get("title"), "snippet": item.get("description")}
-            if isinstance(item, dict)
-            else item
-            for item in results
-        ]
-        return keyword_hits_from_results(metadata, self.name, logger=logging.getLogger(__name__))
+        return keyword_hits_from_results(
+            results, self.name, logger=logging.getLogger(__name__), snippet_key="description"
+        )

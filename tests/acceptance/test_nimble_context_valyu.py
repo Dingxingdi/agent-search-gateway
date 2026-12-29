@@ -38,7 +38,7 @@ _SEARCH = {
             "include_answer": False,
         },
     ),
-    "context_dev": ("/v1/web/search", {"query": _QUERY}),
+    "context_dev": ("/v1/search", {"query": _QUERY}),
     "valyu": (
         "/v1/search",
         {"query": _QUERY, "search_type": "web"},
@@ -70,7 +70,7 @@ def _instances(name: str, *, fetch: bool = True) -> list[dict[str, object]]:
     endpoints = {
         "nimble": ("search", "extract"),
         "valyu": ("search", "contents"),
-        "context_dev": ("web_search", "web_scrape"),
+        "context_dev": ("search", "web_scrape"),
     }
     return web_fetch_instances(*endpoints[name], fetch=fetch)
 
@@ -196,6 +196,12 @@ def _search_result(name: str) -> dict[str, object]:
         {"url": "https://ARTICLE.test/story", "title": "Tidal energy", "content": "search text"},
         {"url": _URL, "title": "Tidal energy", "content": "duplicate text"},
     ]
+    if name == "context_dev":
+        return {
+            "results": [{**item, "description": "Tidal power"} for item in items],
+            "next_cursor": None,
+            "request_id": "00000000-0000-4000-8000-000000000001",
+        }
     return {"results": items, **({"success": True} if name == "valyu" else {})}
 
 
@@ -254,11 +260,12 @@ async def test_selected_keyword_search_and_explicit_fetch(
                 ],
             )
         )
+        abstract = "Tidal power" if name == "context_dev" else "Tidal energy"
         assert [json.loads(line) for line in output.read_text().splitlines()] == [
-            {"type": "web", "url": _URL, "abstract": "Tidal energy"}
+            {"type": "web", "url": _URL, "abstract": abstract}
         ]
         record = runtime.store.get(url)
-        assert record is not None and record.abstract == "Tidal energy"
+        assert record is not None and record.abstract == abstract
         if fetch_first:
             assert record.status is URLStatus.READY and record.content == _BODY
             assert calls == [fetch_call, search_call] and stages == ["judge", "safety"]

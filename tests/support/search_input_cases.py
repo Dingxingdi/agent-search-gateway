@@ -127,7 +127,7 @@ WEB_CASES = (
     ),
     InputCase(("langsearch", "web_search", "web"), _query(K), _query(Q), _query(Q)),
     InputCase(("nimble", "search", "web"), _query(K), _query(Q), _query(Q)),
-    InputCase(("context_dev", "web_search", "web"), _query(K), _query(Q), _query(Q)),
+    InputCase(("context_dev", "search", "web"), _query(K), _query(Q), _query(Q)),
     InputCase(("valyu", "search", "web"), _query(K), _query(Q), _query(K), both_query=K),
     InputCase(("apify", "web_search", "web"), _query(K), _query(Q), _query(Q)),
     InputCase(
