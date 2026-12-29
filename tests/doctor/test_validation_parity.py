@@ -1,18 +1,201 @@
 """The first startup error must be the first issue reported by doctor."""
 
+import asyncio
 import tomllib
+from functools import partial
+from io import StringIO
 from pathlib import Path
+from unittest.mock import Mock, patch
 
+import httpx
 import pytest
 
+from agent_search_gateway.cli.commands import run_command
+from agent_search_gateway.cli.parser import build_parser
 from agent_search_gateway.config.resolve import collect_config, resolve_config
+from agent_search_gateway.daemon import server
 from agent_search_gateway.daemon.server import ForegroundDaemon
-from agent_search_gateway.doctor import DoctorStatus, run_doctor
+from agent_search_gateway.doctor import DoctorCheck, DoctorStatus, checks, run_doctor
+from agent_search_gateway.doctor.filesystem import probe_directory_writable
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.providers.native.registry import builtin_definitions
+from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.support.agent_cli import fake_agent_path
 from tests.support.instance_config import EXAMPLE_ENV, EXAMPLE_TOML
+
+_DISK_CONFIG = """
+[providers.local]
+type = "llm"
+use_proxy = false
+credentials = [
+    {api_url = "https://first.test", api_key_env = "POST_KEY"},
+    {api_url = "https://second.test", api_key_env = "SECOND_KEY"},
+]
+instances = [
+    {name="A", interface="processing", protocol="openai", endpoint="responses", model="ok"},
+    {name="B", interface="processing", protocol="openai", endpoint="responses", model="other"},
+]
+
+[providers.zenrows]
+use_proxy = false
+credentials = [{api_url="https://zen.test", api_key_env="ZEN_KEY"}]
+instances = [{name="page", interface="fetch", endpoint="fetch"}]
+
+[providers.context_dev]
+use_proxy = false
+credentials = [{api_url="https://context.test", api_key_env="CONTEXT_KEY"}]
+instances = [{name="web_search", interface="web", endpoint="search", enabled=true}]
+
+[providers.antigravity]
+credentials = [{}, {command="./bin/agy"}]
+instances = [
+    {name="papers", interface="academic", model="chosen"},
+    {name="article", interface="fetch"},
+]
+
+[fetch]
+order = [
+    {provider="zenrows", instance="page"},
+    {provider="antigravity", instance="article"},
+]
+
+[fetch_llm]
+providers = [{provider="local", instance="A"}]
+
+[retry]
+request_timeout_seconds = 5
+"""
+
+# Each edit fixes only the first remaining shared failure in validation order.
+_REPAIRS = (
+    ('endpoint="scrape"', 'endpoint="fetch"', "providers.zenrows.instances[0].endpoint"),
+    ("request_timout_seconds", "request_timeout_seconds", "retry"),
+    ("enabled=123", "enabled=true", "providers.context_dev.instances[0].enabled"),
+    (
+        'endpoint="responses"}',
+        'endpoint="responses", model="other"}',
+        "providers.local.instances[1].model",
+    ),
+    ('instance="absent"', 'instance="article"', "fetch.order[1].instance"),
+    ('instance="missing"', 'instance="A"', "fetch_llm.providers[0]"),
+    ("NOT_SET", "SECOND_KEY", "providers.local.credentials[1].api_key_env"),
+    ("./private-entry", "./bin/agy", "providers.antigravity.credentials[1].command"),
+)
+
+
+def _disk_environment(home: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    monkeypatch.chdir(home)
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    return {
+        "HOME": str(home),
+        "PATH": fake_agent_path(home),
+        "POST_KEY": "synthetic-post",
+        "SECOND_KEY": "synthetic-second",
+        "ZEN_KEY": "synthetic-zen",
+        "CONTEXT_KEY": "synthetic-context",
+    }
+
+
+async def test_one_pass_reports_only_independent_causes_in_source_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths(tmp_path / "config.toml", tmp_path / "s", tmp_path / "results")
+    env = _disk_environment(tmp_path, monkeypatch)
+    source = _DISK_CONFIG
+    for broken, fixed, _ in _REPAIRS:
+        assert source.count(fixed) == 1
+        source = source.replace(fixed, broken)
+    probes: list[Path] = []
+    blocked = True
+
+    def probe(path: Path) -> DoctorCheck:
+        probes.append(path)
+        if blocked and path == paths.results_dir:
+            return DoctorCheck(DoctorStatus.FAIL, "directory probe write failed: permission denied")
+        return probe_directory_writable(path)
+
+    async def check(*args: str) -> list[str]:
+        before = paths.config_file.read_bytes()
+        stdout, stderr = StringIO(), StringIO()
+        code = await run_command(
+            build_parser().parse_args(["doctor", *args]),
+            paths,
+            environ=env,
+            doctor_runner=partial(run_doctor, directory_probe=probe),
+            stdout=stdout,
+            stderr=stderr,
+        )
+        assert paths.config_file.read_bytes() == before
+        assert stderr.getvalue() == ""
+        assert probes == [paths.socket_file.parent, paths.results_dir, paths.logs_dir]
+        probes.clear()
+        lines = stdout.getvalue().splitlines()
+        failures = [line.removeprefix("[fail] ") for line in lines if line.startswith("[fail] ")]
+        assert code == int(bool(failures))
+        count = len(failures)
+        if count:
+            noun = "check" if count == 1 else "checks"
+            assert lines[-1] == f"[info] {count} {noun} failed"
+        else:
+            assert lines[-1] == "[ok] all checks passed"
+        if not args:
+            assert len(lines) == count + 1
+        return failures
+
+    with (
+        patch.object(checks, "collect_config", wraps=collect_config) as collect,
+        patch.object(server, "resolve_config", wraps=resolve_config) as resolve,
+        patch.object(Runtime, "build", side_effect=AssertionError) as build,
+        patch.object(checks, "_probe_open_websearch_health", side_effect=AssertionError) as health,
+        patch.object(httpx.AsyncClient, "send", side_effect=AssertionError) as send,
+        patch("subprocess.Popen", side_effect=AssertionError) as launch,
+    ):
+        for index, (broken, fixed, _) in enumerate(_REPAIRS):
+            paths.config_file.write_text(source)
+            failures = await check()
+            assert await check("--verbose") == failures
+            assert failures[-1] == "directory probe write failed: permission denied"
+            shared = [msg.removeprefix("configuration invalid: ") for msg in failures[:-1]]
+            assert [msg.split()[0].rstrip(":") for msg in shared] == [
+                path for _, _, path in _REPAIRS[index:]
+            ]
+            if index == 0:
+                assert 'must change from "scrape" to "fetch"' in shared[0]
+                assert "request_timeout_seconds" in shared[1]
+            before = paths.config_file.read_bytes()
+            stdout, stderr = StringIO(), StringIO()
+            daemon = ForegroundDaemon(paths, environ=env)
+            async with asyncio.timeout(5):
+                result = await run_command(
+                    build_parser().parse_args(["start"]),
+                    paths,
+                    daemon_factory=Mock(return_value=daemon),
+                    stdout=stdout,
+                    stderr=stderr,
+                )
+            assert (result, stdout.getvalue(), stderr.getvalue()) == (1, "", shared[0] + "\n")
+            assert paths.config_file.read_bytes() == before
+            assert not daemon.ready.is_set() and daemon._runtime is None
+            assert not paths.socket_file.exists() and not (tmp_path / ".s.lock").exists()
+            assert collect.call_count == 2 * (index + 1) and resolve.call_count == index + 1
+            source = source.replace(broken, fixed)
+
+        assert source == _DISK_CONFIG
+        paths.config_file.write_text(source)
+        assert (
+            await check()
+            == await check("--verbose")
+            == ["directory probe write failed: permission denied"]
+        )
+        blocked = False
+        assert await check() == await check("--verbose") == []
+        assert collect.call_count == 2 * (len(_REPAIRS) + 2)
+        build.assert_not_called()
+        health.assert_not_called()
+        send.assert_not_called()
+        launch.assert_not_called()
 
 
 async def _failures(tmp_path: Path, source: str) -> list[str]:

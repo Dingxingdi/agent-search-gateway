@@ -266,6 +266,27 @@ async def _snapshot(config: ResolvedConfig, *, enabled: int) -> PublicInventory:
     return snapshot
 
 
+@pytest.mark.parametrize("field", ["endpoint", "protocol", "command", "credentials"])
+def test_agent_private_or_invalid_fields_reject_the_entire_inventory(field: str) -> None:
+    row = {"interface": "web"}
+    payload = {
+        "running": True,
+        "providers": {
+            "zenrows": {
+                "type": "native",
+                "instances": {"page": {"interface": "fetch", "endpoint": "fetch"}},
+            },
+            "antigravity": {
+                "type": "agent",
+                "instances": {"auto": row},
+            },
+        },
+    }
+    assert parse_inventory(json.dumps(payload)) is not None
+    row[field] = "private"
+    assert parse_inventory(json.dumps(payload)) is None
+
+
 async def test_inventory_roundtrip_requires_the_exact_llm_fields() -> None:
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     data["providers"].update(
