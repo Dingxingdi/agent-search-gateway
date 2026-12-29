@@ -7,7 +7,7 @@ from ..contracts.instances import InstanceKey, ProviderDefinition
 from ..credentials.retry import RetryPolicy
 from .connections import AgentCredential, ResolvedProvider, validate_connections
 from .declarations import check_migrations, validate_provider_tables, validate_public_capability
-from .diagnostics import AgentCommandTarget, ConfigIssue, Validation
+from .diagnostics import AgentCommandTarget, ConfigIssue, ConfigNote, Validation
 from .loader import ResolvedInputLimits, validate_globals
 from .references import ResolvedFetchLLM, validate_fetch_order, validate_processing_pools
 
@@ -49,7 +49,7 @@ class ValidationResult:
     issues: tuple[ConfigIssue, ...]
     config: ResolvedConfig | None
     targets: DependencyTargets = DependencyTargets()
-    notes: tuple[str, ...] = ()
+    notes: tuple[ConfigNote, ...] = ()
 
 
 def resolve_config(
@@ -93,8 +93,10 @@ def _validate(
         enabled_providers=facts.enabled_providers,
     )
     targets = DependencyTargets(http_modes=modes, commands=commands)
+    notes = tuple(validation.notes)
     if validation.issues:
-        return ValidationResult(validation.issues, None, targets)
+        return ValidationResult(validation.issues, None, targets, notes)
     assert retry is not None and limits is not None
     assert order is not None and pools is not None
-    return ValidationResult((), ResolvedConfig(providers, order, pools, retry, limits), targets)
+    config = ResolvedConfig(providers, order, pools, retry, limits)
+    return ValidationResult((), config, targets, notes)

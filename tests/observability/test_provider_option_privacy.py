@@ -153,7 +153,7 @@ async def test_status_doctor_and_failed_calls_hide_connection_and_agent_details(
             )
             adapter = GatewayAdapter(paths)
             async with _running_daemon(daemon):
-                doctor = await _filtering_cli(paths, ["doctor"])
+                doctor = await _filtering_cli(paths, ["doctor", "--verbose"])
                 assert doctor[0] == 0 and "configuration valid" in doctor[1]
                 status = await _filtering_cli(paths, ["status"])
                 assert status[0] == 0 and 'protocol="openai"' in status[1]

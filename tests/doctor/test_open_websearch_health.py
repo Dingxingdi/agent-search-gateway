@@ -195,7 +195,8 @@ enabled = true
     assert report.exit_code == 1
     assert report.checks[0].message == f"configuration invalid: {caught.value.message}"
     assert "providers.open_websearch.instances[2]" in report.checks[0].message
-    assert report.checks[1:] == tuple(
+    assert all(check.status is DoctorStatus.INFO for check in report.checks[1:-3])
+    assert report.checks[-3:] == tuple(
         DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
         for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
     )
@@ -727,7 +728,7 @@ async def test_doctor_checks_each_open_websearch_endpoint(
         ),
     )
     rendered = StringIO()
-    render_doctor(report, rendered)
+    render_doctor(report, rendered, verbose=True)
     assert all(
         value not in repr(report) and value not in rendered.getvalue()
         for value in (

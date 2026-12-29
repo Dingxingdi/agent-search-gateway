@@ -41,7 +41,7 @@ async def test_unsafe_environment_names_are_looked_up_exactly_but_never_printed(
         env[name] = "private-value"
     report = await run_doctor(paths, environ=env)
     output = StringIO()
-    render_doctor(report, output)
+    render_doctor(report, output, verbose=True)
     location = f"providers.{provider}.credentials[0].{field}"
     assert report.exit_code == int(not present)
     messages = [output.getvalue(), repr(report)]
@@ -78,7 +78,7 @@ async def test_provider_control_characters_are_escaped_only_for_diagnostics(
     env = {} if fault == "connection" else {environment_name(): "fixture"}
     report = await run_doctor(paths, environ=env)
     output = StringIO()
-    render_doctor(report, output)
+    render_doctor(report, output, verbose=True)
     assert report.exit_code == int(fault != "none")
     expected = r"providers.别名\x1b[31m\nX\u202e"
     if fault == "none":

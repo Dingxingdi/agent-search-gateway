@@ -107,6 +107,8 @@ def test_search_help_explains_absolute_jsonl_path(capsys: pytest.CaptureFixture[
         ("start", "Keep diagnostic output private."),
         ("stop", "An already stopped daemon also counts as success."),
         ("doctor", "An enabled open-webSearch dependency may receive a health check."),
+        ("doctor", "--verbose"),
+        ("doctor", "asg status"),
         ("status", "Takes no arguments. Makes no upstream calls."),
         ("search", "An empty file means no results."),
         ("fetch", "A URL can also return an unavailable message."),
@@ -1215,6 +1217,22 @@ async def test_status_cancellation_propagates(tmp_path: Path) -> None:
     assert stderr.getvalue() == ""
 
 
+def test_verbose_is_scoped_to_doctor() -> None:
+    parser = build_parser()
+    assert parser.parse_args(["doctor"]).verbose is False
+    assert parser.parse_args(["doctor", "--verbose"]).verbose is True
+    for argv in (
+        ["start"],
+        ["stop"],
+        ["status"],
+        ["search", "--keywords", "query"],
+        ["fetch", "https://example.com"],
+    ):
+        with pytest.raises(SystemExit) as caught:
+            parser.parse_args([*argv, "--verbose"])
+        assert caught.value.code == 2
+
+
 async def test_doctor_runs_locally_renders_all_checks_and_uses_report_exit_code(
     tmp_path: Path,
 ) -> None:
@@ -1250,7 +1268,7 @@ async def test_doctor_runs_locally_renders_all_checks_and_uses_report_exit_code(
     stdout = StringIO()
     stderr = StringIO()
     code = await run_command(
-        parser.parse_args(["doctor"]),
+        parser.parse_args(["doctor", "--verbose"]),
         paths,
         client=forbidden_client,
         daemon_factory=forbidden_daemon_factory,
@@ -1264,6 +1282,7 @@ async def test_doctor_runs_locally_renders_all_checks_and_uses_report_exit_code(
     assert code == 1
     assert stdout.getvalue() == (
         "[ok] configuration valid\n[info] synthetic configuration note\n[fail] synthetic failure\n"
+        "[info] 1 check failed\n"
     )
     assert stderr.getvalue() == ""
 
@@ -1297,7 +1316,7 @@ async def test_doctor_uses_process_environ_by_default_without_mutation(tmp_path:
     assert code == 0
     assert recorded_environ == original_environ
     assert dict(os.environ) == original_environ
-    assert stdout.getvalue() == "[ok] configuration valid\n"
+    assert stdout.getvalue() == "[ok] all checks passed\n"
     assert stderr.getvalue() == ""
 
 

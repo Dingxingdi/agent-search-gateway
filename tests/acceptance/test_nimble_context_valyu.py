@@ -184,11 +184,13 @@ async def test_doctor_checks_rest_credentials_without_network(
     if available:
         messages = [check.message for check in report.checks]
         assert messages.count("providers.valyu.credentials[0]: configuration valid") == 1
-        assert {
-            "providers.valyu.instances[0]: interface=web",
-            "providers.valyu.instances[1]: interface=academic",
-            "providers.valyu.instances[2]: interface=fetch",
-        } <= set(messages)
+        for index, (interface, endpoint) in enumerate(
+            (("web", "search"), ("academic", "search"), ("fetch", "contents"))
+        ):
+            assert (
+                f"providers.valyu.instances[{index}]: name={interface}, enabled=true, "
+                f"interface={interface}, endpoint={endpoint}"
+            ) in messages
 
 
 def _search_result(name: str) -> dict[str, object]:

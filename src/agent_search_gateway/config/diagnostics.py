@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Literal, ParamSpec, TypeVar
 
+from ..credentials.rate_limit import ResolvedRatePolicy
 from ..errors import ConfigFailure, ErrorCode
 
 _P = ParamSpec("_P")
@@ -48,11 +49,39 @@ class ConfigIssue:
         return diagnostic_text(" ".join(parts))
 
 
+@dataclass(frozen=True, slots=True)
+class InstanceNote:
+    path: str
+    name: str
+    enabled: bool
+    interface: str
+    endpoint: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyNote:
+    path: str
+    active: bool
+    strategy: str
+
+
+@dataclass(frozen=True, slots=True)
+class MemberNote:
+    path: str
+    active: bool
+    max_concurrency: int | None
+    rate_policy: ResolvedRatePolicy
+
+
+ConfigNote = InstanceNote | StrategyNote | MemberNote
+
+
 class Validation:
     """One ordered traversal. Unknown keys are identified only by source ordinal."""
 
     def __init__(self, mode: Literal["first", "collect"]) -> None:
         self.mode = mode
+        self.notes: list[ConfigNote] = []
         self._issues: dict[tuple[str, str, str | None, int | None], ConfigIssue] = {}
         self.explained: dict[str, set[str]] = {}
 

@@ -1,14 +1,80 @@
+from io import StringIO
 from pathlib import Path
 
 import pytest
 
 from agent_search_gateway.config import load_toml
-from agent_search_gateway.doctor import DoctorStatus
+from agent_search_gateway.doctor import DoctorStatus, render_doctor
 from agent_search_gateway.doctor import checks as doctor
 from agent_search_gateway.doctor.checks import run_doctor
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.doctor._support import environment_name, write_instance_config
 from tests.support.agent_cli import fake_agent_path
+
+
+@pytest.mark.parametrize("invalid", [False, True])
+async def test_verbose_preserves_valid_inactive_and_partial_declarations(
+    tmp_path: Path, invalid: bool
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    write_instance_config(paths.config_file)
+    with paths.config_file.open("a") as target:
+        target.write(
+            "[providers.antigravity]\n"
+            'credential_strategy = "fill_first"\n'
+            "[[providers.antigravity.credentials]]\n"
+            'command = "private-command"\npass_env = ["PRIVATE_ENV"]\n'
+            "max_concurrency = 3\nmin_interval_seconds = 0.125\n"
+        )
+        if invalid:
+            target.write(
+                "[[providers.antigravity.credentials]]\nmax_concurrency = 0\n"
+                '[[providers.antigravity.instances]]\nname = "broken"\n'
+                'interface = "invalid"\nenabled = false\n'
+            )
+        target.write(
+            "[[providers.antigravity.credentials]]\n"
+            "rate_limits = [{requests = 5, period_seconds = 12}]\n"
+            '[[providers.antigravity.instances]]\nname = "off\\nline"\n'
+            'interface = "web"\nenabled = false\n'
+            '[[providers.context_dev.instances]]\nname = "web_search"\n'
+            'interface = "web"\nendpoint = "search"\nenabled = false\n'
+            "[[providers.context_dev.credentials]]\nmax_concurrency = 4\n"
+        )
+    report = await run_doctor(
+        paths, environ={environment_name(): "private-value", "PRIVATE_ENV": "secret", "PATH": ""}
+    )
+    assert report.exit_code == int(invalid)
+    output = StringIO()
+    render_doctor(report, output, verbose=True)
+    details = output.getvalue()
+    assert "[info] providers.primary.instances[1]: name=doctor-web, enabled=true" in details
+    assert "providers.antigravity: credential_strategy=fill_first (inactive)" in details
+    index = int(invalid)
+    assert (
+        f"[info] providers.antigravity.instances[{index}]: "
+        r"name=off\nline, enabled=false, interface=web"
+    ) in details.splitlines()
+    assert (
+        "[info] providers.context_dev.instances[0]: name=web_search, enabled=false, "
+        "interface=web, endpoint=search"
+    ) in details.splitlines()
+    assert "[info] providers.context_dev.credentials[0]: max_concurrency=4" in details
+    assert "[ok] providers.context_dev" not in details
+    assert "[ok] providers.antigravity" not in details
+    assert "providers.antigravity.credentials[0]: max_concurrency=3" in details
+    assert "min_interval_seconds=0.125 (inactive)" in details
+    assert (
+        f"providers.antigravity.credentials[{index + 1}]: max_concurrency=unlimited, "
+        "rate_limits=[5 requests/12.0s]"
+    ) in details
+    if invalid:
+        assert "providers.antigravity.credentials[1].max_concurrency" in details
+        assert "[info] providers.antigravity.credentials[1]" not in details
+        assert "[info] providers.antigravity.instances[0]" not in details
+    for marker in ("private-command", "PRIVATE_ENV", "secret", "private-value", "test-model"):
+        assert marker not in details
+        assert marker not in repr(report)
 
 
 async def test_doctor_reports_configured_and_unlimited_credential_limits(

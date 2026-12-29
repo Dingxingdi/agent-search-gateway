@@ -48,13 +48,16 @@ async def test_doctor_matches_explicit_rows_without_rewriting_config(
     assert isinstance(providers, dict)
     expected = [
         DoctorCheck(
-            DoctorStatus.INFO, f"providers.{name}.instances[{index}]: interface={row['interface']}"
+            DoctorStatus.INFO,
+            f"providers.{name}.instances[{index}]: name={row['name']}, "
+            f"enabled={str(row['enabled']).lower()}, interface={row['interface']}"
+            + (f", endpoint={row['endpoint']}" if "endpoint" in row else ""),
         )
         for name, table in providers.items()
         for index, row in enumerate(table["instances"])
-        if row["enabled"]
     ]
-    assert len(expected) == 35
+    assert len(expected) == 67
+    assert sum("enabled=true" in item.message for item in expected) == 35
     assert [check for check in report.checks if ".instances[" in check.message] == expected
     assert "synthetic-" not in repr(report)
     assert sha256(paths.config_file.read_bytes()).digest() == before
@@ -163,7 +166,8 @@ async def test_doctor_rejects_mixed_search_defaults_before_runtime(
     report = await run_cli_doctor(paths, environ=environ)
     assert report.exit_code == 1
     assert report.checks[0].status is DoctorStatus.FAIL
-    assert report.checks[1:] == tuple(
+    assert all(check.status is DoctorStatus.INFO for check in report.checks[1:-3])
+    assert report.checks[-3:] == tuple(
         DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
         for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
     )
@@ -253,7 +257,8 @@ async def test_incomplete_defaults_prevent_startup(
     assert report.checks[0].status is DoctorStatus.FAIL
     assert path in report.checks[0].message
     assert "private-marker" not in repr(report)
-    assert report.checks[1:] == tuple(
+    assert all(check.status is DoctorStatus.INFO for check in report.checks[1:-3])
+    assert report.checks[-3:] == tuple(
         probe(directory)
         for directory in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
     )
@@ -585,10 +590,14 @@ async def test_doctor_checks_paper_effort_without_probing_new_services(
         assert report.exit_code == 0
         messages = [check.message for check in report.checks]
         assert (
-            "providers.alphaxiv.instances[0]: interface=academic" in messages
-            and "providers.alphaxiv.instances[1]: interface=fetch" in messages
-            and "providers.alphaxiv: credential_strategy=round_robin" in messages
-        )
+            "providers.alphaxiv.instances[0]: name=discover_papers, enabled=true, "
+            "interface=academic, endpoint=discover_papers"
+        ) in messages
+        assert (
+            "providers.alphaxiv.instances[1]: name=get_paper_content, enabled=true, "
+            "interface=fetch, endpoint=get_paper_content"
+        ) in messages
+        assert "providers.alphaxiv: credential_strategy=round_robin" in messages
         for key in (
             "providers.alphaxiv",
             "providers.epochal",
@@ -697,7 +706,8 @@ async def test_doctor_validates_second_credential_of_every_fetch_only_reference(
     assert report.exit_code == 1
     assert report.checks[0].status is DoctorStatus.FAIL
     assert "providers.fetch_only.credentials[1]" in report.checks[0].message
-    assert report.checks[1:] == tuple(
+    assert all(check.status is DoctorStatus.INFO for check in report.checks[1:-3])
+    assert report.checks[-3:] == tuple(
         DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
         for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
     )
@@ -729,7 +739,8 @@ async def test_doctor_reports_invalid_second_credential(
     assert report.checks[0].status is DoctorStatus.FAIL
     assert "providers.primary.credentials[1]" in report.checks[0].message
     assert "[REDACTED_SECRET]" not in repr(report)
-    assert report.checks[1:] == tuple(
+    assert all(check.status is DoctorStatus.INFO for check in report.checks[1:-3])
+    assert report.checks[-3:] == tuple(
         DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
         for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
     )
@@ -807,7 +818,7 @@ async def test_doctor_renders_member_checks_without_authentication_values(
         environ={environment_name(): first, second_name: second, email_name: email},
     )
     output = StringIO()
-    render_doctor(report, output)
+    render_doctor(report, output, verbose=True)
     rendered = output.getvalue()
     assert report.exit_code == int(invalid_member)
     assert "providers.primary.credentials[1]" in rendered
@@ -965,7 +976,8 @@ async def test_invalid_instances_match_startup_without_network(
         DoctorStatus.FAIL, f"configuration invalid: {caught.value.message}"
     )
     assert "private-marker" not in repr(report)
-    assert report.checks[1:] == tuple(
+    assert all(check.status is DoctorStatus.INFO for check in report.checks[1:-3])
+    assert report.checks[-3:] == tuple(
         DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
         for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
     )

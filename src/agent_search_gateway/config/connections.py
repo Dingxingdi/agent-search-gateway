@@ -15,7 +15,14 @@ from ..errors import ConfigFailure
 from ..observability import SecretValue
 from ..providers.agent.options import is_safe_agent_command
 from .declarations import ProviderDeclaration, ResolvedInstance, _config_policy
-from .diagnostics import AgentCommandTarget, ConfigIssue, Validation
+from .diagnostics import (
+    AgentCommandTarget,
+    ConfigIssue,
+    InstanceNote,
+    MemberNote,
+    StrategyNote,
+    Validation,
+)
 from .validation import (
     _AGENT_FIELDS,
     _LIMIT_FIELDS,
@@ -333,6 +340,7 @@ def _credential_members(
         member = validation.check(path, "table", _require_mapping, raw, path)
         if member is None:
             continue
+        before = validation.issue_count
         fields = _member_fields(member, path, options, allowed, references, validation)
         secrets = {}
         if active:
@@ -366,6 +374,8 @@ def _credential_members(
             bound = validation.check(path, "quota", _bind_quota, name, credential, quotas, path)
             if bound is not None:
                 credential = bound
+        if validation.issue_count == before and path not in validation.explained:
+            _note_member(path, active, credential, validation)
         credentials.append((path, credential))
     return credentials
 
@@ -475,6 +485,35 @@ def _agent_member(
     return command, AgentCredential(command, timeout, pass_env, limits.capacity, limits.policy)
 
 
+def _note_declaration(
+    declaration: ProviderDeclaration,
+    strategy: CredentialStrategy | None,
+    active: bool,
+    validation: Validation,
+) -> None:
+    """Project only validated display fields before inactive or partial data is dropped."""
+    if validation.mode != "collect":
+        return
+    for row in declaration.instances:
+        validation.notes.append(
+            InstanceNote(row.path, row.key.instance, row.enabled, row.interface, row.endpoint)
+        )
+    if strategy is not None:
+        validation.notes.append(StrategyNote(f"providers.{declaration.name}", active, strategy))
+
+
+def _note_member(
+    path: str,
+    active: bool,
+    credential: ResolvedCredential | AgentCredential,
+    validation: Validation,
+) -> None:
+    if validation.mode == "collect":
+        validation.notes.append(
+            MemberNote(path, active, credential.max_concurrency, credential.rate_policy)
+        )
+
+
 def _bind_agent(
     declaration: ProviderDeclaration,
     table: Mapping[str, object],
@@ -488,6 +527,7 @@ def _bind_agent(
     strategy = validation.check(
         f"{label}.credential_strategy", "strategy", _resolve_credential_strategy, table, label
     )
+    _note_declaration(declaration, strategy, active, validation)
     path = f"{label}.credentials"
     rows = validation.table_array(table.get("credentials", []), path)
     if active and rows == [] and _AGENT_FIELDS.isdisjoint(table):
@@ -502,6 +542,7 @@ def _bind_agent(
             if active and command is not None:
                 commands.append(AgentCommandTarget(declaration.name, index, command))
             if credential is not None:
+                _note_member(member_path, active, credential, validation)
                 members.append(credential)
     if validation.issue_count != before or strategy is None:
         return None
@@ -532,6 +573,7 @@ def _bind_provider(
     use_proxy, strategy, options = _provider_settings(
         declaration.name, table, definition, validation
     )
+    _note_declaration(declaration, strategy, active, validation)
     if active and use_proxy is not None:
         modes[use_proxy] = None
     members = _credential_members(

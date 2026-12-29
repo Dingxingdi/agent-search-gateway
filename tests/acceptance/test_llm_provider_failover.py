@@ -1832,7 +1832,7 @@ api_key_env = "MEMBER_1"
     env = {environment_name(): "offline-key-original", **_ENV}
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    code, stdout, stderr = await _filtering_cli(paths, ["doctor"])
+    code, stdout, stderr = await _filtering_cli(paths, ["doctor", "--verbose"])
     assert (code, stderr) == (0, "")
     for label in ("primary.credentials[0]", "primary.credentials[1]", "searchonly.credentials[0]"):
         assert f"providers.{label}: configuration valid" in stdout

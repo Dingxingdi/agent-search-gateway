@@ -80,9 +80,14 @@ async def test_doctor_is_independent_of_gateway_socket_state(
             DoctorCheck(DoctorStatus.OK, "configuration valid"),
             DoctorCheck(
                 DoctorStatus.INFO,
-                "providers.primary.instances[0]: interface=processing",
+                "providers.primary.instances[0]: name=processing, enabled=true, "
+                "interface=processing, endpoint=chat_completions",
             ),
-            DoctorCheck(DoctorStatus.INFO, "providers.primary.instances[1]: interface=web"),
+            DoctorCheck(
+                DoctorStatus.INFO,
+                "providers.primary.instances[1]: name=doctor-web, enabled=true, "
+                "interface=web, endpoint=chat_completions",
+            ),
             DoctorCheck(
                 DoctorStatus.INFO,
                 "providers.primary: credential_strategy=round_robin",
