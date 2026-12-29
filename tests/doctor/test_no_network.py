@@ -89,7 +89,7 @@ async def test_doctor_agent_default_model_and_missing_command_stay_local(
     write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[providers.antigravity]\n"
+            "[[providers.antigravity.credentials]]\n"
             'command = "/missing/agy"\n'
             '[[providers.antigravity.instances]]\nname = "web"\n'
             'interface = "web"\nenabled = true\n'

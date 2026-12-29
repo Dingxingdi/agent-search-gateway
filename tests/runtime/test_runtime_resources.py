@@ -644,7 +644,7 @@ async def test_native_options_cannot_replace_runtime_arguments(
         {**runtime_environment(), "CONTACT": "tester@example.test", "BRAVE": "fixture"},
     )
     first, *rest = config.providers
-    (member,) = first.credentials
+    (member,) = first.http_credentials
     options = {**member.options, reserved_key: "PRIVATE_OVERRIDE"}
     broken = replace(first, credentials=(replace(member, options=options),))
     client = CountingAsyncClient()

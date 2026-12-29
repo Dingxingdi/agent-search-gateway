@@ -947,7 +947,7 @@ async def test_runtime_exhausted_web_rate_allows_separate_llm_and_agent(tmp_path
     providers.update(
         {
             "antigravity": {
-                "command": str(command),
+                "credentials": [{"command": str(command)}],
                 "instances": [{"interface": "web", "name": "web", "enabled": True}],
             }
         }
@@ -1198,7 +1198,7 @@ async def test_runtime_assembles_credentialless_jina_fetch_provider(
     )
     resolved = resolve_config(raw, registry, runtime_environment())
     [jina_config] = (p for p in resolved.providers if p.name == "jina")
-    assert jina_config.credentials[0].api_key is None
+    assert jina_config.http_credentials[0].api_key is None
     clients: list[CountingAsyncClient] = []
 
     def client_factory(**kwargs: object) -> httpx.AsyncClient:
@@ -1420,7 +1420,7 @@ async def test_parallel_pool_overrides_one_call_without_changing_defaults(tmp_pa
     config = resolve_config(runtime_config(), builtin_definitions(), runtime_environment())
     parallel = next(provider for provider in config.providers if provider.name == "parallel")
     assert {item.interface for item in parallel.instances} == {"web", "fetch"}
-    assert parallel.credentials[0].options == {"api_url": "https://parallel.example.test"}
+    assert parallel.http_credentials[0].options == {"api_url": "https://parallel.example.test"}
     runtime = await Runtime.build(
         config,
         RuntimePaths.from_home(tmp_path),
@@ -1481,7 +1481,7 @@ async def test_runtime_rejects_reserved_web_adapter_kwargs(
     if reserved_key == "secret":
         # Also verify the runtime guard when a custom registration supplies this option.
         first, *rest = resolved.providers
-        member = replace(first.credentials[0], options={reserved_key: "override"})
+        member = replace(first.http_credentials[0], options={reserved_key: "override"})
         resolved = replace(resolved, providers=(replace(first, credentials=(member,)), *rest))
 
     client = CountingAsyncClient()
@@ -1915,9 +1915,9 @@ async def test_runtime_search_reuses_members_across_entries_and_fetch(tmp_path: 
     providers.update(
         {
             "antigravity": {
-                "command": str(command),
-                "max_concurrency": 1,
-                "timeout_seconds": 10,
+                "credentials": [
+                    {"command": str(command), "max_concurrency": 1, "timeout_seconds": 10}
+                ],
                 "instances": [
                     {"interface": "web", "name": "web", "enabled": True, "model": "agent-model"}
                 ],
@@ -2400,7 +2400,7 @@ async def test_runtime_native_missing_api_url_fails_at_startup_and_closes_client
     members[missing_member]["api_url"] = "https://valid.example.test"
     resolved = resolve_config(raw, registry, runtime_environment())
     first, *rest = resolved.providers
-    credentials = list(first.credentials)
+    credentials = list(first.http_credentials)
     credentials[missing_member] = replace(credentials[missing_member], options={})
     resolved = replace(resolved, providers=(replace(first, credentials=tuple(credentials)), *rest))
     assert len(resolved.providers[0].credentials) == 2

@@ -156,7 +156,8 @@ async def test_fetch_options_preflight_all_enabled_instances_and_transports(
         for name in ("first", "tail")
     )
     data["providers"]["antigravity"] = {
-        "instances": [{"name": "read", "interface": "fetch", "enabled": True}]
+        "credentials": [{}],
+        "instances": [{"name": "read", "interface": "fetch", "enabled": True}],
     }
     credentials = [
         {"api_url": "https://native.test", "api_key_env": "DIRECT"},
@@ -355,7 +356,7 @@ async def test_mixed_search_rejects_every_call_when_last_pair_forbids_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     providers: dict[str, object] = {
-        "antigravity": {"instances": [{"name": "web", "interface": "web"}]},
+        "antigravity": {"credentials": [{}], "instances": [{"name": "web", "interface": "web"}]},
         "mixed": {
             "type": "llm",
             "credentials": _members("mixed", 1, api_key_env="KEY"),

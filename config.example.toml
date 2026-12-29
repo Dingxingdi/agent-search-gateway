@@ -1055,8 +1055,11 @@ instance = "processing"
 # Agent and LLM search are independent; all four fetch_llm stages must still resolve.
 # Install/authenticate agy and select its saved default model before using Agent search.
 [providers.antigravity]
+credential_strategy = "round_robin"
+
+[[providers.antigravity.credentials]]
 command = "agy"           # One executable name/path, not a shell command with flags.
-max_concurrency = 1       # Shared by all enabled Antigravity interfaces.
+max_concurrency = 1       # Per credential, shared by all enabled interfaces.
 # rate_limits and min_interval_seconds count CLI spawns across all interfaces.
 # Representable finite positive seconds; default 300, no Gateway-imposed maximum.
 # Each agy call keeps its configured timeout and Python +5-second protection after quota.

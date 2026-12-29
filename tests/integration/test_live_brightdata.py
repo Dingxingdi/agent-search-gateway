@@ -384,7 +384,7 @@ async def _run_case(
 ) -> dict[str, Any]:
     probe = _Probe(stage)
     (provider,) = (p for p in config.providers if p.kind == "native")
-    (member,) = provider.credentials
+    (member,) = provider.http_credentials
     secret, zone = member.api_key, member.options[stage + "_zone"]
     if secret is None or not isinstance(zone, str):
         raise _Rejected("missing_key_or_zones")

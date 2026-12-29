@@ -142,6 +142,9 @@ enabled = true
 extra_body.extract_effort = "normal"
 
 [providers.antigravity]
+credential_strategy = "round_robin"
+
+[[providers.antigravity.credentials]]
 command = "agy"
 timeout_seconds = 300
 pass_env = []
@@ -527,7 +530,7 @@ Both providers use the standard Judge and Safety checks for readable text. CLI `
 
 One daemon shares HTTP quotas by the resolved API key value, regardless of provider, environment name, member, proxy or endpoint. Anonymous members share by service. For `open_websearch`, the normalized instance URL determines the group. Every member of a group must specify the same limits. Windows compare by value, independent of order. Omitting a configured limit on one member is a configuration error.
 
-Each HTTP credential accepts independently optional `rate_limits`, `min_interval_seconds` and `max_concurrency`. Windows contain a positive integer `requests` count and positive `period_seconds`; minimum intervals space physical attempts. Every physical HTTP attempt counts, including parallel endpoint calls and retries. Capacity counts a logical operation including internal retries. Omitted limits impose no static cap. A valid HTTP 429 `Retry-After` extends the shared cooldown even after a final attempt. HTTPX has unlimited active connections; its 20 idle keepalive connections are not an active-work limit. Antigravity limits cover all its interfaces and count process starts; Agent has no HTTP credentials or multi-account fallback. See the [provider rate reference](provider-rate-limits.md) for 40 native providers, 65 endpoints and 68 endpoint/interface combinations and explicit example policies; these examples are not runtime defaults or live verification.
+Each HTTP credential accepts independently optional `rate_limits`, `min_interval_seconds` and `max_concurrency`. Windows contain a positive integer `requests` count and positive `period_seconds`; minimum intervals space physical attempts. Every physical HTTP attempt counts, including parallel endpoint calls and retries. Capacity counts a logical operation including internal retries. Omitted limits impose no static cap. A valid HTTP 429 `Retry-After` extends the shared cooldown even after a final attempt. HTTPX has unlimited active connections; its 20 idle keepalive connections are not an active-work limit. Each Antigravity credential limits process starts across all its interfaces. Its limits are independent of HTTP credentials and of other entries, even for the same executable. See the [provider rate reference](provider-rate-limits.md) for 40 native providers, 65 endpoints and 68 endpoint/interface combinations and explicit example policies; these examples are not runtime defaults or live verification.
 
 `[retry].request_timeout_seconds` bounds credential selection waiting across rate and capacity checks. Rechecks consume the same budget. The scheduler and first send share the selected candidate's remaining wait budget. Existing per-attempt HTTP timeouts and Retry-After handling remain in effect; no new whole-operation deadline is added.
 
@@ -598,9 +601,14 @@ preserve all four old resolved stage invocations without any public pool.
 ### Agent search contract
 
 Select Antigravity with `"antigravity":[{"instance":"web"}]` inside
-the `providers` map. Under `[providers.antigravity]`, `command`,
-`max_concurrency`, `timeout_seconds` and `pass_env` follow the documented types,
-defaults and bounds in the README.
+the `providers` map. Put `credential_strategy` on `[providers.antigravity]`.
+The default is `round_robin`, with `fill_first` also supported. Every enabled
+instance shares this provider's pool. At least one explicit
+`[[providers.antigravity.credentials]]` table is required when active.
+Move `command`, `timeout_seconds`, `pass_env`, `max_concurrency`,
+`rate_limits` and `min_interval_seconds` into the first credential and remove
+them from the root. Each member defaults to `agy`, 300 seconds, no extra
+environment variables and no concurrency or rate limit.
 Proxy variables, like other extra environment variables, must exist in the daemon's
 environment and be explicitly named in `pass_env`; the gateway does not assign their
 values or load shell startup files. Configure the uppercase and/or lowercase
@@ -613,7 +621,9 @@ configuration.
 The selected instance supplies its model. Without one, the Harness uses its saved default.
 Agent calls can produce Web results, papers or Fetch content according to the enabled interface. An Agent-only Search configuration still
 requires valid configuration for all four Fetch LLM stages.
-Agent execution is a fresh noninteractive process per invocation, without gateway retries. The
+Each process is noninteractive. Execution failures may switch to another member.
+Each member runs at most once per instance call. Waiting for available credentials
+shares one `retry.request_timeout_seconds` budget across members. The
 configured single-process deadline and output limits apply. `timeout_seconds` defaults
 to 300 and accepts representable finite positive numbers without a Gateway-imposed
 upper bound. Each agy invocation still receives that timeout and has Python protection
@@ -751,7 +761,7 @@ HTTP credential operations, capacity and rate gates use the logical provider nam
 a namespace (web, academic, oa, or llm), and a zero-based `credential_index`.
 Selection, fallback, exhaustion, waiting and cancellation events omit the index when
 no member is known. These fields do not expose authentication values, and are not
-part of public result rows. Agent alias gates have no HTTP credential index.
+part of public result rows. Agent pool events use namespace `agent` and the selected credential index when known.
 `url_state_committed` records only completed, atomic URL-state changes, never an
 uncommitted transition or the page body.
 

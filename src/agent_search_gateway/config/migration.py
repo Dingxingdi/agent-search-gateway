@@ -5,6 +5,7 @@ from collections.abc import Iterator, Mapping
 from ..contracts.instances import ProviderDefinition
 from .diagnostics import ConfigIssue, Validation
 from .validation import (
+    _AGENT_FIELDS,
     _CONNECTION_FIELDS,
     _CREDENTIAL_FIELDS,
     _NATIVE_INSTANCE_FIELDS,
@@ -124,23 +125,33 @@ def check_setting_locations(
     *,
     agent: bool,
 ) -> None:
-    if not agent:
+    if agent:
+        moved = [key for key in table if key in _AGENT_FIELDS]
+        if moved:
+            validation.explained.setdefault(label, set()).update(moved)
+            paths = ", ".join(f"{label}.{key}" for key in moved)
+            reason = f"Move {paths} to the first [[{label}.credentials]] table."
+            validation.add(ConfigIssue(f"{label}.{moved[0]}", "location", reason))
+    else:
         for key in table:
             if key in _CREDENTIAL_FIELDS:
                 _check_credential_field(key, label, label, validation)
-        for path, member in _table_rows(table, label, "credentials"):
-            for key in member:
-                if key in _CONNECTION_FIELDS:
-                    validation.explain(path, key, f"{path}.{key} belongs in {label}.")
-                elif key in _REFERENCE_ALIASES:
-                    target = _REFERENCE_ALIASES[key]
-                    reason = f"{path}.{key} is not allowed. Configure {path}.{target} instead."
-                    validation.explain(path, key, reason)
-                    if target not in member:
-                        validation.explained[path].add(target)
+    for path, member in _table_rows(table, label, "credentials"):
+        for key in member:
+            if key == "credential_strategy" or (not agent and key in _CONNECTION_FIELDS):
+                validation.explain(path, key, f"{path}.{key} belongs in {label}.")
+            elif not agent and key in _REFERENCE_ALIASES:
+                target = _REFERENCE_ALIASES[key]
+                reason = f"{path}.{key} is not allowed. Configure {path}.{target} instead."
+                validation.explain(path, key, reason)
+                if target not in member:
+                    validation.explained[path].add(target)
     for path, row in _table_rows(table, label, "instances"):
         for key in row:
-            if not agent and key in _CREDENTIAL_FIELDS:
+            if agent and key in _AGENT_FIELDS:
+                reason = f"{path}.{key} belongs in [[{label}.credentials]]."
+                validation.explain(path, key, reason)
+            elif not agent and key in _CREDENTIAL_FIELDS:
                 _check_credential_field(key, path, label, validation)
             # Injected providers may also register a connection option named "name".
             elif key in settings and key not in _NATIVE_INSTANCE_FIELDS:

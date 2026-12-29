@@ -285,7 +285,7 @@ async def test_agent_fetch_uses_its_bound_model_without_http(
     )
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     data["providers"]["antigravity"] = {
-        "command": str(command),
+        "credentials": [{"command": str(command)}],
         "instances": [{"name": "read", "interface": "fetch", "enabled": True, "model": "chosen"}],
     }
     transport, sent = recording_response_transport(500, b"")

@@ -115,7 +115,7 @@ def test_arxiv_oa_resolver_uses_its_own_registered_options() -> None:
         catalog=registry,
     )
     assert [i.interface for i in resolver.instances if i.enabled] == ["resolve"]
-    assert resolver.credentials[0].options == {"max_results": 200}
+    assert resolver.http_credentials[0].options == {"max_results": 200}
 
 
 def test_enabled_openalex_requires_api_key_environment_name(
@@ -217,15 +217,15 @@ def test_enabled_openalex_resolves_api_key_and_optional_contact(with_contact: bo
         {"providers": {"openalex": table}},
         environment,
     ).providers
-    assert provider.credentials[0].api_key is not None
-    assert provider.credentials[0].api_key.reveal() == "[REDACTED_SECRET]"
+    assert provider.http_credentials[0].api_key is not None
+    assert provider.http_credentials[0].api_key.reveal() == "[REDACTED_SECRET]"
     assert "[REDACTED_SECRET]" not in repr(provider)
     if with_contact:
-        assert provider.credentials[0].contact_email is not None
-        assert provider.credentials[0].contact_email.reveal() == "research@example.test"
+        assert provider.http_credentials[0].contact_email is not None
+        assert provider.http_credentials[0].contact_email.reveal() == "research@example.test"
     else:
-        assert provider.credentials[0].contact_email is None
-    assert dict(provider.credentials[0].options) == {}
+        assert provider.http_credentials[0].contact_email is None
+    assert dict(provider.http_credentials[0].options) == {}
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -256,7 +256,7 @@ def test_valyu_academic_credentials_are_resolved_per_member(enabled: bool) -> No
     )
     assert [(i.interface, i.enabled) for i in provider.instances] == [("academic", enabled)]
     if enabled:
-        a, b = provider.credentials
+        a, b = provider.http_credentials
         assert provider.credential_strategy == "fill_first"
         assert provider.use_proxy is False
         assert [c.options["api_url"] for c in (a, b)] == [m["api_url"] for m in members]
@@ -338,10 +338,10 @@ def test_academic_config_supports_none_optional_and_required_modes() -> None:
         "required",
         "postprocessor",
     ]
-    assert resolved.providers[0].credentials[0].api_key is None
-    assert resolved.providers[1].credentials[0].api_key is None
-    assert resolved.providers[2].credentials[0].api_key is not None
-    assert resolved.providers[2].credentials[0].contact_email is not None
+    assert resolved.providers[0].http_credentials[0].api_key is None
+    assert resolved.providers[1].http_credentials[0].api_key is None
+    assert resolved.providers[2].http_credentials[0].api_key is not None
+    assert resolved.providers[2].http_credentials[0].contact_email is not None
 
 
 @pytest.mark.parametrize(
@@ -526,7 +526,7 @@ def test_unpaywall_is_optional_but_enabled_instance_requires_contact() -> None:
         connect(data, {}, catalog=registry)
     (resolved,) = connect(data, {"CONTACT_ENV": "test@example.test"}, catalog=registry)
     assert [i.interface for i in resolved.instances if i.enabled] == ["resolve"]
-    assert resolved.credentials[0].contact_email is not None
+    assert resolved.http_credentials[0].contact_email is not None
 
     registry["other"] = replace(
         registry["unpaywall"], name="other", allowed_config_keys=frozenset(), contact="none"
@@ -620,7 +620,7 @@ def test_academic_and_oa_rate_policy_values(
     assert {i.interface for i in provider.instances if i.enabled} == (
         {"academic"} if kind == "academic" else {"resolve"}
     )
-    assert dict(provider.credentials[0].options) == {"api_url": "https://example.test"}
+    assert dict(provider.http_credentials[0].options) == {"api_url": "https://example.test"}
 
 
 @pytest.mark.parametrize("kind", ["academic", "oa"])
@@ -911,7 +911,7 @@ def test_academic_and_oa_provider_use_proxy_defaults_and_boolean_values(
         assert provider.use_proxy is expected
         assert provider.active is enabled
         if enabled:
-            assert dict(provider.credentials[0].options) == {
+            assert dict(provider.http_credentials[0].options) == {
                 "api_url": "https://provider.example.test"
             }
         if not enabled:
@@ -926,7 +926,7 @@ def test_academic_and_oa_provider_use_proxy_defaults_and_boolean_values(
             assert [i.interface for i in resolver.instances if i.enabled] == ["resolve"]
             assert resolver.use_proxy is expected
             assert resolver.active
-            assert dict(resolver.credentials[0].options) == {
+            assert dict(resolver.http_credentials[0].options) == {
                 "api_url": "https://provider.example.test"
             }
         else:
@@ -999,10 +999,10 @@ def test_config_accepts_arxiv_search_options(enabled: bool, option: str, value: 
         return
     if option == "query_fields":
         assert isinstance(value, list)
-        assert provider.credentials[0].options == {option: tuple(value)}
+        assert provider.http_credentials[0].options == {option: tuple(value)}
         assert provider.instances[0].defaults == {}
     else:
-        assert provider.credentials[0].options == {}
+        assert provider.http_credentials[0].options == {}
         assert provider.instances[0].defaults == fields
         policy = registry["arxiv"].endpoints["query"].bindings["academic"].policy
         assert policy is not None
@@ -1028,7 +1028,7 @@ def test_config_omitted_arxiv_search_options_remain_empty() -> None:
         },
         {},
     ).providers
-    assert dict(provider.credentials[0].options) == {}
+    assert dict(provider.http_credentials[0].options) == {}
     assert provider.instances[0].defaults == {}
 
 
@@ -1218,17 +1218,20 @@ def test_academic_and_oa_validate_all_credentials(kind: str) -> None:
         pytest.fail(f"valid ordered credentials must resolve: {exc}")
     assert provider.credential_strategy == "fill_first"
     assert isinstance(provider.credentials, tuple)
-    assert [dict(c.options) for c in provider.credentials] == [
+    assert [dict(c.options) for c in provider.http_credentials] == [
         {"api_url": "https://first.example.test"},
         {"api_url": "https://second.example.test"},
     ]
-    assert [c.contact_email_env for c in provider.credentials] == ["FIRST_EMAIL", "SECOND_EMAIL"]
-    assert [c.contact_email.reveal() for c in provider.credentials if c.contact_email] == [
+    assert [c.contact_email_env for c in provider.http_credentials] == [
+        "FIRST_EMAIL",
+        "SECOND_EMAIL",
+    ]
+    assert [c.contact_email.reveal() for c in provider.http_credentials if c.contact_email] == [
         "first@example.test",
         "second@example.test",
     ]
     assert [c.max_concurrency for c in provider.credentials] == [7, 7]
-    assert provider.credentials[0].quota_ref is provider.credentials[1].quota_ref
+    assert provider.http_credentials[0].quota_ref is provider.http_credentials[1].quota_ref
     members[0].pop("max_concurrency")
     with pytest.raises(ConfigFailure, match="max_concurrency"):
         connect(
@@ -1472,7 +1475,7 @@ def test_academic_and_oa_anonymous_limits_must_agree(kind: str, fields: dict[str
             catalog=_resolver_catalog(),
         )
         assert [i.interface for i in provider.instances if i.enabled] == ["resolve"]
-    first, second = provider.credentials
+    first, second = provider.http_credentials
     assert first.max_concurrency == fields.get("max_concurrency")
     assert len(first.rate_policy.windows) == len(fields.get("rate_limits", []))  # type: ignore[arg-type]
     assert first.rate_policy.min_interval_seconds == fields.get("min_interval_seconds")
@@ -1572,11 +1575,14 @@ def test_arxiv_credentials_inherit_compiler_settings_only() -> None:
         {},
     ).providers
     assert provider.instances[0].defaults == {"max_results": 10}
-    for member in provider.credentials:
+    for member in provider.http_credentials:
         assert member.api_key is None
         assert member.options["query_fields"] == ("ti", "abs")
         assert set(member.options) == {"api_url", "query_fields"}
-    assert provider.credentials[0].options["api_url"] != provider.credentials[1].options["api_url"]
+    assert (
+        provider.http_credentials[0].options["api_url"]
+        != provider.http_credentials[1].options["api_url"]
+    )
 
 
 def test_openalex_credentials_validate_second_required_key() -> None:

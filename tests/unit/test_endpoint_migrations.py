@@ -74,7 +74,7 @@ def test_nimble_migration_leaves_other_bases_unchanged(provider: str, base: str)
         }
     )
     config = resolve_config(data, builtin_definitions(), runtime_environment())
-    [member] = next(p for p in config.providers if p.name == provider).credentials
+    [member] = next(p for p in config.providers if p.name == provider).http_credentials
     assert member.options["api_url"] == base
 
 

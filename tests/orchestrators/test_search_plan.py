@@ -56,7 +56,10 @@ async def test_invalid_ineligible_final_instance_prevents_every_dispatch(
             ],
         },
         **data["providers"],
-        "antigravity": {"instances": [{"name": "web", "interface": "web", "enabled": True}]},
+        "antigravity": {
+            "credentials": [{}],
+            "instances": [{"name": "web", "interface": "web", "enabled": True}],
+        },
         "unpaywall": {
             "credentials": [{"contact_email_env": "OA"}],
             "instances": [
@@ -146,7 +149,8 @@ async def test_generated_instances_validate_without_question_and_own_their_defau
         }
     )
     data["providers"]["antigravity"] = {
-        "instances": [{"name": "web", "interface": "web", "enabled": True}]
+        "credentials": [{}],
+        "instances": [{"name": "web", "interface": "web", "enabled": True}],
     }
     config = resolve_config(data, builtin_definitions(), {"POST_KEY": "model"})
     transport, sent = recording_response_transport(500, b"")
@@ -548,9 +552,10 @@ async def idle_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Async
                 "credentials": [paid],
             },
             "antigravity": {
+                "credentials": [{}],
                 "instances": [
                     {"name": "web", "interface": "web", "enabled": True, "model": "PRIVATE"}
-                ]
+                ],
             },
         },
         "fetch_llm": {"providers": [{"provider": "main", "instance": "processing"}]},

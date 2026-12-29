@@ -121,6 +121,9 @@ model = "local_model"
 enabled = true
 
 [providers.antigravity]
+credential_strategy = "round_robin"
+
+[[providers.antigravity.credentials]]
 command = "agy"
 max_concurrency = 1
 

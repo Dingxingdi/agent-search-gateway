@@ -14,6 +14,7 @@ import pytest
 
 import agent_search_gateway
 from agent_search_gateway.cli.parser import build_parser, request_from_args
+from agent_search_gateway.config import AgentCredential
 from agent_search_gateway.config.connections import ResolvedProvider as InstanceProvider
 from agent_search_gateway.config.loader import load_toml, resolve_retry_policy
 from agent_search_gateway.config.resolve import ResolvedConfig as InstanceConfig
@@ -329,7 +330,10 @@ def test_disabled_templates_preserve_existing_provider_settings() -> None:
                 assert replace(current_row, policy=None) == replace(previous_row, policy=None)
             else:
                 assert current_row == previous_row
-        for left, right in zip(new.credentials, old.credentials, strict=True):
+        if new.kind == "agent":
+            assert new.credentials == old.credentials
+            continue
+        for left, right in zip(new.http_credentials, old.http_credentials, strict=True):
             assert replace(left, api_key=None, contact_email=None) == replace(
                 right, api_key=None, contact_email=None
             )
@@ -484,7 +488,7 @@ async def test_example_config_resolves_each_credential_with_stub_secrets(
     config = resolve_instances(raw, registry, _stub_environment(raw))
     enabled = [p for p in config.providers if p.kind == "native" and p.active]
     assert all(provider.credentials for provider in enabled)
-    assert all(bool(p.credentials) == p.active for p in config.providers if p.kind != "agent")
+    assert all(bool(p.credentials) == p.active for p in config.providers)
     web, processing = _configured(config, "openai_main").instances
     search = web.invocation
     public = processing.invocation
@@ -598,14 +602,16 @@ def test_documented_native_llm_examples_resolve(
 
     provider = _configured(config, alias)
     assert {(row.protocol, row.endpoint) for row in provider.instances} == {(protocol, endpoint)}
-    (credential,) = provider.credentials
+    (credential,) = provider.http_credentials
     assert credential.options["api_url"] == base_url
     assert credential.api_key_env == env_name
     assert credential.api_key is not None
     invocation = provider.instances[0].invocation
     assert isinstance(invocation, LLMInvocation)
     if alias == "openai_responses":
-        assert credential.quota_ref is _configured(config, "openai_main").credentials[0].quota_ref
+        assert (
+            credential.quota_ref is _configured(config, "openai_main").http_credentials[0].quota_ref
+        )
     assert invocation.model.strip()
     assert invocation.extra_body == options
 
@@ -827,7 +833,7 @@ async def test_free_fragment_doctor_and_shared_anonymous_limits(tmp_path: Path) 
     config = resolve_instances(load_toml(paths.config_file), builtin_definitions(), env)
     provider = _configured(config, "youcom")
     assert len(provider.credentials) == 2
-    first, second = provider.credentials
+    first, second = provider.http_credentials
     assert first.api_key is second.api_key is None
     assert first.max_concurrency == 2
     assert first.rate_policy.min_interval_seconds == 0.5
@@ -1101,12 +1107,12 @@ def test_example_input_limits_and_provider_rate_policies() -> None:
         capacity = provider.credentials[0].max_concurrency
         assert capacity == capacities.get(provider.name), provider.name
         assert {"rate_limits", "min_interval_seconds", "max_concurrency"}.isdisjoint(
-            provider.credentials[0].options
+            provider.http_credentials[0].options
         )
 
     openalex = _configured(resolved, "openalex")
-    assert openalex.credentials[0].api_key_env == "OPENALEX_API_KEY"
-    assert openalex.credentials[0].api_key is not None
+    assert openalex.http_credentials[0].api_key_env == "OPENALEX_API_KEY"
+    assert openalex.http_credentials[0].api_key is not None
     assert not _configured(resolved, "unpaywall").active
     resolvers = tables
     unpaywall = resolvers["unpaywall"]
@@ -1118,7 +1124,7 @@ def test_example_input_limits_and_provider_rate_policies() -> None:
     assert [(w.requests, w.period_seconds) for w in enabled.credentials[0].rate_policy.windows] == [
         (100000, 86400)
     ]
-    assert "rate_limits" not in enabled.credentials[0].options
+    assert "rate_limits" not in enabled.http_credentials[0].options
 
 
 def test_agent_example_config_matches_documented_command() -> None:
@@ -1128,14 +1134,9 @@ def test_agent_example_config_matches_documented_command() -> None:
     resolved = resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
     agent = _configured(resolved, "antigravity")
     assert agent.instances[0].invocation == AgentInvocation("antigravity")
-    provider = agent.agent
-    assert provider is not None
-    assert (provider.name, provider.harness, provider.command) == (
-        "antigravity",
-        "antigravity",
-        "agy",
-    )
-    assert (provider.max_concurrency, provider.timeout_seconds, provider.pass_env) == (1, 300.0, ())
+    assert agent.name == "antigravity" and agent.kind == "agent"
+    assert agent.credential_strategy == "round_robin"
+    assert agent.credentials == (AgentCredential("agy", 300.0, (), 1),)
     agents = raw["providers"]
     assert isinstance(agents, dict)
     search = agents["antigravity"]["instances"][0]
@@ -1162,17 +1163,17 @@ def test_agent_example_config_matches_documented_command() -> None:
 def test_documented_agent_timeout_policy_matches_config() -> None:
     raw = load_toml(_ROOT / "config.example.toml")
     resolved = resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
-    default_provider = _configured(resolved, "antigravity").agent
-    assert default_provider is not None
+    (default_provider,) = _configured(resolved, "antigravity").credentials
+    assert isinstance(default_provider, AgentCredential)
     assert default_provider.timeout_seconds == 300.0
     providers = raw["providers"]
     assert isinstance(providers, dict)
     provider = providers["antigravity"]
     assert isinstance(provider, dict)
-    provider["timeout_seconds"] = 7200
+    provider["credentials"][0]["timeout_seconds"] = 7200
     extended = resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
-    agent = _configured(extended, "antigravity").agent
-    assert agent is not None and agent.timeout_seconds == 7200.0
+    (agent,) = _configured(extended, "antigravity").credentials
+    assert isinstance(agent, AgentCredential) and agent.timeout_seconds == 7200.0
 
     readme = (_ROOT / "README.md").read_text(encoding="utf-8")
     section = readme.split("## Agent search", 1)[1].split("\n## ", 1)[0]
@@ -1364,9 +1365,11 @@ async def test_migration_examples_select_the_documented_instances(
 
     (declarations,) = re.findall(r"```toml\n(.*?)```", example(readme), re.S)
     raw = tomllib.loads(declarations)
-    # The published fragment leaves connection settings to the deployment.
+    # The published fragment leaves HTTP connection settings to the deployment.
     for name, provider in tomllib.loads(EXAMPLE_TOML)["providers"].items():
-        if "credentials" in provider:
+        if name == "antigravity":
+            assert raw["providers"][name]["credentials"] == provider["credentials"]
+        elif "credentials" in provider:
             assert "credentials" not in raw["providers"][name]
             raw["providers"][name]["credentials"] = provider["credentials"]
     config = resolve_instances(raw, builtin_definitions(), EXAMPLE_ENV)
@@ -1525,9 +1528,9 @@ async def test_migration_examples_preserve_interface_counts_and_shared_quota_rul
         InstanceKey("deepseek_llm", "fetch"),
         InstanceKey("antigravity", "fetch"),
     )
-    assert [len(p.credentials) for p in config.providers] == [1, 1, 1, 0]
-    assert native.credentials[0].quota_ref is llm.credentials[0].quota_ref
-    assert native.credentials[0].quota_ref is not valyu.credentials[0].quota_ref
+    assert [len(p.credentials) for p in config.providers] == [1, 1, 1, 1]
+    assert native.http_credentials[0].quota_ref is llm.http_credentials[0].quota_ref
+    assert native.http_credentials[0].quota_ref is not valyu.http_credentials[0].quota_ref
     model = LLMInvocation("deepseek_llm", "example-model", {})
     assert all(row.invocation == model for row in llm.instances)
     assert config.fetch_llm.public_pool.keys == (InstanceKey("deepseek_llm", "processing"),)
@@ -1962,7 +1965,7 @@ def _check_provider_option_defaults(section: str) -> None:
 
     config = resolve_instances(data, builtin_definitions(), _stub_environment(data))
     web = {p.name: p for p in config.providers}
-    assert web["youcom"].credentials[0].api_key is None
+    assert web["youcom"].http_credentials[0].api_key is None
     assert web["parallel"].instances[0].defaults == {
         "mode": "turbo",
         "advanced_settings": {"fetch_policy": {"max_age_seconds": 3600, "timeout_seconds": 15}},
@@ -1992,7 +1995,7 @@ def test_updated_provider_tables_in_readme_resolve() -> None:
         "engines": ["bing", "duckduckgo"]
     }
     arxiv = _configured(resolved, "arxiv")
-    assert arxiv.credentials[0].options["query_fields"] == ("ti", "abs")
+    assert arxiv.http_credentials[0].options["query_fields"] == ("ti", "abs")
     assert arxiv.instances[0].defaults == {
         "max_results": 10,
         "sortBy": "relevance",
@@ -2221,7 +2224,7 @@ def test_example_config_loads_with_stub_secrets_and_readme_commands_match_cli_he
 
     parallel = _configured(resolved, "parallel")
     assert _enabled(parallel) == {"web", "fetch"}
-    assert dict(parallel.credentials[0].options) == {"api_url": "https://api.parallel.ai"}
+    assert dict(parallel.http_credentials[0].options) == {"api_url": "https://api.parallel.ai"}
     assert all(not row.defaults for row in parallel.instances)
 
     readme = readme_path.read_text(encoding="utf-8")
@@ -2305,8 +2308,8 @@ def test_new_web_example_resolves_without_new_credentials_and_can_be_enabled(nam
     enabled = resolve_instances(data, builtin_definitions(), environment)
     configured = _configured(enabled, name)
     assert _enabled(configured) == {"web", "fetch"}
-    assert (configured.credentials[0].api_key is not None) is (name != "open_websearch")
-    assert configured.credentials[0].api_key_env == key_env
+    assert (configured.http_credentials[0].api_key is not None) is (name != "open_websearch")
+    assert configured.http_credentials[0].api_key_env == key_env
 
 
 @pytest.mark.parametrize(
@@ -2368,7 +2371,7 @@ def test_opt_in_web_example_enables_one_capability(
     config = resolve_instances(data, registry, _stub_environment(data))
     provider = _configured(config, name)
     assert _enabled(provider) == {flag}
-    member = provider.credentials[0]
+    member = provider.http_credentials[0]
     assert member.api_key_env == key_env
     assert [
         {"requests": window.requests, "period_seconds": window.period_seconds}
@@ -2405,7 +2408,7 @@ def test_apify_example_is_opt_in(search: bool, fetch: bool) -> None:
     apify = _configured(config, "apify")
     assert ("web" in _enabled(apify), "fetch" in _enabled(apify)) == (search, fetch)
     if search or fetch:
-        [member] = apify.credentials
+        [member] = apify.http_credentials
         assert member.api_key_env == key_env
         assert dict(member.options) == endpoints
     else:
@@ -2433,7 +2436,7 @@ def test_deepseek_example_accepts_configured_environment_reference(key_env: str)
     enabled = resolve_instances(data, registry, environment)
     provider = _configured(enabled, "deepseek")
     assert _enabled(provider) == {"web", "fetch"}
-    (member,) = provider.credentials
+    (member,) = provider.http_credentials
     assert member.api_key_env == key_env and member.api_key is not None
     assert dict(member.options) == {"api_url": "https://api.deepseek.com"}
     assert [(w.requests, w.period_seconds) for w in member.rate_policy.windows] == [(25, 1)]
@@ -2533,7 +2536,7 @@ def test_academic_valyu_example_enables_paper_search_independently() -> None:
     config = resolve_instances(data, web_registry, _stub_environment(data))
     provider = _configured(config, "valyu")
     assert _enabled(provider) == {"academic"}
-    assert provider.credentials[0].api_key_env == key_env
+    assert provider.http_credentials[0].api_key_env == key_env
 
 
 def test_zhihu_example_explains_account_quotas_and_explicit_limits() -> None:
@@ -2566,7 +2569,7 @@ def test_langsearch_example_enables_search_with_its_member_rate_window() -> None
     environment[key_env] = "example"
     enabled = _configured(resolve_instances(data, registry, environment), "langsearch")
     assert _enabled(enabled) == {"web"}
-    [member] = enabled.credentials
+    [member] = enabled.http_credentials
     assert member.api_key_env == key_env
     assert [(w.requests, w.period_seconds) for w in member.rate_policy.windows] == [(5, 1)]
     assert member.max_concurrency is None
@@ -2591,10 +2594,10 @@ def test_baiduqianfan_example_can_enable_search_with_its_configured_key() -> Non
     environment[key_env] = "example-service-key"
     enabled = _configured(resolve_instances(data, registry, environment), "baiduqianfan")
     assert [row.key.instance for row in enabled.instances if row.enabled] == ["web_search"]
-    assert enabled.credentials[0].api_key_env == key_env
+    assert enabled.http_credentials[0].api_key_env == key_env
     assert (
-        enabled.credentials[0].api_key is not None
-        and enabled.credentials[0].api_key.reveal() == environment[key_env]
+        enabled.http_credentials[0].api_key is not None
+        and enabled.http_credentials[0].api_key.reveal() == environment[key_env]
     )
 
 
@@ -2664,7 +2667,7 @@ async def test_documented_youcom_mcp_example_builds_without_credentials(
     assert (await run_doctor(paths, environ=environment)).exit_code == 0
     configured = _configured(resolved, "youcom")
     assert configured.name == "youcom"
-    [credential] = configured.credentials
+    [credential] = configured.http_credentials
     assert credential.api_key_env is None
     assert credential.api_key is None
     assert dict(credential.options) == {"api_url": "https://api.you.com/mcp/free"}
@@ -2929,20 +2932,22 @@ def test_example_config_and_readme_document_all_new_provider_contracts() -> None
     assert "scrape" not in web
 
     by_name = {item.name: item for item in resolved.providers}
-    assert by_name["brightdata"].credentials[0].api_key_env == "BRIGHTDATA_API_KEY"
-    assert dict(by_name["brightdata"].credentials[0].options) == {
+    assert by_name["brightdata"].http_credentials[0].api_key_env == "BRIGHTDATA_API_KEY"
+    assert dict(by_name["brightdata"].http_credentials[0].options) == {
         "api_url": "https://ub.api.brightdata.com",
         "search_zone": "example_serp_zone",
         "fetch_zone": "example_unlocker_zone",
     }
-    assert dict(by_name["scrape_do"].credentials[0].options) == {"api_url": "https://api.scrape.do"}
+    assert dict(by_name["scrape_do"].http_credentials[0].options) == {
+        "api_url": "https://api.scrape.do"
+    }
 
     for name, api_url, expected_env_name in (
         ("yuanbao", "https://api.wsa.cloud.tencent.com", "YUANBAO_API_KEY"),
         ("zhihu", "https://developer.zhihu.com", "ZHIHU_ACCESS_SECRET"),
     ):
-        assert dict(by_name[name].credentials[0].options) == {"api_url": api_url}
-        assert by_name[name].credentials[0].api_key_env == expected_env_name
+        assert dict(by_name[name].http_credentials[0].options) == {"api_url": api_url}
+        assert by_name[name].http_credentials[0].api_key_env == expected_env_name
 
     expected_capabilities = {
         "brightdata": (True, True),
@@ -2983,8 +2988,8 @@ def test_example_config_and_readme_document_all_new_provider_contracts() -> None
         if name in {"zenrows", "decodo"}:
             assert configured.credentials == ()
         else:
-            assert configured.credentials[0].api_key_env == api_key_env
-            assert configured.credentials[0].api_key is not None
+            assert configured.http_credentials[0].api_key_env == api_key_env
+            assert configured.http_credentials[0].api_key is not None
 
     jina_raw = web["jina"]
     assert isinstance(jina_raw, dict)
@@ -2992,9 +2997,9 @@ def test_example_config_and_readme_document_all_new_provider_contracts() -> None
     jina_registration = registry["jina"]
     assert jina_registration.authentication == "none"
     jina = by_name["jina"]
-    assert jina.credentials[0].api_key_env is None
-    assert jina.credentials[0].api_key is None
-    assert dict(jina.credentials[0].options) == {"api_url": "https://r.jina.ai"}
+    assert jina.http_credentials[0].api_key_env is None
+    assert jina.http_credentials[0].api_key is None
+    assert dict(jina.http_credentials[0].options) == {"api_url": "https://r.jina.ai"}
 
     readme = (_ROOT / "README.md").read_text(encoding="utf-8")
     expected_rows = {
@@ -3033,7 +3038,7 @@ def test_example_tinyfish_uses_documented_public_endpoints() -> None:
     resolved = resolve_instances(data, builtin_definitions(), _stub_environment(data))
     tinyfish = _configured(resolved, "tinyfish")
 
-    assert dict(tinyfish.credentials[0].options) == {
+    assert dict(tinyfish.http_credentials[0].options) == {
         "search_api_url": "https://api.search.tinyfish.ai",
         "fetch_api_url": "https://api.fetch.tinyfish.ai",
     }

@@ -436,7 +436,7 @@ Write each instance’s previous effective `name` and `interface` explicitly. Pr
 | Zhihu and Baidu Qianfan combined settings | Move each branch's options out of its wrapper. To preserve order, declare `zhihu_search` before `global_search` and `web_search` before `agentic_search`. Enable only the calls you want to pay for. |
 | alphaXiv Academic | Declare `discover_papers` before `lookup_paper`. Move `difficulty` and `prioritize` only to discovery. Use `get_paper_content` for Fetch. |
 | Valyu, Bright Data and ZenRows | Give each purpose a distinct `name` and `interface` on the shared endpoint (`search`, `request` or `fetch` respectively). Keep one credential array per provider. |
-| LLM or Agent interface tables, `llm_providers`, `agent_providers` or per-call models | Use `[[providers.<name>.instances]]` for each model and option set. Keep `type = "llm"` on custom LLM providers. Move `protocol` to each LLM row, rename `api_endpoint` to `endpoint` there and remove both provider-level fields. Keep Antigravity command, environment and process limits on the provider. |
+| LLM or Agent interface tables, `llm_providers`, `agent_providers` or per-call models | Use `[[providers.<name>.instances]]` for each model and option set. Keep `type = "llm"` on custom LLM providers. Move `protocol` to each LLM row, rename `api_endpoint` to `endpoint` there and remove both provider-level fields. Move Antigravity launch settings and process limits to the first `[[providers.antigravity.credentials]]` table. |
 | `web_providers.fetch_order` or string entries in `fetch.order` | Use objects with `provider` and optional `instance`. A provider alone expands to all its Fetch instances. |
 | Flat Fetch options | Move fields into `options.<provider>.extra_body` or `options.<provider>.instances.<name>.extra_body`. |
 | `fetch_llm` pool models and parameters | Move them to enabled `processing` instances. Reference each by provider and instance. See [both migrations](#fetch-llm-configuration-migration). |
@@ -526,6 +526,9 @@ model = "local_model"
 enabled = true
 
 [providers.antigravity]
+credential_strategy = "round_robin"
+
+[[providers.antigravity.credentials]]
 command = "agy"
 max_concurrency = 1
 
@@ -1785,6 +1788,9 @@ Add this configuration alongside the required `fetch_llm` configuration:
 
 ```toml
 [providers.antigravity]
+credential_strategy = "round_robin"
+
+[[providers.antigravity.credentials]]
 command = "agy"
 max_concurrency = 1
 timeout_seconds = 300
@@ -1802,16 +1808,18 @@ enabled = true
 agent-search-gateway search --question "Find sources about agent evaluation" --providers '{"antigravity":[{"instance":"web"}]}'
 ```
 
-Each selected instance starts a fresh Agent process. Web and Academic results go into the same typed file as other Search results. Agent and LLM search settings are independent.
+Each selected instance uses a fresh Agent process for each credential it tries. Web and Academic results go into the same typed file as other Search results. Agent and LLM search settings are independent.
 
 ### Agent configuration and selection
 
-The provider name is fixed at `antigravity`. Its shared process limits cover Web, Academic and Fetch. Enable only the interfaces you need.
+The provider name is fixed at `antigravity`. Keep `credential_strategy` on the provider. The default `round_robin` rotates among available credentials. Use `fill_first` to prefer the first available credential in declaration order. Web, Academic and Fetch instances share one pool.
+
+If any instance is enabled, declare at least one `[[providers.antigravity.credentials]]` table. An empty table uses the defaults below. To migrate, move `command`, `timeout_seconds`, `pass_env`, `max_concurrency`, `rate_limits` and `min_interval_seconds` from the provider into the first credential, preserving their values. Remove the old fields even for disabled instances. Each credential has independent limits, even if two entries point to the same command or account. Repeating an account can exceed its actual quota.
 
 | Setting | Type and default | Constraint |
 |---|---|---|
 | `command` | String, `"agy"` | One executable name or path; relative paths are anchored to the daemon's startup cwd, bare names use PATH; no shell command, embedded flags, or expansion |
-| `max_concurrency` | Optional positive integer, no default limit | Shared by every invocation of this provider |
+| `max_concurrency` | Optional positive integer, no default limit | Shared by all instances using this credential |
 | `rate_limits` | Optional array of rolling windows, no default limit | Counts CLI spawns across interfaces, not internal Agent HTTP requests |
 | `min_interval_seconds` | Optional positive number, no default limit | Minimum time between CLI spawns |
 | `timeout_seconds` | Number, `300` | Representable finite positive number; no Gateway-imposed upper bound |
@@ -1877,8 +1885,10 @@ These asynchronous deadlines cannot interrupt synchronous OS process creation if
 the operating system stalls before Python receives the process handle. Process-group
 cleanup also cannot guarantee termination of descendants that escape the group.
 
-Agent calls are not retried by the gateway; the HTTP retry configuration does not
-apply. Success requires exit code zero and one valid JSON terminal object with
+The gateway tries each credential at most once per instance call. After a process
+failure it can switch to another available credential. Waiting for capacity and
+rate limits shares one `retry.request_timeout_seconds` budget. HTTP retry counts
+and backoff do not apply. Success requires exit code zero and one valid JSON terminal object with
 `status = "SUCCESS"` and a nonempty response, followed by normal Markdown parsing.
 A soft denial, successful status, or well-formed result does not prove that the
 Agent used tools or accessed the cited sources.
@@ -2122,7 +2132,7 @@ DEBUG diagnostics cover Web search and Fetch providers, JSON/XML academic provid
 
 Candidate summaries keep adapter parsing (`phase=adapter`) separate from Web admission preparation (`phase=staging`). Each phase reports received, accepted, rejected, grouped rejection reasons, and rewritten counts where relevant. Early termination distinguishes processed from unprocessed candidates rather than calling untouched candidates rejected. Unpaywall HTTP 404 is a completed OA lookup with no match, not a provider failure. Agent diagnostics include safe process classifications, exit status, and stdout/stderr byte counts after cleanup.
 
-Search events identify the provider, instance, interface and zero-based entry ordinal. Events retain request ID, provider, stage, public model metadata, timing, scheduler/quota decisions, and safe URL components. HTTP member operations and gates include namespace, logical provider and zero-based `credential_index` when a member is known; Agent aliases have no HTTP credential index. Target URL path/query/fragment values are filtered before logging: paths may remain, while query and fragment are omitted. URI userinfo is stripped from logged URLs; HTTP transport endpoint fields follow the same rule. Upstream error text is redacted before sanitizing and truncating: code/status/type fields are capped at 128 characters and messages at 512. Message length and truncation metadata can explain omitted detail.
+Search events identify the provider, instance, interface and zero-based entry ordinal. Events retain request ID, provider, stage, public model metadata, timing, scheduler/quota decisions, and safe URL components. HTTP member operations and gates include namespace, logical provider and zero-based `credential_index` when a member is known; Agent pool events use the same zero-based index for the selected process credential. Target URL path/query/fragment values are filtered before logging: paths may remain, while query and fragment are omitted. URI userinfo is stripped from logged URLs; HTTP transport endpoint fields follow the same rule. Upstream error text is redacted before sanitizing and truncating: code/status/type fields are capped at 128 characters and messages at 512. Message length and truncation metadata can explain omitted detail.
 
 Ordinary mode emits no body previews. In DEBUG mode each actual HTTP send (including each retry) and each Agent spawn attempt produces one `upstream_body_preview` with request and response sides. The response side shows the HTTP body or captured Agent stdout. A missing response has a null preview. A preparation failure or rate wait that prevents the call produces no preview event.
 

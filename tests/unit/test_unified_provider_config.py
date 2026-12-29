@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from agent_search_gateway.config import AgentCredential
 from agent_search_gateway.config.declarations import ProviderDeclaration, parse_declarations
 from agent_search_gateway.config.loader import load_toml
 from agent_search_gateway.config.references import resolve_fetch_order
@@ -1051,7 +1052,7 @@ def test_fetch_order_prioritizes_enabled_names_then_follows_declarations() -> No
         interface = "fetch"
         endpoint = "extract"
         enabled = false
-        [providers.antigravity]
+        [[providers.antigravity.credentials]]
         command = "agy"
         [[providers.antigravity.instances]]
         name = "fetch"
@@ -1588,14 +1589,18 @@ def test_stage_validates_original_index_without_inheriting_fetch_defaults(
     assert "PRIVATE" not in failure.value.message
 
 
-def test_antigravity_has_one_process_policy_and_optional_models() -> None:
+def test_antigravity_binds_a_member_policy_and_optional_models() -> None:
     table = {
-        "command": "/opt/Agent Tools/agy",
-        "timeout_seconds": 12.5,
-        "pass_env": ["TEST_NAME"],
-        "max_concurrency": 2,
-        "min_interval_seconds": 0.5,
-        "rate_limits": [{"requests": 3, "period_seconds": 10}],
+        "credentials": [
+            {
+                "command": "/opt/Agent Tools/agy",
+                "timeout_seconds": 12.5,
+                "pass_env": ["TEST_NAME"],
+                "max_concurrency": 2,
+                "min_interval_seconds": 0.5,
+                "rate_limits": [{"requests": 3, "period_seconds": 10}],
+            }
+        ],
         "instances": [
             {"name": "web", "interface": "web", "enabled": True},
             {"name": "academic", "interface": "academic", "enabled": True, "model": "papers"},
@@ -1604,8 +1609,8 @@ def test_antigravity_has_one_process_policy_and_optional_models() -> None:
     }
     provider = _resolve(_with_common_pool("antigravity", table)).providers[0]
     assert provider.active
-    agent = provider.agent
-    assert agent is not None
+    (agent,) = provider.credentials
+    assert isinstance(agent, AgentCredential)
     assert agent.command == "/opt/Agent Tools/agy"
     assert agent.timeout_seconds == 12.5
     assert agent.pass_env == ("TEST_NAME",)
@@ -1624,14 +1629,17 @@ def test_antigravity_has_one_process_policy_and_optional_models() -> None:
     ("table", "field"),
     [
         ({"harness": "antigravity"}, "harness"),
-        ({"credentials": []}, "credentials"),
+        ({"credentials": [None]}, "credentials[0]"),
         ({"use_proxy": True}, "use_proxy"),
-        ({"command": "agy --PRIVATE"}, "command"),
-        ({"command": "/opt/agy | PRIVATE"}, "command"),
-        ({"timeout_seconds": False}, "timeout_seconds"),
-        ({"timeout_seconds": 10**400}, "timeout_seconds"),
-        ({"pass_env": ["PRIVATE=value"]}, "pass_env"),
-        ({"rate_limits": [{"requests": -1, "period_seconds": 1}]}, "rate_limits[0].requests"),
+        ({"credentials": [{"command": "agy --PRIVATE"}]}, "credentials[0].command"),
+        ({"credentials": [{"command": "/opt/agy | PRIVATE"}]}, "credentials[0].command"),
+        ({"credentials": [{"timeout_seconds": False}]}, "credentials[0].timeout_seconds"),
+        ({"credentials": [{"timeout_seconds": 10**400}]}, "credentials[0].timeout_seconds"),
+        ({"credentials": [{"pass_env": ["PRIVATE=value"]}]}, "credentials[0].pass_env"),
+        (
+            {"credentials": [{"rate_limits": [{"requests": -1, "period_seconds": 1}]}]},
+            "credentials[0].rate_limits[0].requests",
+        ),
         (
             {"instances": [{"name": "web", "interface": "academic", "model": " --PRIVATE"}]},
             "instances[0].model",
@@ -1655,6 +1663,7 @@ def test_antigravity_has_one_process_policy_and_optional_models() -> None:
     ],
 )
 def test_antigravity_rejects_unsafe_or_http_fields(table: dict[str, object], field: str) -> None:
+    table.setdefault("instances", [{"name": "web", "interface": "web"}])
     with pytest.raises(ConfigFailure) as failure:
         _resolve(_with_common_pool("antigravity", table))
     assert f"providers.antigravity.{field}" in failure.value.message
@@ -1914,8 +1923,8 @@ def test_members_inherit_only_registered_settings_and_keep_order() -> None:
     assert not provider.use_proxy and provider.credential_strategy == "fill_first"
     first.clear()
     second.clear()
-    assert [c.api_key_env for c in provider.credentials] == ["KEY_A", "KEY_B"]
-    assert [dict(c.options) for c in provider.credentials] == [
+    assert [c.api_key_env for c in provider.http_credentials] == ["KEY_A", "KEY_B"]
+    assert [dict(c.options) for c in provider.http_credentials] == [
         {"api_url": "https://one.test", "search_zone": "search", "fetch_zone": "one"},
         {"api_url": "https://two.test", "search_zone": "two", "fetch_zone": "fetch"},
     ]
@@ -2060,7 +2069,7 @@ def test_public_service_defaults_and_optional_authentication_are_preserved() -> 
     }
     keys = {"KEY_A": "academic", "KEY_C": "common"}
     provider = _resolve(_with_common_pool("semantic_scholar", table), keys).providers[0]
-    anonymous, keyed = provider.credentials
+    anonymous, keyed = provider.http_credentials
     assert anonymous.api_key is None
     assert keyed.api_key is not None and keyed.api_key.reveal() == "academic"
     assert not keyed.options
@@ -2075,7 +2084,7 @@ def test_public_service_defaults_and_optional_authentication_are_preserved() -> 
             "query_fields": fields,
         },
     )
-    (credential,) = _resolve(data).providers[0].credentials
+    (credential,) = _resolve(data).providers[0].http_credentials
     fields.clear()
     assert credential.options["query_fields"] == ("abs", "ti")
     with pytest.raises(ConfigFailure, match="query_fields"):
@@ -2129,7 +2138,7 @@ def test_unpaywall_checks_defaults_with_each_resolved_contact() -> None:
     }
     data = {"providers": {"unpaywall": table}}
     env = {"KEY_C": "synthetic", "FIRST": "one@example.test", "SECOND": "two@example.test"}
-    first, second = connect(data, env)[0].credentials
+    first, second = connect(data, env)[0].http_credentials
     assert first.contact_email is not None and first.contact_email.reveal() == env["FIRST"]
     assert second.contact_email is not None and second.contact_email.reveal() == env["SECOND"]
     env["SECOND"] = "PRIVATE" * 10_000
@@ -2173,12 +2182,12 @@ def test_registered_factories_receive_only_their_own_options() -> None:
     resolved = resolve_config(data, definitions, {"KEY_C": "synthetic"})
     web, common, papers = resolved.providers
     assert [web.name, common.name, papers.name] == ["brightdata", "common", "papers"]
-    (credential,) = web.credentials
+    (credential,) = web.http_credentials
     validated.assert_called_once_with({"api_url": member["api_url"]}, True)
     assert credential.options_for(academic) == {"api_url": member["api_url"]}
     assert credential.options_for(catalog["brightdata"]) == credential.options
-    assert papers.credentials[0].options == {"api_url": member["api_url"]}
-    assert credential.quota_ref is papers.credentials[0].quota_ref
+    assert papers.http_credentials[0].options == {"api_url": member["api_url"]}
+    assert credential.quota_ref is papers.http_credentials[0].quota_ref
 
 
 @pytest.mark.parametrize(
@@ -2253,7 +2262,8 @@ def test_instance_disabled_provider_defers_required_values_and_member_allocation
                 },
                 "youcom": {"credentials": [{}]},
                 "antigravity": {
-                    "instances": [{"name": "web", "interface": "web", "enabled": True}]
+                    "credentials": [{}],
+                    "instances": [{"name": "web", "interface": "web", "enabled": True}],
                 },
             }
         },
@@ -2261,7 +2271,7 @@ def test_instance_disabled_provider_defers_required_values_and_member_allocation
     )
     assert not disabled.active and not disabled.credentials and not disabled.transport_kinds
     assert not missing.active and not missing.credentials
-    assert agent.agent is not None and agent.active and not agent.credentials
+    assert agent.active and agent.credentials == (AgentCredential(),)
 
 
 @pytest.mark.parametrize("field", ["search_api_url", "fetch_api_url"])

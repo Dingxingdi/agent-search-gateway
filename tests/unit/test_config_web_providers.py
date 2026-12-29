@@ -314,12 +314,12 @@ def test_web_credentials_preserve_order_and_validate_every_member(name: str) -> 
     [provider, _] = resolve_with_postprocessor(
         data, {"ONE": "a", "TWO": "b"}, catalog=registry
     ).providers
-    assert [(c.options, c.api_key_env) for c in provider.credentials] == [
+    assert [(c.options, c.api_key_env) for c in provider.http_credentials] == [
         ({"api_url": "https://one.example"}, "ONE"),
         ({"api_url": "https://two.example"}, "TWO"),
     ]
-    assert [c.api_key.reveal() for c in provider.credentials if c.api_key] == ["a", "b"]
-    assert all(set(member.options) == {"api_url"} for member in provider.credentials)
+    assert [c.api_key.reveal() for c in provider.http_credentials if c.api_key] == ["a", "b"]
+    assert all(set(member.options) == {"api_url"} for member in provider.http_credentials)
     with pytest.raises(ConfigFailure, match=rf"{name}\.credentials\[1\]"):
         resolve_with_postprocessor(data, {"ONE": "a"}, catalog=registry)
 
@@ -508,7 +508,7 @@ def test_brightdata_credentials_override_only_their_own_zones() -> None:
         {"KEY": "x"},
     ).providers
     assert table["search_zone"] == "shared-search" and table["fetch_zone"] == "shared-fetch"
-    assert [c.options for c in provider.credentials] == [
+    assert [c.options for c in provider.http_credentials] == [
         {"api_url": "https://bright.test", "search_zone": "shared-search", "fetch_zone": "first"},
         {"api_url": "https://bright.test", "search_zone": "second", "fetch_zone": "shared-fetch"},
     ]
@@ -547,7 +547,7 @@ def test_youcom_credentials_validate_each_endpoint_and_key_pair(
     }
     registry = builtin_definitions()
     [provider, _] = resolve_with_postprocessor(config, {"KEY": "x"}, catalog=registry).providers
-    assert [c.api_key is not None for c in provider.credentials] == [True, False]
+    assert [c.api_key is not None for c in provider.http_credentials] == [True, False]
     members.append(member)
     with pytest.raises(ConfigFailure) as error:
         resolve_with_postprocessor(config, {"KEY": "x"}, catalog=registry)
@@ -750,7 +750,7 @@ def test_dual_endpoint_credentials_keep_member_options(
     if not (search or fetch):
         assert provider.credentials == ()
         return
-    first, second = provider.credentials
+    first, second = provider.http_credentials
     assert dict(first.options) == {
         "search_api_url": "https://s1.example/search%20path/?q=query%20",
         "fetch_api_url": "http://f1.example/path%23tag/?q=%23topic",
@@ -928,8 +928,8 @@ def test_optional_web_provider_resolves_without_key() -> None:
         }
     }
     [provider, _] = resolve_with_postprocessor(data, {}, catalog=_optional_catalog()).providers
-    assert provider.credentials[0].api_key_env is None
-    assert provider.credentials[0].api_key is None
+    assert provider.http_credentials[0].api_key_env is None
+    assert provider.http_credentials[0].api_key is None
 
 
 def test_optional_web_provider_resolves_explicit_key() -> None:
@@ -947,10 +947,10 @@ def test_optional_web_provider_resolves_explicit_key() -> None:
     [provider, _] = resolve_with_postprocessor(
         data, {"ENV_A": "synthetic-value"}, catalog=_optional_catalog()
     ).providers
-    assert provider.credentials[0].api_key_env == "ENV_A"
-    assert isinstance(provider.credentials[0].api_key, SecretValue)
-    assert provider.credentials[0].api_key.reveal() == "synthetic-value"
-    assert "synthetic-value" not in repr(provider.credentials[0].api_key)
+    assert provider.http_credentials[0].api_key_env == "ENV_A"
+    assert isinstance(provider.http_credentials[0].api_key, SecretValue)
+    assert provider.http_credentials[0].api_key.reveal() == "synthetic-value"
+    assert "synthetic-value" not in repr(provider.http_credentials[0].api_key)
 
 
 @pytest.mark.parametrize(
@@ -1028,11 +1028,11 @@ def test_resolve_native_web_or_fail_startup() -> None:
     assert any(i.interface == "web" and i.enabled for i in dual.instances) is True
     assert any(i.interface == "fetch" and i.enabled for i in dual.instances) is True
     assert dual.credentials[0].max_concurrency == 5
-    assert dual.credentials[0].api_key_env == "DUAL_KEY"
-    assert dual.credentials[0].api_key is not None
-    assert dual.credentials[0].api_key.reveal() == "super-secret"
-    assert "super-secret" not in repr(dual.credentials[0].api_key)
-    assert dict(dual.credentials[0].options) == {
+    assert dual.http_credentials[0].api_key_env == "DUAL_KEY"
+    assert dual.http_credentials[0].api_key is not None
+    assert dual.http_credentials[0].api_key.reveal() == "super-secret"
+    assert "super-secret" not in repr(dual.http_credentials[0].api_key)
+    assert dict(dual.http_credentials[0].options) == {
         "api_url": "https://api.example.test",
         "mode": "fast",
         "search_fetch_policy": {"max_age_seconds": 3600},
@@ -1041,10 +1041,10 @@ def test_resolve_native_web_or_fail_startup() -> None:
             "disable_cache_fallback": True,
         },
     }
-    assert "web" not in dual.credentials[0].options
-    assert "fetch" not in dual.credentials[0].options
-    assert "api_key_env" not in dual.credentials[0].options
-    assert "max_concurrency" not in dual.credentials[0].options
+    assert "web" not in dual.http_credentials[0].options
+    assert "fetch" not in dual.http_credentials[0].options
+    assert "api_key_env" not in dual.http_credentials[0].options
+    assert "max_concurrency" not in dual.http_credentials[0].options
 
     disabled = resolved.providers[1]
     assert disabled.name == "search_only"
@@ -1071,9 +1071,9 @@ def test_jina_resolves_without_key() -> None:
     assert any(i.interface == "web" and i.enabled for i in jina.instances) is False
     assert any(i.interface == "fetch" and i.enabled for i in jina.instances) is True
     assert jina.credentials[0].max_concurrency == 5
-    assert jina.credentials[0].api_key_env is None
-    assert jina.credentials[0].api_key is None
-    assert dict(jina.credentials[0].options) == {"api_url": "https://reader.example.test"}
+    assert jina.http_credentials[0].api_key_env is None
+    assert jina.http_credentials[0].api_key is None
+    assert dict(jina.http_credentials[0].options) == {"api_url": "https://reader.example.test"}
 
 
 def test_jina_rejects_api_key_env() -> None:
@@ -1317,10 +1317,10 @@ def test_service_key_search_config_preserves_only_explicit_options(
     assert provider.name == provider_name
     assert any(i.interface == "web" and i.enabled for i in provider.instances) is True
     assert any(i.interface == "fetch" and i.enabled for i in provider.instances) is False
-    assert provider.credentials[0].api_key_env == "SERVICE_KEY"
-    assert provider.credentials[0].api_key is not None
-    assert provider.credentials[0].api_key.reveal() == "synthetic-service-value"
-    assert dict(provider.credentials[0].options) == options
+    assert provider.http_credentials[0].api_key_env == "SERVICE_KEY"
+    assert provider.http_credentials[0].api_key is not None
+    assert provider.http_credentials[0].api_key.reveal() == "synthetic-service-value"
+    assert dict(provider.http_credentials[0].options) == options
 
 
 @pytest.mark.parametrize("provider_name", ["yuanbao", "zhihu", "baiduqianfan", "langsearch"])
@@ -1387,10 +1387,10 @@ def test_baiduqianfan_example_key_is_required_only_for_enabled_search(enabled: b
     assert any(i.interface == "web" and i.enabled for i in provider.instances) is enabled
     assert any(i.interface == "fetch" and i.enabled for i in provider.instances) is False
     if enabled:
-        assert provider.credentials[0].api_key_env == key_env
+        assert provider.http_credentials[0].api_key_env == key_env
         assert (
-            provider.credentials[0].api_key is not None
-            and provider.credentials[0].api_key.reveal() == environment[key_env]
+            provider.http_credentials[0].api_key is not None
+            and provider.http_credentials[0].api_key.reveal() == environment[key_env]
         )
     else:
         assert provider.credentials == ()
@@ -1543,21 +1543,21 @@ def test_new_provider_allowed_options_flow_through_generic_resolution() -> None:
     )
     brightdata, scrape_do, _ = resolved.providers
 
-    assert dict(brightdata.credentials[0].options) == {
+    assert dict(brightdata.http_credentials[0].options) == {
         "api_url": "https://bright.example.test",
         "search_zone": "search-zone",
         "fetch_zone": "fetch-zone",
     }
     assert brightdata.credentials[0].max_concurrency == 7
-    assert brightdata.credentials[0].api_key is not None
-    assert brightdata.credentials[0].api_key.reveal() == "bright-secret"
-    assert "bright-secret" not in repr(brightdata.credentials[0].api_key)
+    assert brightdata.http_credentials[0].api_key is not None
+    assert brightdata.http_credentials[0].api_key.reveal() == "bright-secret"
+    assert "bright-secret" not in repr(brightdata.http_credentials[0].api_key)
     for shared_key in ("web", "fetch", "api_key_env", "max_concurrency"):
-        assert shared_key not in brightdata.credentials[0].options
+        assert shared_key not in brightdata.http_credentials[0].options
 
-    assert dict(scrape_do.credentials[0].options) == {"api_url": "https://scrape.example.test"}
-    assert scrape_do.credentials[0].api_key is not None
-    assert scrape_do.credentials[0].api_key.reveal() == "scrape-secret"
+    assert dict(scrape_do.http_credentials[0].options) == {"api_url": "https://scrape.example.test"}
+    assert scrape_do.http_credentials[0].api_key is not None
+    assert scrape_do.http_credentials[0].api_key.reveal() == "scrape-secret"
 
 
 def test_new_provider_unknown_option_is_rejected_generically() -> None:
@@ -1769,7 +1769,7 @@ def test_new_provider_options_preserve_shared_fields(provider_name: str, use_pro
     ).providers
     assert provider.use_proxy is use_proxy
     assert provider.credential_strategy == "fill_first"
-    assert dict(provider.credentials[0].options) == expected
+    assert dict(provider.http_credentials[0].options) == expected
     assert provider.credentials[0].max_concurrency == 7
     assert [
         (window.requests, window.period_seconds)
@@ -1777,7 +1777,7 @@ def test_new_provider_options_preserve_shared_fields(provider_name: str, use_pro
     ] == [(10, 2)]
     assert provider.credentials[0].rate_policy.min_interval_seconds == 0.25
     if provider_name == "open_websearch":
-        assert "engines" not in provider.credentials[0].options
+        assert "engines" not in provider.http_credentials[0].options
         assert provider.instances[0].defaults == {"engines": engines}
 
 
@@ -1826,9 +1826,9 @@ def test_new_provider_independent_capability_switches(
     if not search and not fetch:
         assert provider.credentials == ()
     elif provider_name in _NEW_KEYED_PROVIDERS:
-        assert provider.credentials[0].api_key is not None
+        assert provider.http_credentials[0].api_key is not None
     else:
-        assert provider.credentials[0].api_key is None
+        assert provider.http_credentials[0].api_key is None
 
 
 @pytest.mark.parametrize("include_key", [False, True])
@@ -1853,8 +1853,8 @@ def test_open_websearch_credential_policy(include_key: bool) -> None:
             {"providers": {"open_websearch": table}},
             {},
         ).providers
-        assert provider.credentials[0].api_key is None
-        assert provider.credentials[0].api_key_env is None
+        assert provider.http_credentials[0].api_key is None
+        assert provider.http_credentials[0].api_key_env is None
 
 
 @pytest.mark.parametrize("provider_name", _NEW_KEYED_PROVIDERS)
@@ -1879,10 +1879,10 @@ def test_new_keyed_provider_resolves_only_explicit_secret(provider_name: str) ->
         {"KEY": "fixture-value", "OTHER": "unused"},
     ).providers
 
-    assert isinstance(provider.credentials[0].api_key, SecretValue)
-    assert provider.credentials[0].api_key.reveal() == "fixture-value"
-    assert provider.credentials[0].api_key_env == "KEY"
-    assert "fixture-value" not in repr(provider.credentials[0].api_key)
+    assert isinstance(provider.http_credentials[0].api_key, SecretValue)
+    assert provider.http_credentials[0].api_key.reveal() == "fixture-value"
+    assert provider.http_credentials[0].api_key_env == "KEY"
+    assert "fixture-value" not in repr(provider.http_credentials[0].api_key)
     assert "fixture-value" not in repr(provider)
 
 
@@ -1987,7 +1987,7 @@ def test_web_provider_resolves_multiple_rate_windows_without_adapter_options() -
         (30, 60.5),
     ]
     assert policy.min_interval_seconds == 0.25
-    assert dict(provider.credentials[0].options) == {"mode": "fast"}
+    assert dict(provider.http_credentials[0].options) == {"mode": "fast"}
     with pytest.raises(FrozenInstanceError):
         policy.min_interval_seconds = 1.0  # type: ignore[misc]
     with pytest.raises(FrozenInstanceError):
@@ -2041,7 +2041,7 @@ def test_web_rate_policy_values(
     windows = [(w.requests, w.period_seconds) for w in provider.credentials[0].rate_policy.windows]
     assert windows == expected_windows
     assert provider.credentials[0].rate_policy.min_interval_seconds == expected_interval
-    assert dict(provider.credentials[0].options) == {}
+    assert dict(provider.http_credentials[0].options) == {}
 
 
 @pytest.mark.parametrize(
@@ -2344,11 +2344,11 @@ def test_no_auth_web_provider_resolves_rate_policy() -> None:
         },
         {},
     ).providers
-    assert provider.credentials[0].api_key is None
+    assert provider.http_credentials[0].api_key is None
     assert [
         (w.requests, w.period_seconds) for w in provider.credentials[0].rate_policy.windows
     ] == [(2, 1.0)]
-    assert dict(provider.credentials[0].options) == {"api_url": "https://jina.test"}
+    assert dict(provider.http_credentials[0].options) == {"api_url": "https://jina.test"}
 
 
 @pytest.mark.parametrize("branch", ["disabled", "no_key", "with_key"])
@@ -2379,7 +2379,9 @@ def test_web_provider_use_proxy_defaults_and_boolean_values(
     )
     assert provider.use_proxy is expected
     if branch != "disabled":
-        assert dict(provider.credentials[0].options) == {"api_url": "https://provider.example.test"}
+        assert dict(provider.http_credentials[0].options) == {
+            "api_url": "https://provider.example.test"
+        }
     assert any(i.interface == "web" and i.enabled for i in provider.instances) is (
         branch == "with_key"
     )
@@ -2476,7 +2478,7 @@ def test_firecrawl_options_are_validated_before_runtime(
         {"TEST_KEY": "x"} if enabled else {},
     )
     assert all(
-        member.options == {"api_url": "https://fire.test"} for member in provider.credentials
+        member.options == {"api_url": "https://fire.test"} for member in provider.http_credentials
     )
     if enabled:
         assert provider.instances[0].defaults == options.get("search", {})
@@ -2490,7 +2492,7 @@ def test_firecrawl_options_are_validated_before_runtime(
     assert provider.use_proxy is False
     assert any(i.interface == "web" and i.enabled for i in provider.instances) is enabled
     assert any(i.interface == "fetch" and i.enabled for i in provider.instances) is enabled
-    assert bool(provider.credentials and provider.credentials[0].api_key) is enabled
+    assert bool(provider.http_credentials and provider.http_credentials[0].api_key) is enabled
 
 
 _INVALID_FIRECRAWL_LIMITS: list[object] = [0, -1, 101, True, False, 1.0, "10", None, [], {}]

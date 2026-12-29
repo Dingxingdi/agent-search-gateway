@@ -123,7 +123,7 @@ async def test_migrated_arxiv_sorting_preserves_compiled_query() -> None:
         api_url = "https://arxiv.test/api/query"
     """)
     [source, _] = resolve_with_postprocessor(data, {}).providers
-    [credential] = source.credentials
+    [credential] = source.http_credentials
     assert credential.options == {
         "api_url": "https://arxiv.test/api/query",
         "query_fields": ("abs",),
@@ -598,7 +598,7 @@ def test_academic_and_oa_keep_native_fields_out_of_credentials() -> None:
         ("academic", values),
         ("resolve", values),
     ]
-    assert source.credentials[0].options == {}
+    assert source.http_credentials[0].options == {}
     assert "private-marker" not in repr(source)
     with pytest.raises(
         ConfigFailure,
@@ -1074,7 +1074,7 @@ def test_instance_resolver_validates_defaults_with_each_contact() -> None:
     data = {"providers": {"unpaywall": table}}
     env = {"A": "a@example.test", "B": "b@example.test"}
     (provider,) = connect(data, env)
-    assert [c.contact_email.reveal() for c in provider.credentials if c.contact_email] == [
+    assert [c.contact_email.reveal() for c in provider.http_credentials if c.contact_email] == [
         env["A"],
         env["B"],
     ]

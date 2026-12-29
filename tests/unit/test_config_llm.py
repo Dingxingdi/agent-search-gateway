@@ -284,6 +284,7 @@ def test_web_instances_opt_in_in_provider_declaration_order(tmp_path: Path) -> N
         [fetch_llm]
         providers = [{ provider = "fetch", instance = "processing" }]
 
+        [[providers.antigravity.credentials]]
         [[providers.antigravity.instances]]
         name = "web"
         interface = "web"
@@ -601,7 +602,7 @@ def test_native_pair_resolves_for_referenced_alias(
     assert {(i.protocol, i.endpoint) for i in provider.instances} == {(protocol, endpoint)}
     assert provider.use_proxy is False
     assert provider.credential_strategy == "fill_first"
-    (credential,) = provider.credentials
+    (credential,) = provider.http_credentials
     assert credential.api_key_env == "LLM_A_ENV"
     assert credential.api_key is not None
     assert credential.options["api_url"] == "https://proxy.example.test/v1"
@@ -1122,7 +1123,7 @@ def test_fetch_only_alias_resolves_and_validates_every_credential(stage: str | N
     assert "providers.secondary.credentials[1].api_key_env" in str(caught.value)
     resolved = resolve_config(data, {}, {**_environment(), "BACKUP_ENV": "synthetic"})
     (provider,) = [item for item in resolved.providers if item.name == "secondary"]
-    assert [item.api_key_env for item in provider.credentials] == ["LLM_B_ENV", "BACKUP_ENV"]
+    assert [item.api_key_env for item in provider.http_credentials] == ["LLM_B_ENV", "BACKUP_ENV"]
 
 
 def test_llm_config_accepts_public_pool_and_explicit_search() -> None:
@@ -1248,12 +1249,15 @@ def test_referenced_llm_alias_resolves_ordered_credentials() -> None:
     assert {(i.protocol, i.endpoint) for i in provider.instances} == {
         ("openai", "chat_completions")
     }
-    first, second = provider.credentials
-    assert [member.options["api_url"] for member in provider.credentials] == [
+    first, second = provider.http_credentials
+    assert [member.options["api_url"] for member in provider.http_credentials] == [
         "https://first.example.test",
         "https://second.example.test",
     ]
-    assert [member.api_key_env for member in provider.credentials] == ["LLM_A_ENV", "LLM_B_ENV"]
+    assert [member.api_key_env for member in provider.http_credentials] == [
+        "LLM_A_ENV",
+        "LLM_B_ENV",
+    ]
     assert first.api_key is not None and second.api_key is not None
     assert [first.api_key.reveal(), second.api_key.reveal()] == ["x", "y"]
     assert first.api_key is not second.api_key
@@ -1594,7 +1598,7 @@ def test_llm_credential_limits_are_independently_optional(
         member["rate_limits"] = [{"requests": 2, "period_seconds": 3}]
     if interval:
         member["min_interval_seconds"] = 0.25
-    resolved = resolve_config(data, {}, _environment()).providers[0].credentials[0]
+    resolved = resolve_config(data, {}, _environment()).providers[0].http_credentials[0]
     assert resolved.max_concurrency == (7 if capacity else None)
     assert [(rule.requests, rule.period_seconds) for rule in resolved.rate_policy.windows] == (
         [(2, 3.0)] if window else []
@@ -1829,7 +1833,7 @@ def test_llm_provider_use_proxy_and_credentials_are_frozen() -> None:
     assert isinstance(members, list)
     members[0].update(api_url="https://provider.example.test", max_concurrency=7)
     provider = resolve_config(data, {}, _environment()).providers[0]
-    (credential,) = provider.credentials
+    (credential,) = provider.http_credentials
     assert credential.options["api_url"] == "https://provider.example.test"
     assert provider.credentials == (credential,)
     assert provider.credentials[0].max_concurrency == 7
@@ -1839,4 +1843,4 @@ def test_llm_provider_use_proxy_and_credentials_are_frozen() -> None:
     with pytest.raises(FrozenInstanceError):
         provider.use_proxy = False  # type: ignore[misc]
     with pytest.raises(TypeError):
-        provider.credentials[0].options["api_url"] = "https://changed.example.test"  # type: ignore[index]
+        provider.http_credentials[0].options["api_url"] = "https://changed.example.test"  # type: ignore[index]

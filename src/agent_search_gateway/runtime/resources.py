@@ -13,8 +13,8 @@ from typing import TypeVar
 import httpx
 
 from ..concurrency import CapacityGate, join_cleanup, make_capacity_gate
-from ..config.connections import ResolvedCredential, ResolvedProvider
-from ..config.declarations import AgentProviderConfig, ResolvedInstance
+from ..config.connections import AgentCredential, ResolvedCredential, ResolvedProvider
+from ..config.declarations import ANTIGRAVITY, ResolvedInstance
 from ..config.loader import ResolvedInputLimits
 from ..contracts.execution import LLMAdapters, LLMPair, NativeAdapters
 from ..contracts.instances import AdapterKey, EndpointBinding, NativeAdapter, NativeInterface
@@ -127,23 +127,34 @@ class RuntimeResources:
 
 
 def build_agent(
-    agent: AgentProviderConfig,
+    provider: ResolvedProvider,
     retry: RetryPolicy,
     prompt_max_bytes: int,
 ) -> AntigravityRunner:
-    if agent.harness != "antigravity":
+    if provider.kind != "agent" or provider.name != ANTIGRAVITY:
         raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Unsupported Agent harness")
-    launch = AgentLaunch(
-        command=os.path.abspath(agent.command) if "/" in agent.command else agent.command,
-        timeout_seconds=agent.timeout_seconds,
-        pass_env=agent.pass_env,
-        rate=make_rate_gate(agent.rate_policy),
-    )
-    capacity = make_capacity_gate(agent.max_concurrency, logger=logging.getLogger(__package__))
+    members: list[CredentialMember[AgentLaunch]] = []
+    for credential in provider.credentials:
+        if not isinstance(credential, AgentCredential):
+            raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Invalid Agent credential")
+        command = credential.command
+        launch = AgentLaunch(
+            command=os.path.abspath(command) if "/" in command else command,
+            timeout_seconds=credential.timeout_seconds,
+            pass_env=credential.pass_env,
+            rate=make_rate_gate(credential.rate_policy),
+        )
+        capacity = make_capacity_gate(
+            credential.max_concurrency, logger=logging.getLogger(__package__)
+        )
+        members.append(CredentialMember(adapter=launch, capacity=capacity, rate=launch.rate))
+    if not members:
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Missing Agent credentials")
     pool = CredentialPool(
         "agent",
-        agent.name,
-        [CredentialMember(adapter=launch, capacity=capacity, rate=launch.rate)],
+        provider.name,
+        members,
+        strategy=provider.credential_strategy,
         request_timeout_seconds=retry.request_timeout_seconds,
         error_code=ErrorCode.ALL_PROVIDERS_FAILED,
     )
@@ -194,7 +205,7 @@ class HTTPPoolBuilder:
             ErrorCode.LLM_STAGE_FAILED if namespace == "llm" else ErrorCode.ALL_PROVIDERS_FAILED
         )
         members: list[CredentialMember[Adapter]] = []
-        for credential in provider.credentials:
+        for credential in provider.http_credentials:
             state = self._quota(credential)
             client = self.resources.register(
                 _create_http_client(
@@ -343,9 +354,7 @@ class ProviderResources:
         if provider.kind == "llm":
             return cls(await builder.build_llm(provider, limits.llm_request_body_bytes))
         if provider.kind == "agent":
-            agent = provider.agent
-            assert agent is not None
-            return cls(build_agent(agent, builder.retry, limits.agent_prompt_bytes))
+            return cls(build_agent(provider, builder.retry, limits.agent_prompt_bytes))
 
         bindings: dict[AdapterKey, EndpointBinding] = {}
         for item in provider.instances:

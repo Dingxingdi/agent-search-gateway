@@ -13,6 +13,7 @@ from contextlib import suppress
 from typing import Protocol
 
 from ..concurrency import join_cleanup
+from ..config.connections import ResolvedCredential
 from ..config.loader import load_toml
 from ..config.resolve import resolve_config
 from ..contracts.inventory import PublicInventory, encode_inventory
@@ -254,6 +255,7 @@ class ForegroundDaemon:
                     for provider in config.providers
                     if provider.active
                     for credential in provider.credentials
+                    if isinstance(credential, ResolvedCredential)
                     for secret in (credential.api_key, credential.contact_email)
                     if secret is not None
                 )

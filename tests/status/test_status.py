@@ -295,7 +295,10 @@ async def test_inventory_roundtrip_requires_the_exact_llm_fields() -> None:
                     },
                 ],
             },
-            "antigravity": {"instances": [{"name": "auto", "interface": "web"}]},
+            "antigravity": {
+                "credentials": [{}],
+                "instances": [{"name": "auto", "interface": "web"}],
+            },
         }
     )
     config = resolve_config(data, builtin_definitions(), {"POST_KEY": "synthetic"})
@@ -417,8 +420,7 @@ async def test_inventory_exposes_public_instances_in_declaration_order() -> None
                 ],
             },
             "antigravity": {
-                "command": "agy",
-                "max_concurrency": 1,
+                "credentials": [{"command": "agy", "max_concurrency": 1}],
                 "instances": [{"interface": "web", "name": "general", "enabled": True}],
             },
         },
@@ -518,7 +520,8 @@ async def test_inventory_excludes_internal_providers_and_keeps_explicit_models(
             ],
         }
         providers["antigravity"] = {
-            "instances": [{"interface": "web", "name": "web", "enabled": True, "model": "chosen"}]
+            "credentials": [{}],
+            "instances": [{"interface": "web", "name": "web", "enabled": True, "model": "chosen"}],
         }
         expected = {
             "other": {

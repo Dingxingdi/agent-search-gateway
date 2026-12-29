@@ -176,7 +176,7 @@ def test_explicit_fetch_rows_only_expand_enabled_fetch_instances() -> None:
                 {**pair, **page, "name": "next"},
             ],
         },
-        "antigravity": {"instances": [page]},
+        "antigravity": {"credentials": [{}], "instances": [page]},
     }
     order = [{"provider": "empty"}, {"provider": "antigravity", "instance": "page"}]
     data = {"providers": providers, "fetch": {"order": order}}
@@ -331,7 +331,7 @@ def test_generated_fetch_preserves_exact_names_and_filters_other_interfaces() ->
                     },
                 ],
             },
-            "antigravity": {"command": "agy", "instances": [row]},
+            "antigravity": {"credentials": [{"command": "agy"}], "instances": [row]},
         },
         "fetch": {"order": [{"provider": "antigravity", "instance": "A.b:/ c"}]},
     }

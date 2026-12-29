@@ -2104,10 +2104,13 @@ async def test_agent_generated_body_runs_one_process_then_three_http_stages(tmp_
             _GENERATED
             + _STAGE_MODELS
             + f"""
-[providers.antigravity]
+[[providers.antigravity.credentials]]
 command = {json.dumps(str(command))}
 max_concurrency = 1
-instances = [{{ name = "fetch", interface = "fetch", enabled = true }}]
+[[providers.antigravity.instances]]
+name = "fetch"
+interface = "fetch"
+enabled = true
 """
         )
         async with quota_runtime(tmp_path, toml, _ENV, client) as runtime, asyncio.timeout(5):

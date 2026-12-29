@@ -11,7 +11,7 @@ import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
-from agent_search_gateway.config.declarations import AgentProviderConfig
+from agent_search_gateway.config import AgentCredential
 from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
 from agent_search_gateway.contracts.execution import AgentInvocation
 from agent_search_gateway.contracts.instances import InstanceKey
@@ -57,13 +57,14 @@ from tests.support.search_markdown import web_markdown
 def _agent_instances(command: Path, **settings: object) -> ResolvedConfig:
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     data["providers"]["antigravity"] = {
-        "command": str(command),
-        "max_concurrency": 1,
-        "instances": [
-            {"interface": "web", "name": "default", "enabled": True},
-            {"interface": "web", "name": "pinned", "enabled": True, "model": "pin"},
-        ],
-        **settings,
+        "instances": settings.pop(
+            "instances",
+            [
+                {"interface": "web", "name": "default", "enabled": True},
+                {"interface": "web", "name": "pinned", "enabled": True, "model": "pin"},
+            ],
+        ),
+        "credentials": [{"command": str(command), "max_concurrency": 1, **settings}],
     }
     data["input_limits"] = {"agent_prompt_bytes": 4096}
     return resolve_config(data, builtin_definitions(), {"POST_KEY": "synthetic"})
@@ -194,8 +195,7 @@ def agent_config(command: str, *, model: str | None = None) -> dict[str, object]
     providers.update(
         {
             "antigravity": {
-                "command": command,
-                "max_concurrency": 1,
+                "credentials": [{"command": command, "max_concurrency": 1}],
                 "instances": [
                     {
                         "interface": "web",
@@ -208,6 +208,45 @@ def agent_config(command: str, *, model: str | None = None) -> dict[str, object]
         }
     )
     return raw
+
+
+@pytest.mark.parametrize(("strategy", "next_index"), [("round_robin", 1), ("fill_first", 0)])
+async def test_equal_commands_keep_independent_limits_in_a_shared_pool(
+    strategy: str, next_index: int
+) -> None:
+    data = agent_config("agy")
+    providers = data["providers"]
+    assert isinstance(providers, dict)
+    settings = providers["antigravity"]
+    settings["credential_strategy"] = strategy
+    settings["instances"].append({"name": "reader", "interface": "fetch"})
+    settings["credentials"] = [
+        {"command": "agy", "max_concurrency": 1, "min_interval_seconds": 1},
+        {"command": "agy", "max_concurrency": 1, "min_interval_seconds": 2},
+    ]
+    config = resolve_config(data, builtin_definitions(), runtime_environment())
+    async with aclosing(
+        await build_bindings(config, http_client_factory=CountingAsyncClient)
+    ) as views:
+        runner = views.search_view[InstanceKey("antigravity", "web")].target
+        reader = views.fetch_view[InstanceKey("antigravity", "reader")].target
+        assert isinstance(runner, AntigravityRunner) and reader is runner
+        first = await runner.try_reserve()
+        assert first is not None and first.index == 0
+        try:
+            second = await reader.try_reserve()
+            assert second is not None and second.index == 1
+            try:
+                assert first.member.rate is not second.member.rate
+                assert await runner.try_reserve() is None
+            finally:
+                await second.release()
+        finally:
+            await first.release()
+        for expected in (0, next_index):
+            ticket = await runner.try_reserve()
+            assert ticket is not None and ticket.index == expected
+            await ticket.release()
 
 
 async def test_single_agent_launch_uses_the_provider_credential_pool(
@@ -417,17 +456,25 @@ async def test_runtime_binds_one_agent_and_does_not_retry_or_invoke_unselected_a
         )
         if alias == "antigravity":
             selected = {
-                "command": str(command),
-                "timeout_seconds": timeout,
+                "credentials": [
+                    {
+                        "command": str(command),
+                        "timeout_seconds": timeout,
+                        "pass_env": ["AGENT_OPTION_A"],
+                    }
+                ],
                 "instances": [{"interface": "web", "name": "web", "enabled": True}],
-                "pass_env": ["AGENT_OPTION_A"],
             }
         else:
             unselected = {
-                "command": str(command),
-                "timeout_seconds": timeout,
+                "credentials": [
+                    {
+                        "command": str(command),
+                        "timeout_seconds": timeout,
+                        "pass_env": ["AGENT_OPTION_B"],
+                    }
+                ],
                 "instances": [{"interface": "web", "name": "web", "enabled": True, "model": "pin"}],
-                "pass_env": ["AGENT_OPTION_B"],
             }
     raw = agent_config("unused")
     declarations = raw["providers"]
@@ -475,7 +522,7 @@ async def test_runtime_binds_one_agent_and_does_not_retry_or_invoke_unselected_a
     finally:
         await runtime.aclose()
 
-    # A different command requires replacing the single declaration and rebuilding.
+    # Rebuild this single-member provider with the other command.
     declarations["antigravity"] = unselected
     rebuilt = await Runtime.build(
         resolve_config(raw, builtin_definitions(), runtime_environment()),
@@ -505,9 +552,9 @@ async def test_agent_rate_is_shared_by_models_with_configured_wait_budget(
     )
     raw = agent_config(str(command))
     provider = {
-        "command": str(command),
-        "min_interval_seconds": 60,
-        "timeout_seconds": 120,
+        "credentials": [
+            {"command": str(command), "min_interval_seconds": 60, "timeout_seconds": 120}
+        ],
         "instances": [
             {"interface": "web", "name": name, "model": name, "enabled": True}
             for name in ("first-model", "second-model")
@@ -629,8 +676,7 @@ async def test_runtime_paper_priority_uses_only_configured_academic_sources(
 async def test_runtime_rejects_unknown_resolved_harness(tmp_path: Path) -> None:
     resolved = resolve_config(agent_config("agy"), builtin_definitions(), runtime_environment())
     agent = resolved.providers[-1]
-    assert agent.agent is not None
-    invalid = replace(agent, agent=replace(agent.agent, harness="unknown"))
+    invalid = replace(agent, name="unknown")
     with pytest.raises(ConfigFailure) as caught:
         await build_bindings(
             replace(resolved, providers=(*resolved.providers[:-1], invalid)),
@@ -640,13 +686,13 @@ async def test_runtime_rejects_unknown_resolved_harness(tmp_path: Path) -> None:
 
 
 def _clock_runner(
-    config: AgentProviderConfig, capacity: CapacityGate, clock: ManualClock, *, limit: int
+    config: AgentCredential, capacity: CapacityGate, clock: ManualClock, *, limit: int
 ) -> AntigravityRunner:
     rate = RateGate(config.rate_policy, monotonic=clock.monotonic, sleep=clock.sleep)
     launch = AgentLaunch(config.command, config.timeout_seconds, config.pass_env, rate)
     pool = CredentialPool(
         "agent",
-        config.name,
+        "antigravity",
         [CredentialMember(launch, capacity, rate)],
         request_timeout_seconds=15,
         monotonic=clock.monotonic,
@@ -683,8 +729,8 @@ async def test_antigravity_fetch_consumes_the_same_slot_as_both_search_interface
             {"name": "fetch", "enabled": True, "interface": "fetch", "model": "body"},
         ],
     ).providers[-1]
-    config = declaration.agent
-    assert config is not None
+    (config,) = declaration.credentials
+    assert isinstance(config, AgentCredential)
     web, academic, fetch = (instance.invocation for instance in declaration.instances)
     assert isinstance(web, AgentInvocation)
     assert isinstance(academic, AgentInvocation)
@@ -788,10 +834,10 @@ def _agent_fetch(
         pass_env=["INCLUDED"],
         instances=[{"name": "fetch", "interface": "fetch", "enabled": True}],
     ).providers[-1]
-    config = declaration.agent
-    assert config is not None
+    (config,) = declaration.credentials
+    assert isinstance(config, AgentCredential)
     runner = _clock_runner(config, capacity, clock or ManualClock(), limit=limit)
-    return generated_fetch.AgentFetchProvider(runner, AgentInvocation(config.name))
+    return generated_fetch.AgentFetchProvider(runner, AgentInvocation(declaration.name))
 
 
 @pytest.mark.parametrize(

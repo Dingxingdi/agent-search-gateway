@@ -1,13 +1,14 @@
 """Validate the configured Agent command and model argument."""
 
 import re
+from typing import TypeGuard
 
 _INVALID_ARGV = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
 
 
-def is_safe_agent_command(command: str) -> bool:
+def is_safe_agent_command(command: object) -> TypeGuard[str]:
     """Accept one executable name or path, without shell syntax or flags."""
-    return not (
+    return isinstance(command, str) and not (
         not command
         or command != command.strip()
         or _INVALID_ARGV.search(command)

@@ -75,7 +75,7 @@ async def test_runtime_injects_optional_credential_only_when_present(
         await Runtime.build(resolved, paths, http_client_factory=CountingAsyncClient)
     ) as runtime:
         if with_key:
-            credential = resolved.providers[1].credentials[0]
+            credential = resolved.providers[1].http_credentials[0]
             assert credential.api_key is not None
             assert captured["secret"] is credential.api_key
         else:

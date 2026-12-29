@@ -50,7 +50,7 @@ from tests.support.alphaxiv import read_call, tool_response
 from tests.support.fakes import FakeLLMClient, FakeURLFetchProvider, pooled_web
 from tests.support.fetch_view import fetch_workflow
 from tests.support.http import RecordingJsonExecutor
-from tests.support.instance_config import declare
+from tests.support.instance_config import connect, declare
 from tests.support.llm_stages import pooled_test_llm, processing_pool
 from tests.support.native_search import native_view
 
@@ -975,15 +975,12 @@ def generated_source(
 
     monkeypatch.setattr("agent_search_gateway.providers.agent.runner.run_antigravity", launch)
     settings = {
-        "command": "unused",
-        "max_concurrency": 1,
-        "timeout_seconds": 1,
+        "credentials": [{"command": "unused", "max_concurrency": 1, "timeout_seconds": 1}],
         "instances": [{"name": "reader", "interface": "fetch", "model": "body", "enabled": True}],
     }
-    [provider] = declare({"providers": {source.name: settings}})
+    [provider] = connect({"providers": {source.name: settings}}, {})
     [item] = provider.instances
-    assert provider.agent is not None
-    runner = build_agent(provider.agent, RetryPolicy(1, 0, 0, 1), prompt_max_bytes=100_000)
+    runner = build_agent(provider, RetryPolicy(1, 0, 0, 1), prompt_max_bytes=100_000)
     return BoundInstance(item, runner), source
 
 

@@ -484,7 +484,7 @@ def test_workflow_processing_copy_preserves_explicit_pool(processing_copy: dict[
     assert llm.name == "gateway" and not llm.use_proxy
     assert llm.credential_strategy == "fill_first"
     assert [member.max_concurrency for member in llm.credentials] == [2, 3]
-    assert [member.api_key_env for member in llm.credentials] == ["ONE", "TWO"]
+    assert [member.api_key_env for member in llm.http_credentials] == ["ONE", "TWO"]
     assert config.fetch_llm.public_pool.keys == (llm.instances[0].key,)
     assert config.fetch_llm.public_pool.provider_strategy == "fill_first"
     assert path.read_text(encoding="utf-8") == source

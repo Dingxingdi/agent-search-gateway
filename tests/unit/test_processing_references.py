@@ -59,7 +59,7 @@ def test_model_requirement_follows_duplicate_checks_across_providers() -> None:
     data = {
         "providers": {
             "local": {"type": "llm", "instances": [row]},
-            "antigravity": {"instances": pages},
+            "antigravity": {"credentials": [{}], "instances": pages},
         }
     }
     with pytest.raises(ConfigFailure) as duplicate:
@@ -264,7 +264,7 @@ def test_bad_stage_references_never_fall_back_to_public(entry: str) -> None:
         enabled = true
         model = "same"
         [providers.antigravity]
-        command = "agy"
+        credentials = [{command = "agy"}]
         instances = [{name = "A", interface = "web", enabled = true}]
         [providers.tavily]
         credentials = [{api_key_env = "POST_KEY", api_url = "https://search.test"}]
@@ -482,8 +482,8 @@ def test_public_configuration_preserves_settings_and_declaration_order() -> None
             "instances",
         ),
         (
-            '[providers.antigravity]\ncommand = "agy"\n[providers.antigravity.web]',
-            '[providers.antigravity]\ncommand = "agy"\n'
+            '[[providers.antigravity.credentials]]\ncommand = "agy"\n[providers.antigravity.web]',
+            '[[providers.antigravity.credentials]]\ncommand = "agy"\n'
             '[[providers.antigravity.instances]]\nname = "web"\n'
             'interface = "web"\nenabled = false',
             "providers.antigravity.web",

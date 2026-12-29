@@ -148,7 +148,7 @@ async def test_doctor_rejects_mixed_search_defaults_before_runtime(
             '[[providers.primary.instances]]\nname = "web"\n'
             'interface = "web"\nprotocol = "openai"\n'
             'endpoint = "chat_completions"\nenabled = true\nmodel = "valid"\n'
-            "[providers.antigravity]\n"
+            "[[providers.antigravity.credentials]]\n"
             '[[providers.antigravity.instances]]\nname = "web"\n'
             'interface = "web"\nenabled = true\n'
             f'[[search_{kind}.providers]]\nprovider = "primary"\nmodel = "private-marker"\n'
@@ -207,7 +207,7 @@ async def test_doctor_rejects_mixed_search_defaults_before_runtime(
             "providers.messages.instances[0].extra_body.max_tokens",
         ),
         (
-            "[providers.antigravity]\n"
+            "[[providers.antigravity.credentials]]\n"
             '[[providers.antigravity.instances]]\nname = "web"\n'
             'interface = "web"\nenabled = true\nmodel = "--private-marker"',
             "providers.antigravity.instances[0].model",
@@ -633,7 +633,7 @@ async def test_doctor_reports_invalid_agent_configuration(tmp_path: Path, model_
     write_instance_config(paths.config_file)
     with paths.config_file.open("a") as target:
         target.write(
-            "[providers.antigravity]\n"
+            "[[providers.antigravity.credentials]]\n"
             '[[providers.antigravity.instances]]\nname = "web"\n'
             'interface = "web"\nenabled = true\n' + model_line + "\n"
         )

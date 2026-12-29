@@ -652,7 +652,7 @@ async def test_arxiv_registry_constructs_resolved_search_options(custom_options:
         {},
     ).providers
     executor = RecordingJsonExecutor([(FIXTURES / "search.xml").read_text()])
-    provider = binding.factory(executor=executor, **config.credentials[0].options)
+    provider = binding.factory(executor=executor, **config.http_credentials[0].options)
     assert isinstance(provider, ArxivProvider)
     assert provider._query_fields == (("abs", "ti") if custom_options else ("ti", "abs"))
     policy = binding.policy
@@ -699,7 +699,9 @@ def test_arxiv_resolved_options_snapshot_lists_before_factory(enabled: bool) -> 
         (config,) = connect({"providers": {"arxiv": table}}, {})
     fields.clear()
 
-    provider = binding.factory(executor=RecordingJsonExecutor([]), **config.credentials[0].options)
+    provider = binding.factory(
+        executor=RecordingJsonExecutor([]), **config.http_credentials[0].options
+    )
 
     assert isinstance(provider, ArxivProvider)
     assert provider._query_fields == ("abs", "ti")

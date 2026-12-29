@@ -157,7 +157,7 @@ async def test_agent_model_is_one_argument_and_private_context_suppresses_previe
         {
             "providers": {
                 "antigravity": {
-                    "command": str(command),
+                    "credentials": [{"command": str(command)}],
                     "instances": [
                         {"interface": "web", "name": "first", "enabled": True, "model": marker},
                         {

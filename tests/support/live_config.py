@@ -231,12 +231,13 @@ def build_live_config(
         member = provider["credentials"][0]
         if credential:
             member.update(credential)
-        if anonymous:
-            member.pop("api_key_env", None)
         provider["credentials"] = [member]
-        for field in ("api_key_env", "contact_email_env"):
-            if ref := member.get(field):
-                selected[ref] = required_env(env, ref)
+        if key.provider != "antigravity":
+            if anonymous:
+                member.pop("api_key_env", None)
+            for field in ("api_key_env", "contact_email_env"):
+                if ref := member.get(field):
+                    selected[ref] = required_env(env, ref)
 
     return resolve_with_postprocessor(
         {
@@ -270,7 +271,7 @@ def direct_adapters(
 ) -> tuple[NativeAdapters, PreparedOptions | None]:
     """Bind adapter-level probes to their instrumented client, using runtime factories."""
     (provider,) = (p for p in config.providers if p.kind == "native")
-    (member,) = provider.credentials
+    (member,) = provider.http_credentials
     (instance,) = provider.instances
     assert instance.enabled and isinstance(instance.binding, EndpointBinding)
     key = native_adapter_key(instance)

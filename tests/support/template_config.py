@@ -278,10 +278,15 @@ def assert_fresh_template(path: Path) -> None:
         "providers": [{"provider": "openai_main", "instance": "processing"}],
     }
     assert providers["antigravity"] == {
-        "command": "agy",
-        "max_concurrency": 1,
-        "timeout_seconds": 300,
-        "pass_env": [],
+        "credential_strategy": "round_robin",
+        "credentials": [
+            {
+                "command": "agy",
+                "max_concurrency": 1,
+                "timeout_seconds": 300,
+                "pass_env": [],
+            }
+        ],
         "instances": [{"name": "web", "interface": "web", "enabled": True}],
     }
 
@@ -301,7 +306,7 @@ def assert_fresh_template(path: Path) -> None:
     [dblp] = [provider for provider in anonymous.providers if provider.name == "dblp"]
     [search] = dblp.instances
     assert search.enabled and search.defaults == {}
-    [credential] = dblp.credentials
+    [credential] = dblp.http_credentials
     rates = credential.rate_policy
     assert rates.min_interval_seconds == 1
     assert [(w.requests, w.period_seconds) for w in rates.windows] == [
@@ -321,4 +326,4 @@ def assert_fresh_template(path: Path) -> None:
         for p in active.providers
         if any(row.enabled and row.interface == "resolve" for row in p.instances)
     ]
-    assert resolver.name == "unpaywall" and resolver.credentials[0].contact_email is not None
+    assert resolver.name == "unpaywall" and resolver.http_credentials[0].contact_email is not None

@@ -14,6 +14,7 @@ from .diagnostics import diagnostic_text as diagnostic_text
 WEB_ENDPOINT_KEYS = frozenset({"api_url", "search_api_url", "fetch_api_url"})
 _NATIVE_INSTANCE_FIELDS = {"name", "interface", "enabled", "endpoint", "extra_body"}
 _LIMIT_FIELDS = {"max_concurrency", "min_interval_seconds", "rate_limits"}
+_AGENT_FIELDS = {"command", "timeout_seconds", "pass_env"} | _LIMIT_FIELDS
 _CONNECTION_FIELDS = {"credentials", "credential_strategy", "use_proxy"}
 _CREDENTIAL_FIELDS = (
     WEB_ENDPOINT_KEYS
@@ -23,7 +24,8 @@ _CREDENTIAL_FIELDS = (
 )
 # Never interpolate arbitrary user-supplied keys in a configuration error.
 _DIAGNOSTIC_FIELDS = (
-    _CREDENTIAL_FIELDS
+    _AGENT_FIELDS
+    | _CREDENTIAL_FIELDS
     | _CONNECTION_FIELDS
     | _NATIVE_INSTANCE_FIELDS
     | {"web", "academic", "fetch", "resolve", "processing"}
@@ -35,10 +37,7 @@ _DIAGNOSTIC_FIELDS = (
         "type",
         "protocol",
         "api_endpoint",
-        "command",
-        "pass_env",
         "harness",
-        "timeout_seconds",
         "query_fields",
         "search_zone",
         "fetch_zone",

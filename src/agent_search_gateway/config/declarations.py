@@ -1,6 +1,5 @@
 """Pure, ordered provider declarations, including disabled instances."""
 
-import re
 from collections.abc import Iterator, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -21,8 +20,7 @@ from ..contracts.options import (
     resolve_options,
     validate_provider_fields,
 )
-from ..credentials.rate_limit import ResolvedRatePolicy
-from ..providers.agent.options import is_safe_agent_command, is_safe_agent_model
+from ..providers.agent.options import is_safe_agent_model
 from ..providers.llm.options import LLM_PROTOCOL_PAIRS, llm_policy, search_llm_option_error
 from ..providers.native.context_dev.search import valid_search_limit
 from .diagnostics import ConfigIssue, Validation
@@ -37,29 +35,15 @@ from .migration import (
 )
 from .validation import (
     _CONNECTION_FIELDS,
-    _LIMIT_FIELDS,
     _NATIVE_INSTANCE_FIELDS,
     _check_keys,
     _config_error,
-    _positive_float,
     _require_mapping,
     _required_string,
-    _resolve_credential_limits,
 )
 
 ANTIGRAVITY = "antigravity"
 ProviderKind = Literal["native", "llm", "agent"]
-
-
-@dataclass(frozen=True, slots=True)
-class AgentProviderConfig:
-    name: str
-    harness: str
-    command: str
-    max_concurrency: int | None
-    timeout_seconds: float
-    pass_env: tuple[str, ...]
-    rate_policy: ResolvedRatePolicy = ResolvedRatePolicy()
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,7 +83,6 @@ class ProviderDeclaration:
     name: str
     instances: tuple[ResolvedInstance, ...]
     kind: ProviderKind = "native"
-    agent: AgentProviderConfig | None = field(default=None, repr=False)
 
     @property
     def active(self) -> bool:
@@ -127,32 +110,9 @@ def _agent_model(entry: Mapping[str, object], path: str) -> str | None:
     return model
 
 
-def _agent_provider(name: str, table: Mapping[str, object], label: str) -> AgentProviderConfig:
-    command = _required_string(table, "command", label) if "command" in table else "agy"
-    if not is_safe_agent_command(command):
-        raise _config_error(f"{label}.command must be one executable name or path without flags")
-    timeout_value = table.get("timeout_seconds", 300)
-    timeout = _positive_float(timeout_value, f"{label}.timeout_seconds")
-    pass_env = table.get("pass_env", [])
-    if not isinstance(pass_env, list) or not all(
-        isinstance(item, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", item) for item in pass_env
-    ):
-        raise _config_error(f"{label}.pass_env must be an array of environment variable names")
-    capacity, rate_policy = _resolve_credential_limits(table, label)
-    return AgentProviderConfig(
-        name=name,
-        harness=ANTIGRAVITY,
-        command=command,
-        max_concurrency=capacity,
-        rate_policy=rate_policy,
-        timeout_seconds=timeout,
-        pass_env=tuple(pass_env),
-    )
-
-
 def _provider_settings(kind: ProviderKind, definition: ProviderDefinition | None) -> set[str]:
     if kind == "agent":
-        return {"command", "timeout_seconds", "pass_env"} | _LIMIT_FIELDS
+        return {"credential_strategy", "credentials"}
     allowed = _CONNECTION_FIELDS.copy()
     if kind == "llm":
         allowed.add("type")
@@ -295,10 +255,7 @@ def validate_provider_tables(
     providers = []
     for name, table, kind in _provider_tables(data, catalog, validation, facts, kinds):
         label = f"providers.{name}"
-        agent = None
-        if kind == "agent":
-            agent = validation.check(label, "agent", _agent_provider, name, table, label)
-        provider = ProviderDeclaration(name, (), kind, agent)
+        provider = ProviderDeclaration(name, (), kind)
         providers.append(provider)
         rows = table.get("instances", [])
         if not isinstance(rows, list):

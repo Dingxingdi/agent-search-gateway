@@ -1,4 +1,4 @@
-"""Resolve HTTP members once and validate every active instance against all of them."""
+"""Resolve provider members once and validate every active instance against all of them."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
@@ -13,13 +13,16 @@ from ..credentials.quota import QuotaIndex, QuotaRef, instance_base, quota_polic
 from ..credentials.rate_limit import ResolvedRatePolicy
 from ..errors import ConfigFailure
 from ..observability import SecretValue
+from ..providers.agent.options import is_safe_agent_command
 from .declarations import ProviderDeclaration, ResolvedInstance, _config_policy
 from .diagnostics import ConfigIssue, Validation
 from .validation import (
+    _AGENT_FIELDS,
     _LIMIT_FIELDS,
     WEB_ENDPOINT_KEYS,
     CredentialLimits,
     _config_error,
+    _positive_float,
     _require_mapping,
     _required_string,
     _unsupported_key,
@@ -49,14 +52,34 @@ class ResolvedCredential:
 
 
 @dataclass(frozen=True, slots=True)
+class AgentCredential:
+    command: str = field(default="agy", repr=False)
+    timeout_seconds: float = 300.0
+    pass_env: tuple[str, ...] = field(default=(), repr=False)
+    max_concurrency: int | None = None
+    rate_policy: ResolvedRatePolicy = ResolvedRatePolicy()
+
+
+@dataclass(frozen=True, slots=True)
 class ResolvedProvider(ProviderDeclaration):
     use_proxy: bool = True
     credential_strategy: CredentialStrategy = "round_robin"
-    credentials: tuple[ResolvedCredential, ...] = ()
+    credentials: tuple[ResolvedCredential, ...] | tuple[AgentCredential, ...] = ()
+
+    @property
+    def http_credentials(self) -> tuple[ResolvedCredential, ...]:
+        if self.kind == "agent":
+            return ()
+        members = tuple(c for c in self.credentials if isinstance(c, ResolvedCredential))
+        if len(members) != len(self.credentials):
+            raise _config_error("Invalid HTTP credential")
+        return members
 
     @property
     def transport_kinds(self) -> tuple[str, ...]:
-        return tuple(c.transport_kind for c in self.credentials if c.transport_kind is not None)
+        return tuple(
+            c.transport_kind for c in self.http_credentials if c.transport_kind is not None
+        )
 
 
 def _resolve_use_proxy(table: Mapping[str, object], label: str) -> bool:
@@ -415,6 +438,77 @@ def _bind_instance(
     return instance
 
 
+def _agent_member(
+    member: Mapping[str, object], path: str, validation: Validation
+) -> AgentCredential | None:
+    before = validation.issue_count
+    limits = CredentialLimits()
+    command = "agy"
+    timeout: float | None = 300.0
+    pass_env: tuple[str, ...] = ()
+    for position, (key, value) in enumerate(member.items()):
+        label = f"{path}.{key}"
+        if key in _LIMIT_FIELDS:
+            limits.check(key, value, path, validation)
+        elif key == "command":
+            if is_safe_agent_command(value):
+                command = value
+            else:
+                reason = f"{label} must be one executable name or path without flags"
+                validation.add(ConfigIssue(label, "command", reason))
+        elif key == "timeout_seconds":
+            timeout = validation.check(label, "positive_float", _positive_float, value, label)
+        elif key == "pass_env":
+            if isinstance(value, list) and all(
+                isinstance(item, str) and can_display_env_name(item) for item in value
+            ):
+                pass_env = tuple(value)
+            else:
+                reason = f"{label} must be an array of environment variable names"
+                validation.add(ConfigIssue(label, "pass_env", reason))
+        else:
+            _unsupported_key(member, key, path, position, validation, credential=True)
+    if validation.issue_count != before or path in validation.explained or timeout is None:
+        return None
+    return AgentCredential(command, timeout, pass_env, limits.capacity, limits.policy)
+
+
+def _bind_agent(
+    declaration: ProviderDeclaration,
+    table: Mapping[str, object],
+    validation: Validation,
+    *,
+    active: bool,
+) -> ResolvedProvider | None:
+    label = f"providers.{declaration.name}"
+    before = validation.issue_count
+    strategy = validation.check(
+        f"{label}.credential_strategy", "strategy", _resolve_credential_strategy, table, label
+    )
+    path = f"{label}.credentials"
+    rows = validation.table_array(table.get("credentials", []), path)
+    if active and rows == [] and _AGENT_FIELDS.isdisjoint(table):
+        reason = f"{path} must be a non-empty array of tables when active"
+        validation.add(ConfigIssue(path, "required", reason))
+    members = []
+    for index, raw in enumerate(rows or ()):
+        member_path = f"{path}[{index}]"
+        member = validation.check(member_path, "table", _require_mapping, raw, member_path)
+        if member is not None:
+            credential = _agent_member(member, member_path, validation)
+            if credential is not None:
+                members.append(credential)
+    if validation.issue_count != before or strategy is None:
+        return None
+    return ResolvedProvider(
+        declaration.name,
+        declaration.instances,
+        kind="agent",
+        credential_strategy=strategy,
+        credentials=tuple(members) if declaration.active else (),
+    )
+
+
 def _bind_provider(
     declaration: ProviderDeclaration,
     table: Mapping[str, object],
@@ -427,9 +521,7 @@ def _bind_provider(
     active: bool,
 ) -> ResolvedProvider | None:
     if declaration.kind == "agent":
-        return ResolvedProvider(
-            declaration.name, declaration.instances, kind="agent", agent=declaration.agent
-        )
+        return _bind_agent(declaration, table, validation, active=active)
     before = validation.issue_count
     use_proxy, strategy, options = _provider_settings(
         declaration.name, table, definition, validation

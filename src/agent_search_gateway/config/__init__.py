@@ -1,11 +1,11 @@
 """Configuration loading and instance resolution."""
 
-from .declarations import AgentProviderConfig
+from .connections import AgentCredential
 from .loader import load_toml, resolve_retry_policy
 from .resolve import ResolvedConfig, resolve_config
 
 __all__ = [
-    "AgentProviderConfig",
+    "AgentCredential",
     "ResolvedConfig",
     "load_toml",
     "resolve_config",

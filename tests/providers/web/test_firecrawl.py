@@ -229,7 +229,7 @@ def test_firecrawl_registry_factory_accepts_resolved_options(options: dict[str, 
         {"TEST_KEY": "fixture"},
         catalog=registry,
     ).providers
-    [member] = provider.credentials
+    [member] = provider.http_credentials
     assert set(member.options) == {"api_url"}
     adapter = (
         registry[provider.name]
@@ -272,7 +272,7 @@ async def test_firecrawl_resolved_options_snapshot_lists_before_factory(
     formats.clear()
     parsers[:] = ["pdf"] if not original_parsers else []
     executor = RecordingJsonExecutor([_fixture("scrape.json")])
-    [member] = config.credentials
+    [member] = config.http_credentials
     adapter = (
         registry[config.name]
         .endpoints["scrape"]

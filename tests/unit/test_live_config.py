@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 import agent_search_gateway
+from agent_search_gateway.config import AgentCredential
 from agent_search_gateway.config.loader import load_toml, resolve_retry_policy
 from agent_search_gateway.contracts.execution import KeywordSearchProvider
 from agent_search_gateway.contracts.instances import InstanceKey
@@ -90,7 +91,7 @@ def test_mixed_probe_preserves_one_provider_and_shared_credentials(
     assert web.enabled and web.interface == "web"
     assert provider.name == "gateway" and not provider.use_proxy
     assert provider.credential_strategy == "fill_first"
-    assert [member.api_key_env for member in provider.credentials] == ["MEMBER_A", "MEMBER_B"]
+    assert [member.api_key_env for member in provider.http_credentials] == ["MEMBER_A", "MEMBER_B"]
     assert [member.max_concurrency for member in provider.credentials] == [2, 3]
     assert config.retry == resolve_retry_policy(load_toml(live.TEMPLATE))
     assert config.input_limits.llm_request_body_bytes == 8192
@@ -453,7 +454,7 @@ def test_uses_worktree_template_and_only_the_selected_member(
     selected, post = config.providers
     assert selected.name == "tavily" and [row.interface for row in selected.instances] == ["web"]
     assert [row.interface for row in post.instances] == ["processing"] and not config.fetch_order
-    (member,) = selected.credentials
+    (member,) = selected.http_credentials
     assert member.api_key_env == "OTHER_REF"
     assert member.options["api_url"] == "https://changed.example.test"
     assert member.rate_policy.windows[0].requests == 7
@@ -480,7 +481,7 @@ def test_anonymous_dblp_probe_removes_only_the_template_app() -> None:
         ] and not config.fetch_order
         assert config.retry.max_attempts == 1
         assert config.retry.request_timeout_seconds == 15
-        (member,) = provider.credentials
+        (member,) = provider.http_credentials
         assert member.options["api_url"] == "https://api.dblp.org/v1/search/publ/api"
         body = provider.instances[0].defaults
         policy = member.rate_policy
@@ -549,7 +550,8 @@ enabled = false
 def test_generated_probe_uses_the_selected_row_without_a_sibling_or_agent_key() -> None:
     agent = live.build_live_config(InstanceKey("antigravity", "web"), {})
     runner, _ = agent.providers
-    assert not runner.credentials
+    assert runner.credentials == (AgentCredential(max_concurrency=1),)
+    assert not runner.http_credentials
     assert [row.key for row in runner.instances] == [InstanceKey("antigravity", "web")]
     key = InstanceKey("openai_main", "web")
     llm = live.build_live_config(key, {live.key_env("openai_main"): "synthetic"})

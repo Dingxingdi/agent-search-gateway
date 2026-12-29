@@ -1116,7 +1116,7 @@ async def test_langsearch_runtime_rotates_unlimited_credentials_as_one_search_pr
         _config(web), registry, {**runtime_environment(), "FIRST": "one", "SECOND": "two"}
     )
     [resolved] = (p for p in config.providers if p.name == "langsearch")
-    for credential in resolved.credentials:
+    for credential in resolved.http_credentials:
         assert credential.max_concurrency is None
         assert credential.rate_policy.windows == ()
         assert credential.rate_policy.min_interval_seconds is None
@@ -1176,8 +1176,8 @@ async def test_youcom_mcp_runtime_builds_without_secret(
         {**runtime_environment(), "YDC_API_KEY": "x"},
     )
     [provider] = (p for p in resolved.providers if p.name == "youcom")
-    assert provider.credentials[0].api_key is None
-    assert provider.credentials[0].api_key_env is None
+    assert provider.http_credentials[0].api_key is None
+    assert provider.http_credentials[0].api_key_env is None
     runtime = await Runtime.build(
         resolved,
         RuntimePaths.from_home(tmp_path),

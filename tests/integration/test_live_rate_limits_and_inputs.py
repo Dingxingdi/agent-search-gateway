@@ -231,7 +231,7 @@ async def test_live_academic(provider: str) -> None:
         credential=credential,
     )
     (native,) = (p for p in config.providers if p.kind == "native")
-    (member,) = native.credentials
+    (member,) = native.http_credentials
     secrets = tuple(s for s in (member.api_key, member.contact_email) if s is not None)
     auth = {
         "openalex": "bearer",
@@ -308,7 +308,8 @@ def _agent_reply_error(reply: str) -> str | None:
 
 
 async def test_live_agent_large_input(monkeypatch: pytest.MonkeyPatch) -> None:
-    agent, row = selected_template(InstanceKey("antigravity", "web"))
+    provider, row = selected_template(InstanceKey("antigravity", "web"))
+    agent = provider["credentials"][0]
     command = shutil.which(agent["command"])
     if command is None:
         pytest.skip("Configured Agent command is not installed (zero attempts)")

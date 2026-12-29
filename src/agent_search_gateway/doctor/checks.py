@@ -4,8 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..config.connections import ResolvedCredential
-from ..config.declarations import AgentProviderConfig
+from ..config.connections import AgentCredential, ResolvedCredential
 from ..config.loader import load_toml
 from ..config.resolve import collect_config
 from ..config.validation import can_display_env_name, diagnostic_text
@@ -45,7 +44,7 @@ async def run_doctor(
     return DoctorReport(tuple(checks))
 
 
-def _credential_limits_summary(credential: ResolvedCredential | AgentProviderConfig) -> str:
+def _credential_limits_summary(credential: ResolvedCredential | AgentCredential) -> str:
     capacity = (
         str(credential.max_concurrency) if credential.max_concurrency is not None else "unlimited"
     )
@@ -82,10 +81,7 @@ def _configuration_checks(config_file: Path, environ: Mapping[str, str]) -> _Doc
         if not provider.active:
             continue
         label = f"providers.{diagnostic_text(provider.name)}"
-        if provider.agent is not None:
-            details = _credential_limits_summary(provider.agent)
-        else:
-            details = f"credential_strategy={provider.credential_strategy}"
+        details = f"credential_strategy={provider.credential_strategy}"
         checks.extend(
             DoctorCheck(
                 DoctorStatus.INFO, f"{diagnostic_text(row.path)}: interface={row.interface}"
@@ -95,13 +91,16 @@ def _configuration_checks(config_file: Path, environ: Mapping[str, str]) -> _Doc
         )
         checks.append(DoctorCheck(DoctorStatus.INFO, f"{label}: {details}"))
         if provider.name == "open_websearch":
-            open_websearch = provider.credentials
-        for index, credential in enumerate(provider.credentials):
+            open_websearch = provider.http_credentials
+        members: tuple[ResolvedCredential | AgentCredential, ...] = provider.credentials
+        for index, credential in enumerate(members):
             path = f"{label}.credentials[{index}]"
             checks.append(DoctorCheck(DoctorStatus.OK, f"{path}: configuration valid"))
             checks.append(
                 DoctorCheck(DoctorStatus.INFO, f"{path}: {_credential_limits_summary(credential)}")
             )
+            if not isinstance(credential, ResolvedCredential):
+                continue
             for key, name in (
                 ("api_key_env", credential.api_key_env),
                 ("contact_email_env", credential.contact_email_env),

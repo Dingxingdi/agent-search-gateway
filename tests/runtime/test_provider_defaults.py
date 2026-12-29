@@ -177,7 +177,7 @@ async def _runtime(
         {"LLM": "llm", "KEY": "PRIVATE_AUTH", "CONTACT": "contact@example.test"},
     )
     [provider] = (p for p in config.providers if p.name == name)
-    [member] = provider.credentials
+    [member] = provider.http_credentials
     assert member.options == {"api_url": case.api_url}
     [instance] = provider.instances
     assert instance.interface == interface and instance.key == InstanceKey(name, endpoint)

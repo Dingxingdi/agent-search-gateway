@@ -125,7 +125,7 @@ async def test_status_doctor_and_failed_calls_hide_connection_and_agent_details(
     model = "public-model"
     extra_body = {{user = "private-default"}}
 
-    [providers.antigravity]
+    [[providers.antigravity.credentials]]
     command = {json.dumps(str(command))}
     timeout_seconds = 72.987
     pass_env = ["AGENT_TEST_VAR"]

@@ -877,7 +877,7 @@ def test_instance_proxy_and_zone_overrides_are_shared_in_member_order() -> None:
     first.clear()
     second.clear()
     assert not provider.use_proxy and provider.credential_strategy == "fill_first"
-    assert [dict(c.options) for c in provider.credentials] == [
+    assert [dict(c.options) for c in provider.http_credentials] == [
         {"api_url": "https://first.test", "search_zone": "search", "fetch_zone": "custom"},
         {"api_url": "https://second.test", "search_zone": "second", "fetch_zone": "fetch"},
     ]

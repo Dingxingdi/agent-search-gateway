@@ -245,7 +245,8 @@ def test_builtin_agent_exposes_all_public_interfaces_only() -> None:
         {"name": interface, "interface": interface} for interface in ("web", "academic", "fetch")
     ]
     [agent] = parse_declarations(
-        {"providers": {"antigravity": {"instances": entries}}}, builtin_definitions()
+        {"providers": {"antigravity": {"credentials": [{}], "instances": entries}}},
+        builtin_definitions(),
     )
     assert [(item.interface, item.binding) for item in agent.instances] == [
         ("web", AgentInvocation),

@@ -10,7 +10,8 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
-from agent_search_gateway.config import resolve_config
+from agent_search_gateway.config import AgentCredential, resolve_config
+from agent_search_gateway.config.connections import ResolvedCredential
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.inventory import PublicInventory
 from agent_search_gateway.contracts.options import PreparedOptions
@@ -150,12 +151,15 @@ async def test_default_runtime_registers_resolved_secrets_before_runtime_build(
     third_secret = SecretValue("academic-secret-value")
     fourth_secret = SecretValue("contact-secret-value")
 
-    def member(key: SecretValue | None = None, email: SecretValue | None = None) -> SimpleNamespace:
-        return SimpleNamespace(api_key=key, contact_email=email)
+    def member(
+        key: SecretValue | None = None, email: SecretValue | None = None
+    ) -> ResolvedCredential:
+        return ResolvedCredential({}, api_key=key, contact_email=email)
 
     config = SimpleNamespace(
         providers=(
             SimpleNamespace(active=True, credentials=(member(), member(first_secret), member())),
+            SimpleNamespace(active=True, credentials=(AgentCredential(), AgentCredential())),
             SimpleNamespace(active=True, credentials=(member(), member(second_secret))),
             SimpleNamespace(active=True, credentials=(member(), member(third_secret))),
             SimpleNamespace(
@@ -198,11 +202,13 @@ async def test_default_runtime_registers_resolved_secrets_before_runtime_build(
     monkeypatch.setattr(Runtime, "build", staticmethod(fake_build))
     session = configure_debug_logging(paths.debug_log_file, stderr=StringIO())
     daemon = ForegroundDaemon(paths, debug=True, logging_session=session, environ={})
-    task = asyncio.create_task(daemon.start())
-    await daemon.ready.wait()
-    await daemon.stop_for_test()
-    await task
-    session.close()
+    try:
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            group.create_task(daemon.start())
+            await daemon.ready.wait()
+            await daemon.stop_for_test()
+    finally:
+        session.close()
 
     text = paths.debug_log_file.read_text(encoding="utf-8")
     assert "web-secret-value" not in text

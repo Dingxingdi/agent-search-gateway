@@ -59,7 +59,7 @@ async def test_antigravity_uses_the_selected_search_instance(
     )
     data = tomllib.loads(PROCESSOR_TOML + PUBLIC_POOL_TOML)
     data["providers"]["antigravity"] = {
-        "command": str(command),
+        "credentials": [{"command": str(command)}],
         "instances": [
             {"name": "web", "enabled": True, "interface": "academic", "model": "same"},
             {"interface": "web", "name": "academic", "enabled": True, "model": "same"},
@@ -208,7 +208,7 @@ async def build_agent_acceptance(
         name="agy-antigravity",
     )
     agent_block = (
-        "[providers.antigravity]\n"
+        "[[providers.antigravity.credentials]]\n"
         f"command = {json.dumps(str(command))}\n"
         "max_concurrency = 2\ntimeout_seconds = 5\n"
         '[[providers.antigravity.instances]]\nname = "web"\ninterface = "web"\nenabled = true\n'
@@ -357,10 +357,6 @@ async def _named_agent_runtime(
         [input_limits]
         agent_prompt_bytes = 512
         [providers.antigravity]
-        command = {json.dumps(str(command))}
-        pass_env = ["AGENT_TEST_ENV"]
-        max_concurrency = 1
-        timeout_seconds = 5
         instances = [
             {{name = "off", interface = "web", enabled = false, model = "disabled"}},
             {{name = "other", interface = "web", model = "unused"}},
@@ -368,6 +364,11 @@ async def _named_agent_runtime(
             {{name = "fallback", interface = "fetch", model = "backup"}},
             {{name = "Reader", interface = "fetch"}},
         ]
+        [[providers.antigravity.credentials]]
+        command = {json.dumps(str(command))}
+        pass_env = ["AGENT_TEST_ENV"]
+        max_concurrency = 1
+        timeout_seconds = 5
         [[fetch.order]]
         provider = "antigravity"
         instance = "Reader"
@@ -715,8 +716,7 @@ async def test_cancel_large_agent_search_workflow_reaps_process_and_releases_quo
     providers = raw["providers"]
     assert isinstance(providers, dict)
     providers["antigravity"] = {
-        "command": str(command),
-        "max_concurrency": 1,
+        "credentials": [{"command": str(command), "max_concurrency": 1}],
         "instances": [
             {"interface": "web", "enabled": True, "name": "web"},
             {"interface": "web", "name": "retry", "model": "pin"},

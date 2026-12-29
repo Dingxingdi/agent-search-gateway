@@ -65,6 +65,9 @@ endpoint = "chat_completions"
 model = "local_model"
 
 [providers.antigravity]
+credential_strategy = "round_robin"
+
+[[providers.antigravity.credentials]]
 command = "agy"
 max_concurrency = 1
 

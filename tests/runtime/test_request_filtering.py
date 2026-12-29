@@ -93,7 +93,10 @@ def _instance_providers() -> dict[str, dict[str, object]]:
             ],
         },
         "antigravity": {
-            "instances": [{"interface": "web", "name": "general", "model": "same", "enabled": True}]
+            "credentials": [{}],
+            "instances": [
+                {"interface": "web", "name": "general", "model": "same", "enabled": True}
+            ],
         },
     }
 
