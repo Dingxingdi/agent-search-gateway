@@ -105,8 +105,11 @@ class LLMFetchProvider:
 class AgentFetchProvider:
     """Request raw Markdown through the same process runner as both search interfaces."""
 
-    def __init__(self, runner: AntigravityRunner, invocation: AgentInvocation) -> None:
+    def __init__(
+        self, runner: AntigravityRunner, invocation: AgentInvocation, *, key: InstanceKey
+    ) -> None:
         self.name = invocation.provider
+        self._key = key
         self._runner = runner
         self._model = invocation.model
 
@@ -119,14 +122,17 @@ class AgentFetchProvider:
     async def fetch(
         self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
     ) -> URLFetchCandidate:
-        text = await self._runner(self._model, self._messages(url, effective_options))
-        return parse_fetch_markdown(text)
+        with instance_context(self._key, "fetch"):
+            text = await self._runner(self._model, self._messages(url, effective_options))
+            return parse_fetch_markdown(text)
 
     async def try_reserve_fetch(self) -> FetchReservation | None:
-        return await self._runner.try_reserve()
+        with instance_context(self._key, "fetch"):
+            return await self._runner.try_reserve()
 
     async def wait_fetch_available(self, budget: SelectionBudget) -> None:
-        await self._runner.wait_available(budget)
+        with instance_context(self._key, "fetch"):
+            await self._runner.wait_available(budget)
 
     async def fetch_reserved(
         self,
@@ -136,11 +142,12 @@ class AgentFetchProvider:
         *,
         effective_options: PreparedOptions | None = None,
     ) -> URLFetchCandidate:
-        ticket = self._runner.require_reservation(first)
-        try:
-            messages = self._messages(url, effective_options)
-        except BaseException:
-            await ticket.release()
-            raise
-        text = await self._runner.run_reserved(self._model, messages, ticket, budget)
-        return parse_fetch_markdown(text)
+        with instance_context(self._key, "fetch"):
+            ticket = self._runner.require_reservation(first)
+            try:
+                messages = self._messages(url, effective_options)
+            except BaseException:
+                await ticket.release()
+                raise
+            text = await self._runner.run_reserved(self._model, messages, ticket, budget)
+            return parse_fetch_markdown(text)

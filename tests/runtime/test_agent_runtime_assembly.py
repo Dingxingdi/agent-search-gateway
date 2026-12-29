@@ -21,7 +21,11 @@ from agent_search_gateway.contracts.options import (
 )
 from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, parse_fetch_request
 from agent_search_gateway.contracts.results import URLFetchCandidate
-from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+from agent_search_gateway.credentials.pool import (
+    CredentialMember,
+    CredentialPool,
+    CredentialReservation,
+)
 from agent_search_gateway.credentials.rate_limit import (
     RateGate,
     ResolvedRatePolicy,
@@ -739,7 +743,7 @@ async def test_antigravity_fetch_consumes_the_same_slot_as_both_search_interface
     assert config.max_concurrency == 1
     capacity = CapacityGate(config.max_concurrency)
     runner = _clock_runner(config, capacity, clock, limit=4096)
-    provider = generated_fetch.AgentFetchProvider(runner, fetch)
+    provider = generated_fetch.AgentFetchProvider(runner, fetch, key=declaration.instances[2].key)
     url = normalize_url("https://example.test/page")
     processes: list[asyncio.subprocess.Process] = []
     launches = []
@@ -837,7 +841,9 @@ def _agent_fetch(
     (config,) = declaration.credentials
     assert isinstance(config, AgentCredential)
     runner = _clock_runner(config, capacity, clock or ManualClock(), limit=limit)
-    return generated_fetch.AgentFetchProvider(runner, AgentInvocation(declaration.name))
+    return generated_fetch.AgentFetchProvider(
+        runner, AgentInvocation(declaration.name), key=declaration.instances[0].key
+    )
 
 
 @pytest.mark.parametrize(
@@ -923,6 +929,27 @@ async def test_agent_prepares_multibyte_prompt_once(
     assert TRUNCATION_MARKER in response and len(response.removesuffix("pin").encode()) <= 64
 
 
+async def test_agent_fetch_cannot_claim_an_unbound_runner_ticket(tmp_path: Path) -> None:
+    gate = CapacityGate(1)
+    provider = _agent_fetch(tmp_path / "unused", gate)
+    runner = provider._runner
+    ticket = await runner.try_reserve()
+    assert ticket is not None
+    try:
+        with pytest.raises(ValueError, match="another instance"):
+            await provider.fetch_reserved(
+                normalize_url("https://example.test"),
+                ticket,
+                SelectionBudget(1),
+                effective_options=PreparedOptions({}, private=True),
+            )
+        assert runner.require_reservation(ticket) is ticket
+        assert gate.in_use == 1
+    finally:
+        await ticket.release()
+    assert gate.in_use == 0
+
+
 async def test_agent_checks_reservation_before_invalid_input(tmp_path: Path) -> None:
     gate = CapacityGate(1)
     owner = _agent_fetch(tmp_path / "unused", gate)._runner
@@ -936,6 +963,73 @@ async def test_agent_checks_reservation_before_invalid_input(tmp_path: Path) -> 
     with pytest.raises(RuntimeError, match="no longer available"):
         await owner.run_reserved("--invalid", [], ticket, SelectionBudget(1))
     assert gate.in_use == 0
+
+
+async def test_fetch_ticket_cannot_cross_instances_of_the_same_agent(tmp_path: Path) -> None:
+    data = agent_config("agy")
+    providers = data["providers"]
+    assert isinstance(providers, dict)
+    settings = providers["antigravity"]
+    settings["instances"] = [
+        {"name": name, "interface": "fetch", "model": "same"} for name in ("one", "two")
+    ]
+    script = """
+        text = '## Content\\n' + Path(sys.argv[0]).name
+        print(json.dumps({"status": "SUCCESS", "response": text}))
+    """
+    settings["credentials"] = [
+        {"command": str(write_fake_cli(tmp_path, script, name=name)), "max_concurrency": 1}
+        for name in ("A", "B")
+    ]
+    config = resolve_config(data, builtin_definitions(), runtime_environment())
+    url = normalize_url("https://example.test")
+    budget = SelectionBudget(3)
+    async with aclosing(
+        await build_bindings(config, http_client_factory=CountingAsyncClient)
+    ) as bindings:
+        owner, other = (
+            bindings.fetch_view[InstanceKey("antigravity", name)].fetch_provider()
+            for name in ("one", "two")
+        )
+        first = await owner.try_reserve_fetch()
+        assert isinstance(first, CredentialReservation) and first.index == 0
+        gate = first.member.capacity
+        assert gate is not None and gate.in_use == 1
+        with pytest.raises(ValueError, match="another instance"):
+            await other.fetch_reserved(url, first, budget)
+        assert gate.in_use == 1
+        assert (await owner.fetch_reserved(url, first, budget)).raw_content == "A"
+        assert gate.in_use == 0
+        with pytest.raises(RuntimeError, match="no longer available"):
+            await owner.fetch_reserved(url, first, budget)
+        second = await other.try_reserve_fetch()
+        assert isinstance(second, CredentialReservation) and second.index == 1
+        assert (await other.fetch_reserved(url, second, SelectionBudget(3))).raw_content == "B"
+
+
+async def test_agent_releases_only_its_ticket_when_message_preparation_is_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = CapacityGate(1)
+    owner = _agent_fetch(tmp_path / "unused", gate)
+    other = _agent_fetch(tmp_path / "unused", CapacityGate(1))
+    url = normalize_url("https://example.test")
+    ticket = await owner.try_reserve_fetch()
+    assert ticket is not None
+
+    def cancel(target: object) -> None:
+        assert target == url
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(generated_fetch, "fetch_content_messages", cancel)
+    with pytest.raises(ValueError, match="another pool"):
+        await other.fetch_reserved(url, ticket, SelectionBudget(1))
+    assert gate.in_use == 1
+    with pytest.raises(asyncio.CancelledError):
+        await owner.fetch_reserved(url, ticket, SelectionBudget(1))
+    assert gate.in_use == 0
+    with pytest.raises(RuntimeError, match="no longer available"):
+        await owner.fetch_reserved(url, ticket, SelectionBudget(1))
 
 
 async def test_agent_rejects_all_fetch_overrides_and_foreign_reservations(tmp_path: Path) -> None:

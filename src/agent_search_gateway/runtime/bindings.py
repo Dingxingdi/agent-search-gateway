@@ -56,7 +56,7 @@ class BoundInstance:
                 self.target, invocation, key=self.resolved.key, protocol=protocol, endpoint=endpoint
             )
         if isinstance(self.target, AntigravityRunner) and isinstance(invocation, AgentInvocation):
-            return AgentFetchProvider(self.target, invocation)
+            return AgentFetchProvider(self.target, invocation, key=self.resolved.key)
         raise TypeError("Invalid Fetch binding")
 
 
