@@ -354,6 +354,18 @@ def test_installer_validates_instance_template(
     assert not destination.parent.exists() or not list(destination.parent.iterdir())
 
 
+def test_installer_accepts_consumers_before_provider_tables(
+    destination: Path, download: Mock
+) -> None:
+    providers, consumers = _TEMPLATE.split(b"\n[input_limits]\n")
+    candidate = b"[input_limits]\n" + consumers + b"\n" + providers
+    assert candidate != _TEMPLATE
+    download.side_effect = [_project(), _Response(candidate)]
+    _run()
+    assert destination.read_bytes() == candidate
+    assert_fresh_template(destination)
+
+
 def test_installer_resolves_explicit_processing_name(destination: Path, download: Mock) -> None:
     candidate = _TEMPLATE.replace(b'name = "processing"', b'name = "clean"', 1).replace(
         b'instance = "processing"', b'instance = "clean"', 1

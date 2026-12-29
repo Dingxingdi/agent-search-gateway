@@ -55,14 +55,36 @@ from tests.support.provider_option_examples import (
     template_row,
 )
 from tests.support.template_config import (
+    TemplateInstance,
     anonymous_dblp_rates,
     assert_fresh_template,
+    assert_template_limits,
     assert_template_resolution,
     expected_template_instances,
 )
 from tests.support.template_config import stub_environment as _stub_environment
 
 _ROOT = Path(__file__).parents[2]
+
+
+def _assert_template_inventory(runtime: InstanceRuntime, expected: list[TemplateInstance]) -> None:
+    assert list(runtime.bindings.directory) == [row[0] for row in expected if row[4]]
+    public = [
+        (
+            InstanceKey(provider.name, row.name),
+            row.interface,
+            row.model,
+            row.protocol,
+            row.endpoint,
+        )
+        for provider in runtime.public_providers
+        for row in provider.instances
+    ]
+    assert public == [
+        (key, role, model, protocol, endpoint)
+        for key, protocol, endpoint, role, active, model, _ in expected
+        if active and role in {"web", "academic", "fetch"}
+    ]
 
 
 async def test_example_preserves_enabled_operations_after_branch_split(tmp_path: Path) -> None:
@@ -106,6 +128,7 @@ async def test_example_preserves_enabled_operations_after_branch_split(tmp_path:
         enabled = {key: role for key, _, _, role, active, _, _ in expected if active}
         assert len(enabled) == (37 if free else 35)
         assert len(expected) - len(enabled) == (30 if free else 32)
+        assert sum(role != "processing" for role in enabled.values()) == (36 if free else 34)
         runtime = await InstanceRuntime.build(
             config,
             RuntimePaths.from_home(tmp_path),
@@ -114,24 +137,7 @@ async def test_example_preserves_enabled_operations_after_branch_split(tmp_path:
             ),
         )
         try:
-            assert list(runtime.bindings.directory) == list(enabled)
-            public = [
-                (
-                    InstanceKey(provider.name, row.name),
-                    row.interface,
-                    row.model,
-                    row.protocol,
-                    row.endpoint,
-                )
-                for provider in runtime.public_providers
-                for row in provider.instances
-            ]
-            assert len(public) == (36 if free else 34)
-            assert public == [
-                (key, role, model, protocol, endpoint)
-                for key, protocol, endpoint, role, active, model, _ in expected
-                if active and role in {"web", "academic", "fetch"}
-            ]
+            _assert_template_inventory(runtime, expected)
             assert calls == []
             if free:
                 search = runtime.bindings.search_view[InstanceKey("youcom", "search")].target
@@ -516,7 +522,7 @@ async def test_example_config_resolves_each_credential_with_stub_secrets(
         for endpoint in ("search", "fetch_web"):
             disabled = f'endpoint = "{endpoint}"\nenabled = false'
             start = example.index("[providers.open_websearch]")
-            end = example.index("[[providers.open_websearch.credentials]]", start)
+            end = example.index("\n[providers.", start)
             section = example[start:end]
             assert section.count(disabled) == 1
             example = (
@@ -545,8 +551,22 @@ async def test_example_config_resolves_each_credential_with_stub_secrets(
     assert all(request.url.path == "/health" for request in observed)
 
 
+async def _check_optional_instance(
+    config: InstanceConfig, tmp_path: Path, instance: TemplateInstance
+) -> None:
+    expected = expected_template_instances(free_youcom=False)
+    # The optional instance belongs after openai_main, immediately before Antigravity.
+    expected.insert(-1, instance)
+    assert_template_resolution(config, expected)
+    runtime = await InstanceRuntime.build(config, RuntimePaths.from_home(tmp_path))
+    try:
+        _assert_template_inventory(runtime, expected)
+    finally:
+        await runtime.aclose()
+
+
 @pytest.mark.parametrize(
-    ("alias", "protocol", "endpoint", "base_url", "env_name", "options"),
+    ("alias", "protocol", "endpoint", "base_url", "env_name", "model", "options"),
     [
         (
             "openai_responses",
@@ -554,6 +574,7 @@ async def test_example_config_resolves_each_credential_with_stub_secrets(
             "responses",
             "https://api.openai.com",
             "OPENAI_API_KEY",
+            "gpt-4.1",
             {"tools": [{"type": "web_search"}]},
         ),
         (
@@ -562,6 +583,7 @@ async def test_example_config_resolves_each_credential_with_stub_secrets(
             "messages",
             "https://api.anthropic.com",
             "ANTHROPIC_API_KEY",
+            "claude-sonnet-4-6",
             {"max_tokens": 8192, "tools": [{"type": "web_search_20250305", "name": "web_search"}]},
         ),
         (
@@ -570,16 +592,19 @@ async def test_example_config_resolves_each_credential_with_stub_secrets(
             "interactions",
             "https://generativelanguage.googleapis.com",
             "GEMINI_API_KEY",
+            "gemini-3.5-flash",
             {"tools": [{"type": "google_search"}]},
         ),
     ],
 )
-def test_documented_native_llm_examples_resolve(
+async def test_documented_native_llm_examples_resolve(
+    tmp_path: Path,
     alias: str,
     protocol: str,
     endpoint: str,
     base_url: str,
     env_name: str,
+    model: str,
     options: dict[str, object],
 ) -> None:
     example = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
@@ -603,8 +628,32 @@ def test_documented_native_llm_examples_resolve(
     raw = tomllib.loads(example[: block.start()] + enabled + example[block.end() :])
     config = resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
 
+    member: dict[str, object] = {"api_url": base_url, "api_key_env": env_name}
+    if alias == "openai_responses":
+        member["max_concurrency"] = 2
+    defaults["providers"][alias] = {
+        "type": "llm",
+        "credentials": [member],
+        "instances": [
+            {
+                "name": "web",
+                "interface": "web",
+                "protocol": protocol,
+                "endpoint": endpoint,
+                "enabled": True,
+                "model": model,
+                "extra_body": options,
+            }
+        ],
+    }
+    assert raw == defaults
+    await _check_optional_instance(
+        config,
+        tmp_path,
+        (InstanceKey(alias, "web"), protocol, endpoint, "web", True, model, options),
+    )
     provider = _configured(config, alias)
-    assert {(row.protocol, row.endpoint) for row in provider.instances} == {(protocol, endpoint)}
+    assert provider.use_proxy is True
     (credential,) = provider.http_credentials
     assert credential.options["api_url"] == base_url
     assert credential.api_key_env == env_name
@@ -615,17 +664,52 @@ def test_documented_native_llm_examples_resolve(
         assert (
             credential.quota_ref is _configured(config, "openai_main").http_credentials[0].quota_ref
         )
-    assert invocation.model.strip()
+    assert invocation.model == model
     assert invocation.extra_body == options
 
 
-def test_template_judge_example_uses_only_its_processing_instance() -> None:
+async def test_template_judge_example_uses_only_its_processing_instance(tmp_path: Path) -> None:
     example = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
-    start = example.index("# [[providers.openai_main.instances]]")
-    end = example.index("# Each pool independently", start)
-    block = "\n".join(line.removeprefix("# ") for line in example[start:end].splitlines())
-    raw = tomllib.loads(example[:start] + block + "\n" + example[end:])
+    defaults = tomllib.loads(example)
+    for header in ("# [[providers.openai_main.instances]]", "# [fetch_llm.judge]"):
+        assert example.count(header) == 1
+        start = example.index(header)
+        end = example.index("\n\n", start)
+        lines = example[start:end].splitlines()
+        assert all(line.startswith("# ") for line in lines)
+        block = "\n".join(line.removeprefix("# ") for line in lines)
+        example = example[:start] + block + example[end:]
+    raw = tomllib.loads(example)
+    defaults["providers"]["openai_main"]["instances"].append(
+        {
+            "name": "judge",
+            "interface": "processing",
+            "protocol": "openai",
+            "endpoint": "chat_completions",
+            "enabled": True,
+            "model": "gpt-4o",
+            "extra_body": {"temperature": 0},
+        }
+    )
+    defaults["fetch_llm"]["judge"] = {
+        "provider_strategy": "fill_first",
+        "providers": [{"provider": "openai_main", "instance": "judge"}],
+    }
+    assert raw == defaults
     config = resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
+    await _check_optional_instance(
+        config,
+        tmp_path,
+        (
+            InstanceKey("openai_main", "judge"),
+            "openai",
+            "chat_completions",
+            "processing",
+            True,
+            "gpt-4o",
+            {"temperature": 0},
+        ),
+    )
     web, shared, judge = _configured(config, "openai_main").instances
     assert config.fetch_llm.public_pool.keys == (shared.key,)
     assert config.fetch_llm.judge.keys == (judge.key,)
@@ -823,7 +907,9 @@ async def test_free_fragment_doctor_and_shared_anonymous_limits(tmp_path: Path) 
         "rate_limits = [{ requests = 10, period_seconds = 1 }]\n"
     )
     with paths.config_file.open("a", encoding="utf-8") as target:
-        target.write("\n" + fragment + policy)
+        header = "\n[[providers.youcom.credentials]]"
+        assert fragment.count(header) == 1
+        target.write("\n" + fragment.replace(header, header + policy))
         target.write(
             '\n[[providers.youcom.credentials]]\napi_url = "https://api.you.com/mcp/free"\n'
         )
@@ -1042,7 +1128,7 @@ def test_optional_web_provider_appendix_contains_only_omitted_templates() -> Non
     omitted = {case.provider for case in ENDPOINT_CASES} - set(template)
     assert set(optional) == omitted == {"scrapingdog", "scrapegraphai"}
     for name, provider in optional.items():
-        assert set(provider) == {"instances", "credentials"}
+        assert list(provider) == ["credentials", "instances"]
         assert provider["instances"] == [
             {"name": case.endpoint, "interface": role, "endpoint": case.endpoint, "enabled": True}
             for case in ENDPOINT_CASES
@@ -1065,51 +1151,9 @@ def test_example_input_limits_and_provider_rate_policies() -> None:
     resolved = resolve_instances(raw, web, _stub_environment(raw))
     assert resolved.input_limits.llm_request_body_bytes == 131072
     assert resolved.input_limits.agent_prompt_bytes == 98304
-    expected_windows = {
-        "anysearch": [(10, 1)],
-        "baiduqianfan": [(3, 1)],
-        "brave": [(50, 1)],
-        "brightdata": [(1000, 60)],
-        "core": [(1, 10)],
-        "crossref": [(1, 1)],
-        "dblp": [(20, 10), (120, 60)],
-        "decodo": [(10, 1)],
-        "deepseek": [(25, 1)],
-        "doubao": [(10, 1)],
-        "exa": [(10, 1)],
-        "firecrawl": [(10, 60)],
-        "jina": [(20, 60)],
-        "keenable": [(10, 1)],
-        "langsearch": [(5, 1)],
-        "linkup": [(10, 1)],
-        "openalex": [(30, 1)],
-        "parallel": [(600, 60)],
-        "semantic_scholar": [(1, 1)],
-        "serpapi": [(50, 3600)],
-        "tavily": [(100, 60)],
-        "tinyfish": [(30, 60), (500, 3600), (1000, 86400)],
-        "youcom": [(10, 1)],
-        "yuanbao": [(5, 1)],
-    }
-    intervals = {"arxiv": 3, "dblp": 0.5, "openalex": 0.5}
-    capacities = {
-        "arxiv": 1,
-        "crossref": 1,
-        "scrape_do": 5,
-        "scraperapi": 5,
-        "scrapingant": 1,
-        "zenrows": 5,
-    }
     providers = [p for p in resolved.providers if p.kind == "native" and p.active]
     for provider in providers:
-        assert len(provider.credentials) == 1
-        policy = provider.credentials[0].rate_policy
-        assert [(w.requests, w.period_seconds) for w in policy.windows] == expected_windows.get(
-            provider.name, []
-        ), provider.name
-        assert policy.min_interval_seconds == intervals.get(provider.name), provider.name
-        capacity = provider.credentials[0].max_concurrency
-        assert capacity == capacities.get(provider.name), provider.name
+        assert_template_limits(provider)
         assert {"rate_limits", "min_interval_seconds", "max_concurrency"}.isdisjoint(
             provider.http_credentials[0].options
         )
@@ -1125,9 +1169,7 @@ def test_example_input_limits_and_provider_rate_policies() -> None:
     with_oa = resolve_instances(raw, web, _stub_environment(raw))
     enabled = _configured(with_oa, "unpaywall")
     assert enabled is not None
-    assert [(w.requests, w.period_seconds) for w in enabled.credentials[0].rate_policy.windows] == [
-        (100000, 86400)
-    ]
+    assert_template_limits(enabled)
     assert "rate_limits" not in enabled.http_credentials[0].options
 
 
@@ -1767,15 +1809,15 @@ _V9_PARALLEL: dict[str, dict[str, object]] = {
 
 def _v9_request_options() -> dict[str, Any]:
     providers: dict[str, Any] = {}
+    selectors = {
+        (key.provider, endpoint, role): key.instance
+        for key, _, endpoint, role, *_ in expected_template_instances(free_youcom=False)
+    }
     assert len(V9_FIELDS) == 37
     for field in V9_FIELDS:
         name, endpoint, role = field.binding
         rows = providers.setdefault(name, {}).setdefault("instances", [])
-        instance = endpoint
-        if (name, endpoint) in {("valyu", "search"), ("zenrows", "fetch")}:
-            instance = role
-        elif (name, endpoint) == ("context_dev", "search"):
-            instance = "web_search"
+        instance = selectors[field.binding]
         if not rows or (rows[-1]["endpoint"], rows[-1]["interface"]) != (endpoint, role):
             rows.append(
                 {
@@ -2646,9 +2688,8 @@ async def test_documented_youcom_mcp_example_builds_without_credentials(
     assert set(replacement) == {"providers"}
     assert set(replacement["providers"]) == {"youcom"}
     table = replacement["providers"]["youcom"]
-    [member] = table["credentials"]
-    assert member["api_url"] == "https://api.you.com/mcp/free"
-    assert "api_key_env" not in member
+    assert set(table) == {"credentials", "instances"}
+    assert table["credentials"] == [{"api_url": "https://api.you.com/mcp/free"}]
     assert table["instances"] == [
         {"name": "search", "interface": "web", "endpoint": "search", "enabled": True},
         {"name": "contents", "interface": "fetch", "endpoint": "contents", "enabled": True},
@@ -2662,12 +2703,16 @@ async def test_documented_youcom_mcp_example_builds_without_credentials(
     path.parent.mkdir(parents=True)
     path.write_text(template[:start] + blocks[0] + template[end:], encoding="utf-8")
     data = load_toml(path)
+    defaults = tomllib.loads(template)
+    defaults["providers"]["youcom"] = table
+    assert data == defaults
     environment = _stub_environment(data)
     if existing_key:
         environment["YDC_API_KEY"] = "unused-environment-key"
     else:
         environment.pop("YDC_API_KEY", None)
     resolved = resolve_instances(data, builtin_definitions(), environment)
+    assert_template_resolution(resolved, expected_template_instances(free_youcom=True))
     environment["PATH"] = fake_agent_path(tmp_path)
     assert (await run_doctor(paths, environ=environment)).exit_code == 0
     configured = _configured(resolved, "youcom")

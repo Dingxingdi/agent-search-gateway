@@ -208,6 +208,12 @@ The example file omits these two providers. To enable one, copy its table into y
 
 ```toml
 [providers.scrapingdog]
+
+[[providers.scrapingdog.credentials]]
+api_url = "https://api.scrapingdog.com"
+api_key_env = "SCRAPINGDOG_API_KEY"
+max_concurrency = 1
+
 [[providers.scrapingdog.instances]]
 name = "google"
 interface = "web"
@@ -220,12 +226,13 @@ interface = "fetch"
 endpoint = "scrape"
 enabled = true
 
-[[providers.scrapingdog.credentials]]
-api_url = "https://api.scrapingdog.com"
-api_key_env = "SCRAPINGDOG_API_KEY"
-max_concurrency = 1
-
 [providers.scrapegraphai]
+
+[[providers.scrapegraphai.credentials]]
+api_url = "https://v2-api.scrapegraphai.com"
+api_key_env = "SCRAPEGRAPHAI_API_KEY"
+rate_limits = [{ requests = 10, period_seconds = 60 }]
+
 [[providers.scrapegraphai.instances]]
 name = "search"
 interface = "web"
@@ -237,9 +244,4 @@ name = "scrape"
 interface = "fetch"
 endpoint = "scrape"
 enabled = true
-
-[[providers.scrapegraphai.credentials]]
-api_url = "https://v2-api.scrapegraphai.com"
-api_key_env = "SCRAPEGRAPHAI_API_KEY"
-rate_limits = [{ requests = 10, period_seconds = 60 }]
 ```

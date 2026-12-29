@@ -23,15 +23,18 @@
 # fetch_llm references processing instances separately.
 # Use extra_body in individual Search entries for overrides. Never put secrets in options.
 # OA and Fetch LLM settings are configuration only. Fetch may reuse cached content.
-# Uncomment one provider option in place, before credentials. Without an explicit
-# setting the service chooses its default. Plan allowances, overages and rates vary.
+# Uncomment an extra_body option in the matching instance. If an option is omitted,
+# the service chooses its default. Plan allowances, overages and rates vary.
 # Check docs/provider-rate-limits.md#native-request-options-and-costs for dated sources.
 # Retries and fallback can bill again. Larger academic pages can add OA calls per DOI.
-[fetch]
-# Unlisted enabled Fetch instances follow in declaration order.
-# order = [{ provider = "jina", instance = "reader" }, { provider = "firecrawl" }]
 
 [providers.tavily]
+
+[[providers.tavily.credentials]]
+# Development key.
+rate_limits = [{ requests = 100, period_seconds = 60 }]
+api_url = "https://api.tavily.com"
+api_key_env = "TAVILY_API_KEY"
 
 [[providers.tavily.instances]]
 name = "search"
@@ -53,14 +56,14 @@ enabled = true
 # tables and embedded content for 2 credits per five. Fetch submits one URL at a time.
 # extra_body.extract_depth = "advanced"
 
-[[providers.tavily.credentials]]
-# Development key.
-rate_limits = [{ requests = 100, period_seconds = 60 }]
-api_url = "https://api.tavily.com"
-api_key_env = "TAVILY_API_KEY"
-
 [providers.firecrawl]
 use_proxy = true
+
+[[providers.firecrawl.credentials]]
+# Authenticated Free Search and Scrape, each 10/min. Browser workers use a separate queue.
+rate_limits = [{ requests = 10, period_seconds = 60 }]
+api_url = "https://api.firecrawl.dev"
+api_key_env = "FIRECRAWL_API_KEY"
 
 [[providers.firecrawl.instances]]
 name = "search"
@@ -82,13 +85,13 @@ enabled = true
 # up to 10 MB, then 1 per page for larger files. Base64 alone can cause paid fallback.
 # extra_body.parsers = []
 
-[[providers.firecrawl.credentials]]
-# Authenticated Free Search and Scrape, each 10/min. Browser workers use a separate queue.
-rate_limits = [{ requests = 10, period_seconds = 60 }]
-api_url = "https://api.firecrawl.dev"
-api_key_env = "FIRECRAWL_API_KEY"
-
 [providers.exa]
+
+[[providers.exa.credentials]]
+# Free ordinary Search is stricter than Contents. Both share this window.
+rate_limits = [{ requests = 10, period_seconds = 1 }]
+api_url = "https://api.exa.ai"
+api_key_env = "EXA_API_KEY"
 
 [[providers.exa.instances]]
 name = "search"
@@ -108,13 +111,13 @@ interface = "fetch"
 endpoint = "contents"
 enabled = true
 
-[[providers.exa.credentials]]
-# Free ordinary Search is stricter than Contents. Both share this window.
-rate_limits = [{ requests = 10, period_seconds = 1 }]
-api_url = "https://api.exa.ai"
-api_key_env = "EXA_API_KEY"
-
 [providers.linkup]
+
+[[providers.linkup.credentials]]
+# API-key Search and Fetch share an organization limit.
+rate_limits = [{ requests = 10, period_seconds = 1 }]
+api_url = "https://api.linkup.so"
+api_key_env = "LINKUP_API_KEY"
 
 [[providers.linkup.instances]]
 name = "search"
@@ -141,13 +144,13 @@ enabled = true
 # No separate fixed JavaScript surcharge confirmed.
 # extra_body.renderJs = true
 
-[[providers.linkup.credentials]]
-# API-key Search and Fetch share an organization limit.
-rate_limits = [{ requests = 10, period_seconds = 1 }]
-api_url = "https://api.linkup.so"
-api_key_env = "LINKUP_API_KEY"
-
 [providers.brave]
+
+[[providers.brave.credentials]]
+# Search Prepaid, including free credits. Other Search plans may differ.
+rate_limits = [{ requests = 50, period_seconds = 1 }]
+api_url = "https://api.search.brave.com"
+api_key_env = "BRAVE_API_KEY"
 
 [[providers.brave.instances]]
 name = "web_search"
@@ -158,13 +161,13 @@ enabled = true
 # before free credits. Fewer results may match.
 # extra_body.count = 10
 
-[[providers.brave.credentials]]
-# Search Prepaid, including free credits. Other Search plans may differ.
-rate_limits = [{ requests = 50, period_seconds = 1 }]
-api_url = "https://api.search.brave.com"
-api_key_env = "BRAVE_API_KEY"
-
 [providers.anysearch]
+
+[[providers.anysearch.credentials]]
+# Registered Free with API key, up to 10 QPS. Check your plan.
+rate_limits = [{ requests = 10, period_seconds = 1 }]
+api_url = "https://api.anysearch.com"
+api_key_env = "ANYSEARCH_API_KEY"
 
 [[providers.anysearch.instances]]
 name = "search"
@@ -175,13 +178,18 @@ enabled = true
 # Pro costs USD 5 per 1,000 calls or USD 3 at the promotional rate.
 # extra_body.max_results = 5
 
-[[providers.anysearch.credentials]]
-# Registered Free with API key, up to 10 QPS. Check your plan.
-rate_limits = [{ requests = 10, period_seconds = 1 }]
-api_url = "https://api.anysearch.com"
-api_key_env = "ANYSEARCH_API_KEY"
-
 [providers.tinyfish]
+
+[[providers.tinyfish.credentials]]
+# Free Search and single-URL Fetch. The third window counts a rolling day locally.
+rate_limits = [
+  { requests = 30, period_seconds = 60 },
+  { requests = 500, period_seconds = 3600 },
+  { requests = 1000, period_seconds = 86400 },
+]
+search_api_url = "https://api.search.tinyfish.ai"
+fetch_api_url = "https://api.fetch.tinyfish.ai"
+api_key_env = "TINYFISH_API_KEY"
 
 [[providers.tinyfish.instances]]
 name = "search"
@@ -195,18 +203,13 @@ interface = "fetch"
 endpoint = "fetch"
 enabled = true
 
-[[providers.tinyfish.credentials]]
-# Free Search and single-URL Fetch. The third window counts a rolling day locally.
-rate_limits = [
-  { requests = 30, period_seconds = 60 },
-  { requests = 500, period_seconds = 3600 },
-  { requests = 1000, period_seconds = 86400 },
-]
-search_api_url = "https://api.search.tinyfish.ai"
-fetch_api_url = "https://api.fetch.tinyfish.ai"
-api_key_env = "TINYFISH_API_KEY"
-
 [providers.parallel]
+
+[[providers.parallel.credentials]]
+# Keyed Build API Search and Extract. Launch MCP has a different policy.
+rate_limits = [{ requests = 600, period_seconds = 60 }]
+api_url = "https://api.parallel.ai"
+api_key_env = "PARALLEL_API_KEY"
 
 [[providers.parallel.instances]]
 name = "search"
@@ -227,13 +230,15 @@ interface = "fetch"
 endpoint = "extract"
 enabled = true
 
-[[providers.parallel.credentials]]
-# Keyed Build API Search and Extract. Launch MCP has a different policy.
-rate_limits = [{ requests = 600, period_seconds = 60 }]
-api_url = "https://api.parallel.ai"
-api_key_env = "PARALLEL_API_KEY"
-
 [providers.brightdata]
+
+[[providers.brightdata.credentials]]
+# Unfunded Free Tier sharing the SERP and Web Unlocker zones. Check your account.
+rate_limits = [{ requests = 1000, period_seconds = 60 }]
+api_url = "https://ub.api.brightdata.com"
+api_key_env = "BRIGHTDATA_API_KEY"
+search_zone = "example_serp_zone"
+fetch_zone = "example_unlocker_zone"
 
 [[providers.brightdata.instances]]
 endpoint = "request"
@@ -247,17 +252,15 @@ name = "fetch"
 interface = "fetch"
 enabled = true
 
-[[providers.brightdata.credentials]]
-# Unfunded Free Tier sharing the SERP and Web Unlocker zones. Check your account.
-rate_limits = [{ requests = 1000, period_seconds = 60 }]
-api_url = "https://ub.api.brightdata.com"
-api_key_env = "BRIGHTDATA_API_KEY"
-search_zone = "example_serp_zone"
-fetch_zone = "example_unlocker_zone"
-
 [providers.scrape_do]
 # Search may return google.com/goto wrappers instead of destination URLs (issue #74).
 # See README.md#known-provider-limitations; search can be disabled independently of fetch.
+
+[[providers.scrape_do.credentials]]
+# Free synchronous API.
+max_concurrency = 5
+api_url = "https://api.scrape.do"
+api_key_env = "SCRAPE_DO_API_KEY"
 
 [[providers.scrape_do.instances]]
 name = "google_search"
@@ -275,13 +278,13 @@ enabled = true
 # Domain rates can override these charges.
 # extra_body.render = true
 
-[[providers.scrape_do.credentials]]
-# Free synchronous API.
-max_concurrency = 5
-api_url = "https://api.scrape.do"
-api_key_env = "SCRAPE_DO_API_KEY"
-
 [providers.zenrows]
+
+[[providers.zenrows.credentials]]
+# Free-plan concurrency; check the account's current limits.
+api_url = "https://api.zenrows.com"
+api_key_env = "ZENROWS_API_KEY"
+max_concurrency = 5
 
 [[providers.zenrows.instances]]
 endpoint = "fetch"
@@ -302,13 +305,13 @@ interface = "fetch"
 enabled = false
 # extra_body.mode = "auto"
 
-[[providers.zenrows.credentials]]
-# Free-plan concurrency; check the account's current limits.
-api_url = "https://api.zenrows.com"
-api_key_env = "ZENROWS_API_KEY"
-max_concurrency = 5
-
 [providers.decodo]
+
+[[providers.decodo.credentials]]
+# Current Web Data API, not the legacy interface. Free-plan starting rate.
+api_url = "https://data.decodo.com"
+api_key_env = "DECODO_API_KEY"
+rate_limits = [{ requests = 10, period_seconds = 1 }]
 
 [[providers.decodo.instances]]
 name = "search"
@@ -333,15 +336,15 @@ enabled = false
 # Real-time universal Fetch can omit navigation, headers, footers and sidebars.
 # extra_body.main_content = true
 
-[[providers.decodo.credentials]]
-# Current Web Data API, not the legacy interface. Free-plan starting rate.
-api_url = "https://data.decodo.com"
-api_key_env = "DECODO_API_KEY"
-rate_limits = [{ requests = 10, period_seconds = 1 }]
-
 [providers.scraperapi]
 # Search may return google.com/goto wrappers instead of destination URLs (issue #74).
 # See README.md#known-provider-limitations; search can be disabled independently of fetch.
+
+[[providers.scraperapi.credentials]]
+# Free concurrent connections.
+max_concurrency = 5
+api_url = "https://api.scraperapi.com"
+api_key_env = "SCRAPER_API_KEY"
 
 [[providers.scraperapi.instances]]
 name = "google_search"
@@ -359,13 +362,13 @@ enabled = true
 # HTTP 200, 404 and cancellations before 70 seconds can bill.
 # extra_body.render = true
 
-[[providers.scraperapi.credentials]]
-# Free concurrent connections.
-max_concurrency = 5
-api_url = "https://api.scraperapi.com"
-api_key_env = "SCRAPER_API_KEY"
-
 [providers.scrapingant]
+
+[[providers.scrapingant.credentials]]
+# Free active request limit.
+max_concurrency = 1
+api_url = "https://api.scrapingant.com"
+api_key_env = "SCRAPINGANT_API_KEY"
 
 [[providers.scrapingant.instances]]
 name = "markdown"
@@ -377,19 +380,7 @@ enabled = true
 # Target errors may still return HTTP 200.
 # extra_body.browser = false
 
-[[providers.scrapingant.credentials]]
-# Free active request limit.
-max_concurrency = 1
-api_url = "https://api.scrapingant.com"
-api_key_env = "SCRAPINGANT_API_KEY"
-
 [providers.serpapi]
-
-[[providers.serpapi.instances]]
-name = "search"
-interface = "web"
-endpoint = "search"
-enabled = true
 
 [[providers.serpapi.credentials]]
 # Free hourly throughput. Each local attempt counts.
@@ -397,7 +388,18 @@ rate_limits = [{ requests = 50, period_seconds = 3600 }]
 api_url = "https://serpapi.com"
 api_key_env = "SERP_API_KEY"
 
+[[providers.serpapi.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
+enabled = true
+
 [providers.jina]
+
+[[providers.jina.credentials]]
+# Anonymous Reader.
+rate_limits = [{ requests = 20, period_seconds = 60 }]
+api_url = "https://r.jina.ai"
 
 [[providers.jina.instances]]
 name = "reader"
@@ -405,13 +407,15 @@ interface = "fetch"
 endpoint = "reader"
 enabled = true
 
-[[providers.jina.credentials]]
-# Anonymous Reader.
-rate_limits = [{ requests = 20, period_seconds = 60 }]
-api_url = "https://r.jina.ai"
-
 # New providers are opt-in; enable Search and Fetch independently.
 [providers.doubao]
+
+[[providers.doubao.credentials]]
+# Default Custom Search account only. The free-only fixed rate is unpublished.
+# Fetch needs a pay-as-you-go key and has a console-specific limit. Lower this if needed.
+rate_limits = [{ requests = 10, period_seconds = 1 }]
+api_url = "https://open.feedcoopapi.com/search_api"
+api_key_env = "DOUBAO_API_KEY"
 
 [[providers.doubao.instances]]
 name = "web_search"
@@ -425,14 +429,13 @@ interface = "fetch"
 endpoint = "fetch"
 enabled = false
 
-[[providers.doubao.credentials]]
-# Default Custom Search account only. The free-only fixed rate is unpublished.
-# Fetch needs a pay-as-you-go key and has a console-specific limit. Lower this if needed.
-rate_limits = [{ requests = 10, period_seconds = 1 }]
-api_url = "https://open.feedcoopapi.com/search_api"
-api_key_env = "DOUBAO_API_KEY"
-
 [providers.youcom]
+
+[[providers.youcom.credentials]]
+# Self-serve REST Search and Contents; this 10 QPS example applies to REST.
+rate_limits = [{ requests = 10, period_seconds = 1 }]
+api_url = "https://ydc-index.io"
+api_key_env = "YDC_API_KEY"
 
 [[providers.youcom.instances]]
 name = "search"
@@ -450,13 +453,14 @@ interface = "fetch"
 endpoint = "contents"
 enabled = false
 
-[[providers.youcom.credentials]]
-# Self-serve REST Search and Contents; this 10 QPS example applies to REST.
-# To use free MCP instead, REPLACE this provider and its credential array with the commented block below.
+# To use free MCP, replace the whole You.com table above, including all credentials
+# and instances, with the uncommented block below.
 # The free member must omit api_key_env; an existing YDC_API_KEY environment value is ignored.
 # Do not append a second [providers.youcom] table. Mixed REST/MCP entries are selected by the pool strategy.
 # BEGIN You.com free MCP replacement
 # [providers.youcom]
+# [[providers.youcom.credentials]]
+# api_url = "https://api.you.com/mcp/free"
 # [[providers.youcom.instances]]
 # name = "search"
 # interface = "web"
@@ -467,18 +471,19 @@ enabled = false
 # interface = "fetch"
 # endpoint = "contents"
 # enabled = true
-# [[providers.youcom.credentials]]
-# api_url = "https://api.you.com/mcp/free"
 # END You.com free MCP replacement
 # Public free quota as of 2026-11-21: 100 queries/day; the provider may change it.
 # Source: https://you.com/docs/agents/mcp-server
 # Local rate_limits do not track the upstream balance or a daily quota across processes.
-# Choose any local MCP rate policy for your needs; the REST example below is not its limit.
-rate_limits = [{ requests = 10, period_seconds = 1 }]
-api_url = "https://ydc-index.io"
-api_key_env = "YDC_API_KEY"
+# Choose a local MCP rate policy for your needs. The REST example above applies only to REST.
 
 [providers.keenable]
+
+[[providers.keenable.credentials]]
+# Authenticated organization, shared by all keys and both endpoints.
+rate_limits = [{ requests = 10, period_seconds = 1 }]
+api_url = "https://api.keenable.ai"
+api_key_env = "KEENABLE_API_KEY"
 
 [[providers.keenable.instances]]
 name = "search"
@@ -497,13 +502,10 @@ interface = "fetch"
 endpoint = "fetch"
 enabled = false
 
-[[providers.keenable.credentials]]
-# Authenticated organization, shared by all keys and both endpoints.
-rate_limits = [{ requests = 10, period_seconds = 1 }]
-api_url = "https://api.keenable.ai"
-api_key_env = "KEENABLE_API_KEY"
-
 [providers.open_websearch]
+
+[[providers.open_websearch.credentials]]
+api_url = "http://127.0.0.1:3210"
 
 [[providers.open_websearch.instances]]
 name = "search"
@@ -523,10 +525,14 @@ interface = "fetch"
 endpoint = "fetch_web"
 enabled = false
 
-[[providers.open_websearch.credentials]]
-api_url = "http://127.0.0.1:3210"
-
 [providers.baiduqianfan]
+
+[[providers.baiduqianfan.credentials]]
+# Selecting both enabled searches costs two calls. Retries add physical attempts.
+# This conservative shared window does not enforce free billing quotas.
+rate_limits = [{ requests = 3, period_seconds = 1 }]
+api_url = "https://qianfan.baidubce.com"
+api_key_env = "BAIDUQIANFAN_API_KEY"
 
 [[providers.baiduqianfan.instances]]
 name = "web_search"
@@ -548,14 +554,12 @@ enabled = false
 # Agentic requests up to 50 hits (default 10). After 50 free/day pay CNY 0.040 per call.
 # extra_body.count = 10
 
-[[providers.baiduqianfan.credentials]]
-# Selecting both enabled searches costs two calls. Retries add physical attempts.
-# This conservative shared window does not enforce free billing quotas.
-rate_limits = [{ requests = 3, period_seconds = 1 }]
-api_url = "https://qianfan.baidubce.com"
-api_key_env = "BAIDUQIANFAN_API_KEY"
-
 [providers.langsearch]
+
+[[providers.langsearch.credentials]]
+api_url = "https://api.langsearch.com"
+api_key_env = "LANGSEARCH_API_KEY"
+rate_limits = [{ requests = 5, period_seconds = 1 }]
 
 [[providers.langsearch.instances]]
 name = "web_search"
@@ -566,12 +570,11 @@ enabled = false
 # content tokens, so larger pages can cost more. Free quotas vary by account.
 # extra_body.count = 10
 
-[[providers.langsearch.credentials]]
-api_url = "https://api.langsearch.com"
-api_key_env = "LANGSEARCH_API_KEY"
-rate_limits = [{ requests = 5, period_seconds = 1 }]
-
 [providers.nimble]
+
+[[providers.nimble.credentials]]
+api_url = "https://api.nimbleway.com"
+api_key_env = "NIMBLE_API_KEY"
 
 [[providers.nimble.instances]]
 name = "search"
@@ -596,11 +599,11 @@ enabled = false
 # File parsing adds USD 2.50 light or USD 7.50 pro per 1,000 parsed pages.
 # extra_body.driver = "auto"
 
-[[providers.nimble.credentials]]
-api_url = "https://api.nimbleway.com"
-api_key_env = "NIMBLE_API_KEY"
-
 [providers.context_dev]
+
+[[providers.context_dev.credentials]]
+api_url = "https://api.context.dev"
+api_key_env = "CONTEXT_DEV_API_KEY"
 
 [[providers.context_dev.instances]]
 name = "web_search"
@@ -618,12 +621,12 @@ interface = "fetch"
 endpoint = "web_scrape"
 enabled = false
 
-[[providers.context_dev.credentials]]
-api_url = "https://api.context.dev"
-api_key_env = "CONTEXT_DEV_API_KEY"
-
 [providers.valyu]
 # Web Search, Academic Search and Fetch use the same ordered credentials below.
+
+[[providers.valyu.credentials]]
+api_url = "https://api.valyu.ai"
+api_key_env = "VALYU_API_KEY"
 
 [[providers.valyu.instances]]
 endpoint = "search"
@@ -651,11 +654,13 @@ enabled = false
 # Pay 0.2 credits per successfully extracted URL. No published effort premium confirmed.
 # extra_body.extract_effort = "normal"
 
-[[providers.valyu.credentials]]
-api_url = "https://api.valyu.ai"
-api_key_env = "VALYU_API_KEY"
-
 [providers.apify]
+
+[[providers.apify.credentials]]
+# Full synchronous Actor endpoints. Set any member limits from your account allowances.
+search_api_url = "https://web-search.apify.actor"
+fetch_api_url = "https://web-fetch.apify.actor"
+api_key_env = "APIFY_API_TOKEN"
 
 [[providers.apify.instances]]
 name = "web_search"
@@ -669,19 +674,7 @@ interface = "fetch"
 endpoint = "web_fetch"
 enabled = false
 
-[[providers.apify.credentials]]
-# Full synchronous Actor endpoints. Set any member limits from your account allowances.
-search_api_url = "https://web-search.apify.actor"
-fetch_api_url = "https://web-fetch.apify.actor"
-api_key_env = "APIFY_API_TOKEN"
-
 [providers.yuanbao]
-
-[[providers.yuanbao.instances]]
-name = "search_pro"
-interface = "web"
-endpoint = "search_pro"
-enabled = true
 
 [[providers.yuanbao.credentials]]
 # Unknown provisioned edition: Flagship allows 5 QPS, Fast and Standard allow 20.
@@ -689,10 +682,20 @@ rate_limits = [{ requests = 5, period_seconds = 1 }]
 api_url = "https://api.wsa.cloud.tencent.com"
 api_key_env = "YUANBAO_API_KEY"
 
+[[providers.yuanbao.instances]]
+name = "search_pro"
+interface = "web"
+endpoint = "search_pro"
+enabled = true
+
 [providers.zhihu]
 use_proxy = false
 # Zhihu publishes no common fixed QPS. Its account quotas do not establish a request rate.
 # No fixed local cap or rate is implied; configure a member limit if needed. HTTP 429 retries still apply.
+
+[[providers.zhihu.credentials]]
+api_url = "https://developer.zhihu.com"
+api_key_env = "ZHIHU_ACCESS_SECRET"
 
 # Selecting both instances sends two requests. Name one to run only that search.
 [[providers.zhihu.instances]]
@@ -707,26 +710,7 @@ interface = "web"
 endpoint = "global_search"
 enabled = true
 
-[[providers.zhihu.credentials]]
-api_url = "https://developer.zhihu.com"
-api_key_env = "ZHIHU_ACCESS_SECRET"
-
 [providers.deepseek]
-
-[[providers.deepseek.instances]]
-name = "search"
-interface = "web"
-endpoint = "search"
-enabled = false
-# Search requests 1–50 hits (default 10). Direct API costs CNY 5 per 1,000 HTTP 200
-# calls with nonempty results regardless of count.
-# extra_body.count = 5
-
-[[providers.deepseek.instances]]
-name = "fetch"
-interface = "fetch"
-endpoint = "fetch"
-enabled = false
 
 [[providers.deepseek.credentials]]
 # To try Vercel AI Gateway, replace the existing api_url and api_key_env lines below
@@ -743,8 +727,27 @@ rate_limits = [{ requests = 25, period_seconds = 1 }]
 api_url = "https://api.deepseek.com"
 api_key_env = "DEEPSEEK_API_KEY"
 
+[[providers.deepseek.instances]]
+name = "search"
+interface = "web"
+endpoint = "search"
+enabled = false
+# Search requests 1–50 hits (default 10). Direct API costs CNY 5 per 1,000 HTTP 200
+# calls with nonempty results regardless of count.
+# extra_body.count = 5
+
+[[providers.deepseek.instances]]
+name = "fetch"
+interface = "fetch"
+endpoint = "fetch"
+enabled = false
+
 [providers.alphaxiv]
 # Academic Search and Fetch use the same ordered credentials below.
+
+[[providers.alphaxiv.credentials]]
+api_url = "https://api.alphaxiv.org/mcp/v1"
+api_key_env = "ALPHAXIV_API_KEY"
 
 [[providers.alphaxiv.instances]]
 name = "discover_papers"
@@ -770,11 +773,12 @@ endpoint = "get_paper_content"
 enabled = false
 # Fetch reads full text from eligible arXiv and alphaXiv links.
 
-[[providers.alphaxiv.credentials]]
-api_url = "https://api.alphaxiv.org/mcp/v1"
-api_key_env = "ALPHAXIV_API_KEY"
-
 [providers.epochal]
+
+[[providers.epochal.credentials]]
+api_url = "https://api.epochal.com"
+# To opt into the limited shared service, set the environment value to keyless.
+api_key_env = "EPOCHAL_API_KEY"
 
 [[providers.epochal.instances]]
 name = "search"
@@ -795,14 +799,15 @@ enabled = false
 # truncated. Epochal can store and reuse page copies. Avoid sensitive URLs.
 # extra_body.max_characters = 100000
 
-[[providers.epochal.credentials]]
-api_url = "https://api.epochal.com"
-# To opt into the limited shared service, set the environment value to keyless.
-api_key_env = "EPOCHAL_API_KEY"
-
 [providers.arxiv]
 use_proxy = true
 query_fields = ["ti", "abs"]
+
+[[providers.arxiv.credentials]]
+# Legacy API courtesy rules: one connection and three seconds between requests.
+max_concurrency = 1
+min_interval_seconds = 3
+api_url = "https://export.arxiv.org/api/query"
 
 [[providers.arxiv.instances]]
 name = "query"
@@ -813,13 +818,14 @@ enabled = true
 # per-page price. Use one connection and wait at least three seconds between calls.
 # extra_body.max_results = 10
 
-[[providers.arxiv.credentials]]
-# Legacy API courtesy rules: one connection and three seconds between requests.
-max_concurrency = 1
-min_interval_seconds = 3
-api_url = "https://export.arxiv.org/api/query"
-
 [providers.semantic_scholar]
+
+[[providers.semantic_scholar.credentials]]
+# Initial keyed rate. Anonymous use shares a pool and has no dedicated allowance.
+rate_limits = [{ requests = 1, period_seconds = 1 }]
+api_url = "https://api.semanticscholar.org/graph/v1"
+# Optional:
+# api_key_env = "SEMANTIC_SCHOLAR_API_KEY"
 
 [[providers.semantic_scholar.instances]]
 name = "paper_search"
@@ -830,23 +836,7 @@ enabled = true
 # tariff for this shared or keyed route.
 # extra_body.limit = 10
 
-[[providers.semantic_scholar.credentials]]
-# Initial keyed rate. Anonymous use shares a pool and has no dedicated allowance.
-rate_limits = [{ requests = 1, period_seconds = 1 }]
-api_url = "https://api.semanticscholar.org/graph/v1"
-# Optional:
-# api_key_env = "SEMANTIC_SCHOLAR_API_KEY"
-
 [providers.openalex]
-
-[[providers.openalex.instances]]
-name = "works"
-interface = "academic"
-endpoint = "works"
-enabled = true
-# Search requests 1–100 works (default 25). Keyed access includes USD 1/day.
-# Search costs USD 1 per 1,000 calls. Reranking adds USD 1 per 1,000 reranked pages.
-# extra_body.per_page = 10
 
 [[providers.openalex.credentials]]
 # Free key and ordinary works search. Space all attempts for complex Boolean queries.
@@ -857,7 +847,32 @@ api_url = "https://api.openalex.org"
 # Optional:
 # contact_email_env = "OPENALEX_CONTACT_EMAIL"
 
+[[providers.openalex.instances]]
+name = "works"
+interface = "academic"
+endpoint = "works"
+enabled = true
+# Search requests 1–100 works (default 25). Keyed access includes USD 1/day.
+# Search costs USD 1 per 1,000 calls. Reranking adds USD 1 per 1,000 reranked pages.
+# extra_body.per_page = 10
+
 [providers.dblp]
+
+[[providers.dblp.credentials]]
+api_url = "https://api.dblp.org/v1/search/publ/api"
+min_interval_seconds = 0.5
+rate_limits = [
+  { requests = 20, period_seconds = 10 },
+  { requests = 120, period_seconds = 60 },
+]
+# For anonymous access, remove extra_body.app from the instance below and replace
+# both active rate settings with the following settings.
+# min_interval_seconds = 1
+# rate_limits = [
+#   { requests = 10, period_seconds = 10 },
+#   { requests = 60, period_seconds = 60 },
+#   { requests = 600, period_seconds = 86400 },
+# ]
 
 [[providers.dblp.instances]]
 name = "search_publ"
@@ -867,23 +882,15 @@ enabled = true
 extra_body.app = "agent-search-gateway_0.29.0"
 # extra_body.h = 10
 
-[[providers.dblp.credentials]]
-api_url = "https://api.dblp.org/v1/search/publ/api"
-min_interval_seconds = 0.5
-rate_limits = [
-  { requests = 20, period_seconds = 10 },
-  { requests = 120, period_seconds = 60 },
-]
-# For anonymous access, remove extra_body.app above and replace
-# both active rate settings with the following settings.
-# min_interval_seconds = 1
-# rate_limits = [
-#   { requests = 10, period_seconds = 10 },
-#   { requests = 60, period_seconds = 60 },
-#   { requests = 600, period_seconds = 86400 },
-# ]
-
 [providers.crossref]
+
+[[providers.crossref.credentials]]
+# Conservative public works-list settings, including when contact email is supplied.
+rate_limits = [{ requests = 1, period_seconds = 1 }]
+max_concurrency = 1
+api_url = "https://api.crossref.org"
+# Optional:
+# contact_email_env = "CROSSREF_CONTACT_EMAIL"
 
 [[providers.crossref.instances]]
 name = "works"
@@ -894,21 +901,7 @@ enabled = true
 # No published per-page charge for public or polite pools.
 # extra_body.rows = 10
 
-[[providers.crossref.credentials]]
-# Conservative public works-list settings, including when contact email is supplied.
-rate_limits = [{ requests = 1, period_seconds = 1 }]
-max_concurrency = 1
-api_url = "https://api.crossref.org"
-# Optional:
-# contact_email_env = "CROSSREF_CONTACT_EMAIL"
-
 [providers.core]
-
-[[providers.core.instances]]
-name = "search_works"
-interface = "academic"
-endpoint = "search_works"
-enabled = true
 
 [[providers.core.credentials]]
 # The single/batch classification of /search/works is unknown. Conservative local policy.
@@ -916,14 +909,14 @@ rate_limits = [{ requests = 1, period_seconds = 10 }]
 api_url = "https://api.core.ac.uk/v3"
 api_key_env = "CORE_API_KEY"
 
+[[providers.core.instances]]
+name = "search_works"
+interface = "academic"
+endpoint = "search_works"
+enabled = true
+
 [providers.unpaywall]
 use_proxy = true
-
-[[providers.unpaywall.instances]]
-name = "doi"
-interface = "resolve"
-endpoint = "doi"
-enabled = false
 
 [[providers.unpaywall.credentials]]
 # Technical daily request limit, applied only when enabled.
@@ -932,10 +925,11 @@ api_url = "https://api.unpaywall.org/v2"
 # Required when the doi instance is enabled:
 contact_email_env = "UNPAYWALL_CONTACT_EMAIL"
 
-[input_limits]
-# UTF-8 bytes of the complete serialized request body or single prompt argument.
-llm_request_body_bytes = 131072
-agent_prompt_bytes = 98304
+[[providers.unpaywall.instances]]
+name = "doi"
+interface = "resolve"
+endpoint = "doi"
+enabled = false
 
 [providers.openai_main]
 type = "llm"
@@ -965,16 +959,7 @@ enabled = true
 model = "gpt-4o-mini"
 extra_body = {}
 
-# The shared pool supplies judge, safety, content_clean and focus_summary.
-# Ready stage candidates take priority over ready shared candidates.
-[fetch_llm]
-provider_strategy = "round_robin"
-
-[[fetch_llm.providers]]
-provider = "openai_main"
-instance = "processing"
-
-# To prefer a separate judge, uncomment the following instance and stage together.
+# To prefer a separate judge, uncomment this instance and the [fetch_llm.judge] block below.
 # [[providers.openai_main.instances]]
 # name = "judge"
 # interface = "processing"
@@ -983,15 +968,6 @@ instance = "processing"
 # enabled = true
 # model = "gpt-4o"
 # extra_body = { temperature = 0 }
-#
-# [fetch_llm.judge]
-# provider_strategy = "fill_first"
-# [[fetch_llm.judge.providers]]
-# provider = "openai_main"
-# instance = "judge"
-# Each pool independently defaults to round_robin; fill_first scans from the start.
-# To preserve four fixed stage invocations, configure all four and omit public providers.
-# See README.md#fetch-llm-configuration-migration for two complete migration examples.
 
 # Optional native LLMs. Uncomment the TOML between one pair of BEGIN/END markers,
 # set the credential's environment variable and choose a model available to your account.
@@ -1078,6 +1054,35 @@ enabled = true
 # Omit model to use the Harness default.
 # model = "MODEL"         # Optional exact slug from your installed agy models.
 # Declare a second named instance to use another model.
+
+[input_limits]
+# UTF-8 bytes of the complete serialized request body or single prompt argument.
+llm_request_body_bytes = 131072
+agent_prompt_bytes = 98304
+
+[fetch]
+# Unlisted enabled Fetch instances follow in declaration order.
+# order = [{ provider = "jina", instance = "reader" }, { provider = "firecrawl" }]
+
+# The shared pool supplies judge, safety, content_clean and focus_summary.
+# Ready stage candidates take priority over ready shared candidates.
+[fetch_llm]
+provider_strategy = "round_robin"
+
+[[fetch_llm.providers]]
+provider = "openai_main"
+instance = "processing"
+
+# Uncomment this stage together with the openai_main judge instance above.
+# [fetch_llm.judge]
+# provider_strategy = "fill_first"
+# [[fetch_llm.judge.providers]]
+# provider = "openai_main"
+# instance = "judge"
+
+# Each pool independently defaults to round_robin; fill_first scans from the start.
+# To preserve four fixed stage invocations, configure all four and omit public providers.
+# See README.md#fetch-llm-configuration-migration for two complete migration examples.
 
 [retry]
 max_attempts = 3

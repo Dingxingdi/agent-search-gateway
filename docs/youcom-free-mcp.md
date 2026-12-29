@@ -18,6 +18,9 @@ disabled REST configuration. To use only free MCP, replace the entire
 ```toml
 [providers.youcom]
 
+[[providers.youcom.credentials]]
+api_url = "https://api.you.com/mcp/free"
+
 [[providers.youcom.instances]]
 name = "search"
 interface = "web"
@@ -29,9 +32,6 @@ name = "contents"
 interface = "fetch"
 endpoint = "contents"
 enabled = true
-
-[[providers.youcom.credentials]]
-api_url = "https://api.you.com/mcp/free"
 ```
 
 The same copyable table is available in
