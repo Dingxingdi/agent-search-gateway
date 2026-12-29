@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
+from agent_search_gateway.config.declarations import AgentProviderConfig
 from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
 from agent_search_gateway.contracts.execution import AgentInvocation
 from agent_search_gateway.contracts.instances import InstanceKey
@@ -20,6 +21,7 @@ from agent_search_gateway.contracts.options import (
 )
 from agent_search_gateway.contracts.requests import SearchEntry, SearchRequest, parse_fetch_request
 from agent_search_gateway.contracts.results import URLFetchCandidate
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
 from agent_search_gateway.credentials.rate_limit import (
     RateGate,
     ResolvedRatePolicy,
@@ -32,14 +34,14 @@ from agent_search_gateway.fetch.options import FetchPreflight
 from agent_search_gateway.fetch.parser import parse_fetch_markdown
 from agent_search_gateway.input_limits import TRUNCATION_MARKER, PreparedInput, TruncatableMessage
 from agent_search_gateway.providers.agent import antigravity_cli
-from agent_search_gateway.providers.agent.runner import AntigravityRunner
+from agent_search_gateway.providers.agent.runner import AgentLaunch, AntigravityRunner
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime.assembly import Runtime
 from agent_search_gateway.runtime.bindings import build_bindings
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
-from tests.runtime.conftest import configured_capacity, openalex_response
+from tests.runtime.conftest import configured_capacity, only_member, openalex_response
 from tests.support.agent_cli import process_is_alive, wait_for_json, write_fake_cli
 from tests.support.controlled import ManualClock
 from tests.support.instance_config import (
@@ -94,13 +96,14 @@ async def test_two_instances_share_a_single_antigravity_start_slot(
         runner = first.target
         assert isinstance(runner, AntigravityRunner) and runner is second.target
         waiting = asyncio.Event()
-        wait_available = runner.wait_available
+        capacity = configured_capacity(runner)
+        wait_available = capacity.wait_until_available
 
-        async def wait(budget: SelectionBudget) -> None:
+        async def wait() -> None:
             waiting.set()
-            await wait_available(budget)
+            await wait_available()
 
-        monkeypatch.setattr(runner, "wait_available", wait)
+        monkeypatch.setattr(capacity, "wait_until_available", wait)
         starts: list[tuple[str, ...]] = []
         spawn = asyncio.create_subprocess_exec
 
@@ -134,7 +137,7 @@ async def test_agent_instances_recover_after_one_charged_start(
     def rate(policy: ResolvedRatePolicy, **kwargs: object) -> RateGate:
         return RateGate(policy, monotonic=clock.monotonic, sleep=clock.sleep)
 
-    monkeypatch.setattr("agent_search_gateway.providers.agent.runner.make_rate_gate", rate)
+    monkeypatch.setattr("agent_search_gateway.runtime.resources.make_rate_gate", rate)
     monkeypatch.setattr(antigravity_cli, "_HARD_TIMEOUT_MARGIN_SECONDS", 0)
     command = write_fake_cli(
         tmp_path,
@@ -207,6 +210,66 @@ def agent_config(command: str, *, model: str | None = None) -> dict[str, object]
     return raw
 
 
+async def test_single_agent_launch_uses_the_provider_credential_pool(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="agent_search_gateway")
+    calls = tmp_path / "calls"
+    command = write_fake_cli(
+        tmp_path,
+        f"""
+        with Path({str(calls)!r}).open("a") as log:
+            print(sys.argv[-1], file=log)
+        if sys.argv[-1] == "search":
+            sys.exit(1)
+        print(json.dumps({{"status": "SUCCESS", "response": "## Content\\nbody"}}))
+        """,
+    )
+    raw = agent_config(str(command), model="search")
+    providers = raw["providers"]
+    assert isinstance(providers, dict)
+    providers["antigravity"]["instances"].append(
+        {"interface": "fetch", "name": "reader", "model": "body", "enabled": True}
+    )
+    raw["retry"] = {"max_attempts": 3}
+    config = resolve_config(raw, builtin_definitions(), runtime_environment())
+    async with aclosing(
+        await Runtime.build(
+            config, RuntimePaths.from_home(tmp_path), http_client_factory=CountingAsyncClient
+        )
+    ) as runtime:
+        reader = runtime.bindings.fetch_view[InstanceKey("antigravity", "reader")]
+        assert reader.target is _web_runner(runtime)
+        assert not calls.exists()
+        with pytest.raises(ExecutionFailure) as failure:
+            await runtime.search_orchestrator.search(
+                SearchRequest(question="q"), request_id="11111111"
+            )
+        assert failure.value.code is ErrorCode.ALL_PROVIDERS_FAILED
+        assert calls.read_text().splitlines() == ["search"]
+
+        fetch = reader.fetch_provider()
+        ticket = await fetch.try_reserve_fetch()
+        assert ticket is not None
+        try:
+            candidate = await fetch.fetch_reserved(
+                normalize_url("https://example.test"), ticket, SelectionBudget(1)
+            )
+        finally:
+            await ticket.release()
+        assert candidate.raw_content == "body"
+        assert calls.read_text().splitlines() == ["search", "body"]
+
+    lifecycle = ("quota_acquired", "credential_selected", "rate_gate_acquired", "quota_released")
+    events = [
+        (event, fields.get("namespace"), fields.get("credential_index"))
+        for record in caplog.records
+        if (event := getattr(record, "gateway_event", None)) in lifecycle
+        and (fields := getattr(record, "gateway_fields", {})).get("provider") == "antigravity"
+    ]
+    assert events == [(event, "agent", 0) for event in lifecycle] * 2
+
+
 @pytest.mark.parametrize("model", [None, "pinned-model"])
 async def test_runtime_agent_search_uses_configured_cli_without_llm_transport(
     tmp_path: Path,
@@ -265,8 +328,7 @@ async def test_runtime_agent_search_uses_configured_cli_without_llm_transport(
         fields = getattr(events[0], "gateway_fields", {})
         assert fields["provider"] == "antigravity" and fields["model"] == model
         assert fields["stage"] == "agent_process"
-        gate = _web_runner(runtime)._capacity
-        assert gate is not None and gate.max_observed_in_use == 1
+        assert configured_capacity(_web_runner(runtime)).max_observed_in_use == 1
         assert (
             configured_capacity(
                 runtime.bindings.directory[InstanceKey("primary", "processing")].target
@@ -330,8 +392,7 @@ async def test_runtime_anchors_agent_paths_before_invocation_cwd_changes(
         assert invocation_cwd not in (tmp_path, later_cwd)
         assert invocation_cwd.name.startswith("agent-search-")
         assert not invocation_cwd.exists()
-        gate = runner._capacity
-        assert gate is not None and gate.in_use == 0
+        assert configured_capacity(runner).in_use == 0
 
 
 async def test_runtime_binds_one_agent_and_does_not_retry_or_invoke_unselected_agent(
@@ -410,7 +471,7 @@ async def test_runtime_binds_one_agent_and_does_not_retry_or_invoke_unselected_a
                 request_id="22222222",
             )
         assert len(evidence.read_text().splitlines()) == 2
-        assert _web_runner(runtime)._capacity is None
+        assert only_member(_web_runner(runtime)).capacity is None
     finally:
         await runtime.aclose()
 
@@ -560,8 +621,7 @@ async def test_runtime_paper_priority_uses_only_configured_academic_sources(
         assert record["title"] == "shared"
         assert record["identifiers"]["doi"] == "10.1234/shared"
         assert record["sources"] == ["openalex", "crossref"]
-        gate = _web_runner(runtime)._capacity
-        assert gate is not None and gate.max_observed_in_use == 0
+        assert configured_capacity(_web_runner(runtime)).max_observed_in_use == 0
     finally:
         await runtime.aclose()
 
@@ -577,6 +637,22 @@ async def test_runtime_rejects_unknown_resolved_harness(tmp_path: Path) -> None:
             http_client_factory=CountingAsyncClient,
         )
     assert caught.value.code is ErrorCode.CONFIG_ERROR
+
+
+def _clock_runner(
+    config: AgentProviderConfig, capacity: CapacityGate, clock: ManualClock, *, limit: int
+) -> AntigravityRunner:
+    rate = RateGate(config.rate_policy, monotonic=clock.monotonic, sleep=clock.sleep)
+    launch = AgentLaunch(config.command, config.timeout_seconds, config.pass_env, rate)
+    pool = CredentialPool(
+        "agent",
+        config.name,
+        [CredentialMember(launch, capacity, rate)],
+        request_timeout_seconds=15,
+        monotonic=clock.monotonic,
+        sleep=clock.sleep,
+    )
+    return AntigravityRunner(pool, request_timeout_seconds=15, prompt_max_bytes=limit)
 
 
 async def test_antigravity_fetch_consumes_the_same_slot_as_both_search_interfaces(
@@ -615,15 +691,8 @@ async def test_antigravity_fetch_consumes_the_same_slot_as_both_search_interface
     assert isinstance(fetch, AgentInvocation)
     clock = ManualClock()
     assert config.max_concurrency == 1
-    capacity = CapacityGate(config.max_concurrency, agent_name=config.name)
-    runner = AntigravityRunner(
-        config,
-        capacity,
-        request_timeout_seconds=15,
-        prompt_max_bytes=4096,
-        monotonic=clock.monotonic,
-        sleep=clock.sleep,
-    )
+    capacity = CapacityGate(config.max_concurrency)
+    runner = _clock_runner(config, capacity, clock, limit=4096)
     provider = generated_fetch.AgentFetchProvider(runner, fetch)
     url = normalize_url("https://example.test/page")
     processes: list[asyncio.subprocess.Process] = []
@@ -672,6 +741,13 @@ async def test_antigravity_fetch_consumes_the_same_slot_as_both_search_interface
         assert await first == "web"
         await wait_for_start("papers")
         assert await provider.try_reserve_fetch() is None
+        # The Web release may have woken Fetch before Academic claimed the slot.
+        # A lost reservation race resumes waiting with the original budget.
+        if waiting.done():
+            await waiting
+            waiting = group.create_task(provider.wait_fetch_available(budget))
+            while not clock.sleepers:
+                await asyncio.sleep(0)
         (tmp_path / "papers.release").touch()
         assert await second == "papers"
         await clock.advance_to(6)
@@ -714,15 +790,7 @@ def _agent_fetch(
     ).providers[-1]
     config = declaration.agent
     assert config is not None
-    clock = clock or ManualClock()
-    runner = AntigravityRunner(
-        config,
-        capacity,
-        request_timeout_seconds=15,
-        prompt_max_bytes=limit,
-        monotonic=clock.monotonic,
-        sleep=clock.sleep,
-    )
+    runner = _clock_runner(config, capacity, clock or ManualClock(), limit=limit)
     return generated_fetch.AgentFetchProvider(runner, AgentInvocation(config.name))
 
 
@@ -758,7 +826,7 @@ async def test_invalid_input_never_waits_for_an_agent_slot(
         pytest.fail("invalid input reached capacity wait or process launch")
 
     monkeypatch.setattr(antigravity_cli, "_system_argument_limit", lambda: 63)
-    monkeypatch.setattr(runner, "wait_available", forbidden)
+    monkeypatch.setattr(runner._pool, "wait_available", forbidden)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden)
     budget = SelectionBudget(3)
     try:
@@ -815,7 +883,7 @@ async def test_agent_checks_reservation_before_invalid_input(tmp_path: Path) -> 
     other = _agent_fetch(tmp_path / "unused", gate)._runner
     ticket = await owner.try_reserve()
     assert ticket is not None
-    with pytest.raises(ValueError, match="another runner"):
+    with pytest.raises(ValueError, match="another pool"):
         await other.run_reserved("--invalid", [], ticket, SelectionBudget(1))
     assert gate.in_use == 1
     await ticket.release()
@@ -867,7 +935,7 @@ async def test_agent_rejects_all_fetch_overrides_and_foreign_reservations(tmp_pa
             assert caught.value.message == "Invalid provider options"
     ticket = await provider.try_reserve_fetch()
     assert ticket is not None
-    with pytest.raises(ValueError, match="another runner"):
+    with pytest.raises(ValueError, match="another pool"):
         await other.fetch_reserved(url, ticket, SelectionBudget(1))
     assert gate.in_use == 1
     options = PreparedOptions({"model": "other"}, private=True)

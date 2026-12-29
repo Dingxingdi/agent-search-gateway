@@ -33,7 +33,6 @@ from agent_search_gateway.fetch.workflow import FetchWorkflow
 from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.observability import SecretValue
-from agent_search_gateway.providers.agent.runner import AntigravityRunner
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.alphaxiv.get_paper_content import AlphaXivFetchAdapter
 from agent_search_gateway.providers.native.baiduqianfan.agentic_search import AgenticSearch
@@ -42,6 +41,7 @@ from agent_search_gateway.providers.native.epochal.fetch import EpochalFetch
 from agent_search_gateway.providers.native.epochal.search import EpochalSearch
 from agent_search_gateway.providers.native.pooled import PooledWebProvider
 from agent_search_gateway.runtime.bindings import BoundInstance
+from agent_search_gateway.runtime.resources import build_agent
 from agent_search_gateway.search.execution import SearchExecutor
 from agent_search_gateway.storage.result_writer import ResultWriter
 from agent_search_gateway.storage.url_store import URLStatus, URLStore
@@ -983,12 +983,7 @@ def generated_source(
     [provider] = declare({"providers": {source.name: settings}})
     [item] = provider.instances
     assert provider.agent is not None
-    runner = AntigravityRunner(
-        provider.agent,
-        CapacityGate(1),
-        request_timeout_seconds=1,
-        prompt_max_bytes=100_000,
-    )
+    runner = build_agent(provider.agent, RetryPolicy(1, 0, 0, 1), prompt_max_bytes=100_000)
     return BoundInstance(item, runner), source
 
 

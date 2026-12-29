@@ -87,18 +87,16 @@ async def test_runner_preserves_safe_failure_when_cleanup_raises(
 ) -> None:
     from typing import Any
 
-    from agent_search_gateway.config.declarations import AgentProviderConfig
+    from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
+    from agent_search_gateway.credentials.rate_limit import RateGate, ResolvedRatePolicy
     from agent_search_gateway.providers.agent import antigravity_cli as adapter
-    from agent_search_gateway.providers.agent.runner import AntigravityRunner
+    from agent_search_gateway.providers.agent.runner import AgentLaunch, AntigravityRunner
 
     command = write_fake_cli(tmp_path, "sys.exit(9)")
     gate = CapacityGate(1)
-    runner = AntigravityRunner(
-        AgentProviderConfig("alias", "antigravity", str(command), 1, 2, ()),
-        gate,
-        request_timeout_seconds=1,
-        prompt_max_bytes=1024,
-    )
+    launch = AgentLaunch(str(command), 2, (), RateGate(ResolvedRatePolicy()))
+    pool = CredentialPool("agent", "alias", [CredentialMember(launch, gate, launch.rate)])
+    runner = AntigravityRunner(pool, request_timeout_seconds=1, prompt_max_bytes=1024)
     cleanup = adapter._cleanup_process
     cleaned = False
 

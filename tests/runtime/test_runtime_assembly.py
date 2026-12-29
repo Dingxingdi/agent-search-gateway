@@ -2000,8 +2000,7 @@ async def test_runtime_search_reuses_members_across_entries_and_fetch(tmp_path: 
         ]
         runner = views.search_view[InstanceKey("antigravity", "web")].target
         assert isinstance(runner, AntigravityRunner)
-        gate = runner._capacity
-        assert gate is not None and gate.max_observed_in_use == 1
+        assert configured_capacity(runner).max_observed_in_use == 1
         with pytest.raises(InputFailure) as caught:
             await search.search(
                 SearchRequest(question="q", providers={"primary": (SearchEntry("web"),)}),

@@ -18,6 +18,7 @@ from tests.providers.agent.test_antigravity_lifecycle import (
     hanging_cli,
     track_processes,
 )
+from tests.runtime.conftest import configured_capacity
 from tests.runtime.test_agent_runtime_assembly import _web_runner, agent_config
 from tests.support.agent_cli import force_cleanup, wait_for_json
 from tests.support.instance_config import runtime_environment as _environment
@@ -87,9 +88,7 @@ async def test_agent_shutdown_awaits_process_group_cleanup_before_stopping(
                 with pytest.raises(ProtocolFailure, match="ended before newline"):
                     await active
                 await daemon_task
-            gate = _web_runner(runtime)._capacity
-            assert gate is not None
-            assert_clean(state, gate)
+            assert_clean(state, configured_capacity(_web_runner(runtime)))
             assert_pipes_drained(processes)
             assert close_calls == 1
             assert not paths.socket_file.exists()

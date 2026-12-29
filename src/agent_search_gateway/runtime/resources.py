@@ -24,7 +24,7 @@ from ..credentials.rate_limit import RateGate, make_rate_gate
 from ..credentials.retry import RetryPolicy
 from ..errors import ConfigFailure, ErrorCode
 from ..observability import log_event
-from ..providers.agent.runner import AntigravityRunner
+from ..providers.agent.runner import AgentLaunch, AntigravityRunner
 from ..providers.http import HttpExecutor
 from ..providers.llm.anthropic_messages import AnthropicMessagesClient
 from ..providers.llm.common import ProtocolLLMClient
@@ -128,15 +128,27 @@ class RuntimeResources:
 
 def build_agent(
     agent: AgentProviderConfig,
-    capacity: CapacityGate | None,
     retry: RetryPolicy,
     prompt_max_bytes: int,
 ) -> AntigravityRunner:
     if agent.harness != "antigravity":
         raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Unsupported Agent harness")
+    launch = AgentLaunch(
+        command=os.path.abspath(agent.command) if "/" in agent.command else agent.command,
+        timeout_seconds=agent.timeout_seconds,
+        pass_env=agent.pass_env,
+        rate=make_rate_gate(agent.rate_policy),
+    )
+    capacity = make_capacity_gate(agent.max_concurrency, logger=logging.getLogger(__package__))
+    pool = CredentialPool(
+        "agent",
+        agent.name,
+        [CredentialMember(adapter=launch, capacity=capacity, rate=launch.rate)],
+        request_timeout_seconds=retry.request_timeout_seconds,
+        error_code=ErrorCode.ALL_PROVIDERS_FAILED,
+    )
     return AntigravityRunner(
-        agent,
-        capacity,
+        pool,
         request_timeout_seconds=retry.request_timeout_seconds,
         prompt_max_bytes=prompt_max_bytes,
     )
@@ -319,7 +331,7 @@ def _create_adapter(
 
 @dataclass(frozen=True, slots=True)
 class ProviderResources:
-    """Allocate one pool or process runner for all enabled instances of a provider."""
+    """Share one credential pool across all enabled instances of a provider."""
 
     target: CredentialPool[NativeAdapters] | Mapping[LLMPair, PooledLLMClient] | AntigravityRunner
     transport_kinds: tuple[str, ...] = ()
@@ -333,16 +345,7 @@ class ProviderResources:
         if provider.kind == "agent":
             agent = provider.agent
             assert agent is not None
-            capacity = (
-                CapacityGate(
-                    agent.max_concurrency,
-                    agent_name=agent.name,
-                    logger=logging.getLogger(__package__),
-                )
-                if agent.max_concurrency is not None
-                else None
-            )
-            return cls(build_agent(agent, capacity, builder.retry, limits.agent_prompt_bytes))
+            return cls(build_agent(agent, builder.retry, limits.agent_prompt_bytes))
 
         bindings: dict[AdapterKey, EndpointBinding] = {}
         for item in provider.instances:

@@ -31,6 +31,7 @@ from agent_search_gateway.search.plan import AgentCall, prepare_plan
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_gateway_workflows import _running_daemon
+from tests.runtime.conftest import configured_capacity
 from tests.support.acceptance import build_acceptance_runtime
 from tests.support.agent_cli import write_fake_cli
 from tests.support.agent_search import VALID_BLOCK, agent_orchestrator, web_markdown
@@ -489,8 +490,8 @@ async def test_named_agent_never_truncates_a_required_fetch_url(
         assert "PRIVATE" not in repr(caught.value) + repr(vars(caught.value))
         assert not evidence.exists()
         assert isinstance(bound.target, AntigravityRunner)
-        gate = bound.target._capacity
-        assert gate is not None and gate.max_observed_in_use == 1 and gate.in_use == 0
+        gate = configured_capacity(bound.target)
+        assert gate.max_observed_in_use == 1 and gate.in_use == 0
 
 
 async def test_agent_cli_receives_response_after_old_socket_deadline(
@@ -634,8 +635,7 @@ async def test_agent_cli_socket_to_fake_cli_and_followup_fetch(
             assert_fetch_calls(http_calls[before:], pdf_url, "Readable body extracted from the PDF")
         runner = runtime.bindings.search_view[InstanceKey("antigravity", "web")].target
         assert isinstance(runner, AntigravityRunner)
-        gate = runner._capacity
-        assert gate is not None and gate.in_use == 0
+        assert configured_capacity(runner).in_use == 0
     assert not paths.socket_file.exists()
 
 
@@ -750,8 +750,7 @@ async def test_cancel_large_agent_search_workflow_reaps_process_and_releases_quo
             await asyncio.wait_for(task, 2)
         runner = runtime.bindings.search_view[InstanceKey("antigravity", "web")].target
         assert isinstance(runner, AntigravityRunner)
-        gate = runner._capacity
-        assert gate is not None
+        gate = configured_capacity(runner)
         assert_clean(state, gate)
         assert not list(paths.results_dir.glob("*.jsonl"))
 

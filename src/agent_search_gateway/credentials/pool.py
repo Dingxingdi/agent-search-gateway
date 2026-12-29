@@ -44,11 +44,14 @@ class CredentialReservation(Generic[A]):
     _owner: InvocationIdentity | None = field(default_factory=current_invocation, init=False)
     _cleanup: asyncio.Task[None] | None = field(default=None, init=False)
 
+    def _require_available(self) -> None:
+        if self._state != "reserved":
+            raise RuntimeError("credential reservation is no longer available")
+
     @asynccontextmanager
     async def consume(self) -> AsyncIterator[CredentialMember[A]]:
         """Transfer the reservation to one operation until it leaves this context."""
-        if self._state != "reserved":
-            raise RuntimeError("credential reservation is no longer available")
+        self._require_available()
         self._state = "active"
         try:
             with credential_context(self._pool._identity(self.index)):
@@ -228,6 +231,7 @@ class CredentialPool(Generic[A]):
                 owner.interface,
             ):
                 raise ValueError("reservation belongs to another instance")
+        first._require_available()
         return first
 
     async def invoke(

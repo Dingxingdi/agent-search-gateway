@@ -488,7 +488,6 @@ class Scenario:
         assert self.retrievals == ([PAPER] if fetched and not self.with_body else [])
         assert self.events.counts["quota_acquired"] == expected
         assert self.events.counts["quota_released"] == expected
-        del expected["antigravity"]
         assert self.events.counts["rate_gate_acquired"] == expected
 
     def check_result(self, result: str, expected: bytes, *, mcp: bool = False) -> None:

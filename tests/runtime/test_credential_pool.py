@@ -112,6 +112,8 @@ async def test_shared_member_does_not_transfer_reservation_ownership() -> None:
     assert capacity.in_use == 1
     assert await owner.invoke(echo, first=first) == "A"
     with pytest.raises(RuntimeError, match="no longer available"):
+        owner.require_reservation(first)
+    with pytest.raises(RuntimeError, match="no longer available"):
         await owner.invoke(echo, first=first)
     await first.release()
     assert capacity.in_use == 0
