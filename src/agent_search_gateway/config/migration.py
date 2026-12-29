@@ -211,7 +211,8 @@ def check_native_migration(
         validation.explain(label, key, reason)
     if definition.name == "nimble":
         for path, member in _table_rows(table, label, "credentials"):
-            if http_hostname(member.get("api_url")) == "sdk.nimbleway.com":
+            host = http_hostname(member.get("api_url"))
+            if host is not None and host.removesuffix(".") == "sdk.nimbleway.com":
                 validation.explain(
                     path,
                     "api_url",

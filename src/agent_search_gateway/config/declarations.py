@@ -536,7 +536,7 @@ def _validate_activation(
                     if key not in defaults:
                         path = f"{row.path}.extra_body.{key}"
                         validation.add(ConfigIssue(path, "required", f"{path} is required"))
-            if instance.interface == "resolve":
+            if instance.interface == "resolve" and validation.issue_count == before:
                 if resolver is None:
                     resolver = row.path
                 else:

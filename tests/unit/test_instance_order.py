@@ -1,6 +1,7 @@
 import json
 import tomllib
 from contextlib import aclosing
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -10,7 +11,8 @@ from agent_search_gateway.config.diagnostics import Validation
 from agent_search_gateway.config.loader import load_toml
 from agent_search_gateway.config.references import resolve_fetch_order
 from agent_search_gateway.config.resolve import ResolvedConfig, collect_config, resolve_config
-from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.instances import EndpointDefinition, InstanceKey
+from agent_search_gateway.contracts.options import OperationPolicy
 from agent_search_gateway.contracts.requests import parse_search_request
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.providers.native.registry import builtin_definitions
@@ -40,6 +42,30 @@ def _planned_search(call: SearchCall) -> list[object]:
     else:
         options = call.binding.options.values if call.binding.options else {}
     return [call.position, call.key.provider, call.key.instance, options]
+
+
+def test_rejected_resolver_does_not_claim_the_only_active_slot() -> None:
+    provider = builtin_definitions()["unpaywall"]
+    binding = provider.endpoints["doi"].bindings["resolve"]
+    policy = OperationPolicy(required_defaults=("source",))
+    endpoint = EndpointDefinition.single("resolve", replace(binding, policy=policy))
+    catalog = {"unpaywall": replace(provider, endpoints={"doi": endpoint})}
+    row = {"interface": "resolve", "endpoint": "doi"}
+    rows = [
+        {**row, "name": "incomplete"},
+        {**row, "name": "primary", "extra_body": {"source": "a"}},
+        {**row, "name": "duplicate", "extra_body": {"source": "b"}},
+    ]
+    data = {"providers": {"unpaywall": {"instances": rows}}}
+    validation = Validation("collect")
+    facts = validate_declarations(data, catalog, validation)
+
+    missing, conflict = validation.issues
+    assert missing.path == "providers.unpaywall.instances[0].extra_body.source"
+    assert conflict.rule == "resolver" and conflict.path == "providers.unpaywall.instances[2]"
+    assert conflict.related == "providers.unpaywall.instances[1]"
+    (valid,) = facts.providers[0].instances
+    assert valid is facts.rows[1].instance and valid.key.instance == "primary"
 
 
 def test_declaration_index_keeps_invalid_identities_and_original_order() -> None:

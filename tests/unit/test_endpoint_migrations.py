@@ -24,11 +24,12 @@ from tests.support.instance_config import (
 )
 
 
-def test_nimble_legacy_host_is_matched_as_a_hostname() -> None:
+@pytest.mark.parametrize("host", ["SDK.NIMBLEWAY.COM", "SDK.NIMBLEWAY.COM."])
+def test_nimble_legacy_host_is_matched_as_a_hostname(host: str) -> None:
     catalog = builtin_definitions()
     env = runtime_environment()
     row = {"name": "search", "interface": "web", "endpoint": "search", "enabled": False}
-    legacy = {"api_url": "https://SDK.NIMBLEWAY.COM:443/p"}
+    legacy = {"api_url": f"https://{host}:443/p"}
     data = runtime_config(
         {
             "nimble": {
