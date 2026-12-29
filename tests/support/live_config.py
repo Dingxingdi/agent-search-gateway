@@ -210,6 +210,8 @@ def build_live_config(
     credential: Mapping[str, object] | None = None,
     use_proxy: bool | None = None,
     anonymous: bool = False,
+    expected_base: str | None = None,
+    expected_endpoint: str | None = None,
 ) -> ResolvedConfig:
     """Use one template member and only the requested instance, even if opt-in.
 
@@ -219,6 +221,10 @@ def build_live_config(
     """
     template = _example(TEMPLATE)
     provider, row = selected_template(key)
+    if expected_endpoint is not None and row.get("endpoint") != expected_endpoint:
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Unexpected live template endpoint")
+    if expected_base is not None and provider["credentials"][0].get("api_url") != expected_base:
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "Unexpected live template base")
     for field in omit_extra_body_keys:
         row.get("extra_body", {}).pop(field, None)
     if extra_body:
@@ -247,6 +253,22 @@ def build_live_config(
         },
         selected,
     )
+
+
+def probe_headers_match(request: httpx.Request, *, auth: tuple[str, str] | None = None) -> bool:
+    """Permit only HTTPX's ordinary headers and the selected authentication field."""
+    headers = request.headers
+    if headers.get_list("host") != [request.url.netloc.decode("ascii")]:
+        return False
+    allowed = {"host", "accept", "accept-encoding", "connection", "user-agent"}
+    if auth is not None:
+        field, value = auth
+        if headers.get_list(field) != [value]:
+            return False
+        if headers.get_list("content-type") != ["application/json"]:
+            return False
+        allowed.update({field, "content-type", "content-length"})
+    return set(headers) <= allowed
 
 
 def direct_client(

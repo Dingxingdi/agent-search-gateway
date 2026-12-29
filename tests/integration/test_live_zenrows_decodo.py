@@ -42,7 +42,7 @@ from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url
 from tests.integration.test_live_langsearch import _admitted, _cancel_on_shutdown, _search_argv
-from tests.support.live_config import build_live_config, key_env, required_env
+from tests.support.live_config import build_live_config, key_env, probe_headers_match, required_env
 
 _BASE = {"zenrows": "https://api.zenrows.com", "decodo": "https://data.decodo.com"}
 _KEYS = {provider: key_env(provider) for provider in _BASE}
@@ -134,6 +134,7 @@ class _Probe:
         )
         self.attempts: list[_Attempt] = []
         self.search_pairs: dict[str, str] = {}
+        self.title_url_count = 0
         self.markdown_digest: str | None = None
         self.uncached_before: bool | None = None
         self.links: dict[str, int] = {}
@@ -141,6 +142,7 @@ class _Probe:
     async def request(self, request: httpx.Request, key: str) -> None:
         """Reject unintended dispatch before transport sends it; retain no request data."""
         self.search_pairs.clear()
+        self.title_url_count = 0
         self.markdown_digest = None
         self.links.clear()
         attempt = _Attempt()
@@ -166,7 +168,7 @@ class _Probe:
                     endpoint_ok
                     and request.method == "GET"
                     and not request.content
-                    and not request.headers.get_list("authorization")
+                    and probe_headers_match(request)
                     and len(pairs) == len(set(names))
                     and set(names) == {*expected, "url"}
                 )
@@ -226,6 +228,7 @@ class _Probe:
     async def response(self, response: httpx.Response) -> None:
         """Inspect independently of the adapters; never retain raw response fields."""
         self.search_pairs.clear()
+        self.title_url_count = 0
         self.markdown_digest = None
         self.links.clear()
         if not self.attempts:
@@ -269,7 +272,7 @@ class _Probe:
             return
         if self.stage == "search":
             try:
-                payload = response.json()
+                payload = response.json(object_pairs_hook=_unique_object)
             except ValueError:
                 attempt.outcome = "search_decode"
                 return
@@ -376,9 +379,13 @@ class _Probe:
             except InputFailure:
                 # Ordinary invalid URLs with usable metadata fail provider staging.
                 self.search_pairs.clear()
+                self.title_url_count = 0
                 attempt.outcome = "invalid_search_url"
                 return
-            self.search_pairs.setdefault(_digest(normalized), _pair_digest(normalized, abstract))
+            digest = _digest(normalized)
+            if digest not in self.search_pairs:
+                self.search_pairs[digest] = _pair_digest(normalized, abstract)
+                self.title_url_count += int(bool((title or "").strip()))
         attempt.admissible = len(self.search_pairs)
         attempt.outcome = (
             "success" if self.search_pairs else "empty_results" if not rows else "unusable_results"
@@ -489,6 +496,8 @@ def _verified_output(
             return "admission_mismatch", 0
         if count == 0 or pairs != list(probe.search_pairs.items()):
             return "admission_mismatch", 0
+        if probe.provider == "zenrows" and not probe.title_url_count:
+            return "missing_title", 0
         return "verified", count
     record = runtime.store.get(normalize_url(_TARGET))
     if record is None or record.status is not URLStatus.READY:
@@ -515,6 +524,8 @@ def _resolved(provider: str, stage: str, key: str) -> ResolvedConfig:
         InstanceKey(provider, instance),
         {_KEYS[provider]: key},
         attempts=1,
+        expected_base=_BASE[provider],
+        expected_endpoint="fetch" if provider == "zenrows" else instance,
         timeout=_REQUEST_TIMEOUT[provider],
         extra_body={"mode": "auto"} if adaptive else None,
     )
@@ -656,6 +667,7 @@ async def _run_case(
             "stage": stage,
             "category": category,
             "commands": commands,
+            "attempt_count": sum(a.contract for a in probe.attempts),
             "accepted": accepted,
             "links": probe.links,
             "cli_success": cli_ok,
@@ -674,10 +686,11 @@ async def _run_case(
         }
         if provider == "decodo":
             evidence["date"] = datetime.now(UTC).date().isoformat()
-            evidence["attempt_count"] = sum(a.contract for a in probe.attempts)
             evidence["attempts"] = [a.decodo_evidence() for a in probe.attempts]
         else:
             evidence["endpoint"] = urlsplit(probe.endpoint).path
+            evidence["method"] = "GET"
+            evidence["title_url_count"] = probe.title_url_count
             evidence["attempts"] = [asdict(a) for a in probe.attempts]
         return evidence
 
@@ -698,9 +711,8 @@ async def _run_case(
         close_failed = True
 
     with ExitStack() as patches:
-        if provider == "decodo":
-            # HTTPX logs the full endpoint even on a successful response.
-            patches.enter_context(patch.object(logging.getLogger("httpx"), "disabled", True))
+        # HTTPX logs the entire URL, including query credentials, even on success.
+        patches.enter_context(patch.object(logging.getLogger("httpx"), "disabled", True))
 
         def factory(**kwargs: Any) -> httpx.AsyncClient:
             if transport is not None:

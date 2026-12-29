@@ -14,9 +14,12 @@ from agent_search_gateway.config.loader import load_toml, resolve_retry_policy
 from agent_search_gateway.contracts.execution import KeywordSearchProvider
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.errors import ConfigFailure, ProtocolFailure
+from tests.integration import _live_nimble_context_valyu as probes
 from tests.integration import test_live_brightdata as brightdata
+from tests.integration import test_live_context_dev as context_dev
 from tests.integration import test_live_dblp as dblp
 from tests.integration import test_live_mixed_instance_protocols as mixed
+from tests.integration import test_live_nimble as nimble
 from tests.integration import test_live_rate_limits_and_inputs as academic
 from tests.integration import test_live_tavily_and_openai as tavily
 from tests.integration import test_live_zenrows_decodo as zenrows
@@ -497,13 +500,46 @@ def test_anonymous_dblp_probe_removes_only_the_template_app() -> None:
             assert windows == [(20, 10), (120, 60)]
 
 
+@pytest.mark.parametrize(
+    ("case", "instance", "endpoint", "base"),
+    [
+        (nimble.SEARCH, "search", "search", "https://api.nimbleway.com"),
+        (nimble.FETCH, "extract", "extract", "https://api.nimbleway.com"),
+        (context_dev.SEARCH, "web_search", "search", "https://api.context.dev"),
+        (context_dev.FETCH, "web_scrape", "web_scrape", "https://api.context.dev"),
+    ],
+)
+def test_probe_selects_original_instance_and_checks_template_before_override(
+    case: probes.Case,
+    instance: str,
+    endpoint: str,
+    base: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ref = live.key_env(case.provider)
+    config = probes._resolved(case, None, ref, "fixture")
+    native, _ = config.providers
+    (row,) = native.instances
+    assert row.key == InstanceKey(case.provider, instance) and row.endpoint == endpoint
+    assert native.http_credentials[0].options["api_url"] == base
+    assert config.retry.max_attempts == 2 and config.retry.request_timeout_seconds == 15
+
+    provider = live.provider_template(case.provider)
+    provider["credentials"][0]["api_url"] = "https://wrong.test"
+    monkeypatch.setattr(live, "provider_template", lambda name: provider)
+    with pytest.raises(ConfigFailure, match="template base"):
+        probes._resolved(case, "https://mock.test", ref, "fixture")
+
+
 def test_one_probe_cannot_modify_the_next() -> None:
     before = live.provider_template("zenrows")
     config = zenrows._resolved("zenrows", "search", "fixture")
     assert config.retry.max_attempts == 1
+    assert config.providers[0].instances[0].endpoint == "fetch"
     assert config.providers[0].instances[0].defaults == {"mode": "auto"}
     fetch = zenrows._resolved("zenrows", "fetch", "fixture")
     assert [row.interface for row in fetch.providers[0].instances] == ["fetch"]
+    assert fetch.providers[0].instances[0].endpoint == "fetch"
     assert fetch.providers[0].instances[0].defaults == {}
     env = stub_environment(before)
     basic = live.build_live_config(InstanceKey("zenrows", "web"), env)

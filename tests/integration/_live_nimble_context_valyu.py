@@ -35,7 +35,8 @@ from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url
 from tests.acceptance.test_nimble_context_valyu import _FETCH, _SEARCH
 from tests.integration.test_live_langsearch import _admitted, _cancel_on_shutdown, _search_argv
-from tests.support.live_config import build_live_config, key_env
+from tests.support.live_config import build_live_config, key_env, probe_headers_match
+from tests.support.search_input_cases import unique_fields
 
 opt_in = pytest.mark.skipif(
     os.environ.get("WEB_SEARCH_RUN_INTEGRATION") != "1", reason="live provider tests are opt-in"
@@ -92,9 +93,12 @@ def _instance(provider: str, operation: str, family: str) -> str:
 
 
 def _resolved(case: Case, base: str | None, ref: str, key: str) -> ResolvedConfig:
+    instance = _instance(case.provider, case.operation, case.family)
     return build_live_config(
-        InstanceKey(case.provider, _instance(case.provider, case.operation, case.family)),
+        InstanceKey(case.provider, instance),
         {ref: key},
+        expected_base=_BASE[case.provider],
+        expected_endpoint="search" if case.operation == "search" else instance,
         attempts=2,
         timeout=15,
         credential={"api_url": base} if base else None,
@@ -119,6 +123,7 @@ class Evidence:
     category: str = "workflow"
     attempts: list[Attempt] = field(default_factory=list)
     commands: int = 0
+    legacy_attempt_count: int = 0
     accepted: int = 0
     empty_bodies: bool = False
     title_url_count: int = 0
@@ -159,25 +164,27 @@ class Probe:
         endpoint, body = _contract(self.case, self.query)
         try:
             # JSON tokens distinguish true and 1 (Python dictionary equality does not).
-            credential_ok = (
-                request.headers.get("x-api-key") == self.key
+            auth = (
+                ("x-api-key", self.key)
                 if e.provider == "valyu"
-                else request.headers.get("authorization") == f"Bearer {self.key}"
+                else ("authorization", f"Bearer {self.key}")
             )
+            actual = json.loads(request.content.decode(), object_pairs_hook=unique_fields)
             valid = (
-                credential_ok
+                probe_headers_match(request, auth=auth)
                 and request.method == "POST"
                 and str(request.url) == self.base + endpoint
-                and json.dumps(json.loads(request.content), sort_keys=True)
-                == json.dumps(body, sort_keys=True)
+                and json.dumps(actual, sort_keys=True) == json.dumps(body, sort_keys=True)
             )
-        except (ValueError, TypeError):
+        except (AssertionError, ValueError, TypeError):
             valid = False
         if not valid or self.unexpected:
             self.unexpected = True
             raise ValueError("unexpected provider request")
         self.items = []
         self.extracted = ""
+        if request.url.host == "sdk.nimbleway.com" or request.url.path == "/v1/web/search":
+            e.legacy_attempt_count += 1
         e.attempts.append(Attempt())
 
     async def response(self, response: httpx.Response) -> None:
@@ -195,7 +202,7 @@ class Probe:
         attempt.outcome = "schema"
         try:
             await response.aread()
-            obj = response.json()
+            obj = response.json(object_pairs_hook=unique_fields)
             if not isinstance(obj, dict):
                 return
             if self.report.provider == "valyu" and obj.get("success") is not True:
@@ -211,8 +218,7 @@ class Probe:
                 attempt.outcome, self.extracted = self.case.extract(obj)
                 attempt.received = int(bool(self.extracted))
             elif isinstance(obj.get("results"), list):
-                if self.report.provider in {"context_dev", "valyu"}:
-                    self.items = obj["results"]
+                self.items = obj["results"]
                 attempt.received = len(obj["results"])
                 attempt.outcome = "success"
         except httpx.TransportError:
@@ -314,9 +320,10 @@ async def _exercise_papers(probe: Probe, paths: RuntimePaths) -> None:
     e.category = "empty_results"
 
 
-def _context_matches(items: list[Any], runtime: Runtime) -> int:
-    """Cross-check admitted URLs and summaries independently of the search adapter."""
-    matched = set()
+def _web_matches(items: list[Any], path: Path) -> tuple[bool, int]:
+    """Compare the actual CLI rows with the first usable hit for each upstream URL."""
+    expected: dict[str, str] = {}
+    titled = 0
     for item in items:
         if not isinstance(item, dict) or not isinstance(item.get("url"), str):
             continue
@@ -324,14 +331,16 @@ def _context_matches(items: list[Any], runtime: Runtime) -> int:
         if any(value is not None and not isinstance(value, str) for value in (title, description)):
             continue
         try:
-            url = normalize_url(unwrap_search_result_url(item["url"]))
+            url = str(normalize_url(unwrap_search_result_url(item["url"])))
         except (InvalidSearchResultRedirect, InputFailure):
             continue
-        record = runtime.store.get(url)
-        expected = (description or "").strip() or (title or "").strip()
-        if record is not None and expected and record.abstract == expected:
-            matched.add(url)
-    return len(matched)
+        abstract = (description or "").strip() or (title or "").strip()
+        if abstract and url not in expected:
+            expected[url] = abstract
+            titled += int(bool((title or "").strip()))
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    actual = [(row["url"], row["abstract"]) for row in rows]
+    return actual == list(expected.items()), titled
 
 
 async def _exercise(probe: Probe, runtime: Runtime, paths: RuntimePaths) -> None:
@@ -372,9 +381,15 @@ async def _exercise(probe: Probe, runtime: Runtime, paths: RuntimePaths) -> None
                 e.category = "count_mismatch"
                 return
             e.empty_bodies = True
-            if e.provider == "context_dev" and _context_matches(probe.items, runtime) != e.accepted:
-                e.category = "metadata_mismatch"
-                return
+            if e.provider in {"context_dev", "nimble"}:
+                matched, titled = _web_matches(probe.items, Path(stdout.strip()))
+                if not matched:
+                    e.category = "metadata_mismatch"
+                    return
+                e.title_url_count = titled
+                if not titled:
+                    e.category = "missing_title"
+                    return
             if e.provider == "valyu":
                 titled_urls = set()
                 for item in probe.items:
@@ -480,7 +495,7 @@ async def _run(
     )
     report = {**asdict(e), "attempt_count": len(e.attempts)}
     print(json.dumps(report, sort_keys=True))
-    if e.category != "verified" or not e.cleanup:
+    if e.category != "verified" or not e.cleanup or e.legacy_attempt_count:
         pytest.fail(f"{label} {e.category} cleanup={e.cleanup}", pytrace=False)
 
 

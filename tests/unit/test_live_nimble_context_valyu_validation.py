@@ -191,12 +191,15 @@ async def test_verified_contract_through_private_cli(
     assert _MARKER not in output and "private body" not in output and "private_marker" not in output
     e = json.loads(output)
     assert (e["label"], e["category"], e["accepted"]) == (label, "verified", 1)
+    if label in {"L1", "L3"}:
+        assert e["title_url_count"] == 1
     if label == "L3":
         assert e["endpoint"] == "/v1/search"
         assert e["attempts"][0]["received"] == 2
         [output_path] = paths.results_dir.glob("search-*.jsonl")
         assert json.loads(output_path.read_text())["abstract"] == "Search snippet"
     assert len(e["attempts"]) == e["commands"] == len(calls)
+    assert e["legacy_attempt_count"] == 0
     assert all(c.is_closed for c in clients) and e["cleanup"] and not paths.socket_file.exists()
     if fetch:
         assert e["matched_markdown"]
@@ -218,6 +221,9 @@ async def test_verified_contract_through_private_cli(
     [
         ("L1", 401, {}, "authentication"),
         ("L2", 200, {"status": "failed"}, "business_failure"),
+        ("L2", 200, _markdown("nimble", _TARGET + "/other", "body"), "identity"),
+        ("L4", 200, {"url": _TARGET, "markdown": {"success": False}}, "business_failure"),
+        ("L4", 200, {"url": _TARGET, "markdown": {"success": True, "data": 1}}, "schema"),
         ("L3", 200, {"error_code": "X", "results": []}, "business_failure"),
         ("L3", 200, {"results": {}}, "schema"),
         ("L3", 200, {"results": [{"url": _TARGET, "description": []}]}, "unusable_results"),
@@ -306,6 +312,15 @@ async def test_missing_reference_never_constructs_client(label: str, tmp_path: P
         ("L5", "remove_credential"),
         ("L1", "extract"),
         ("L1", "legacy_host"),
+        ("L2", "legacy_host"),
+        ("L3", "legacy_route"),
+        ("L4", "search"),
+        ("L1", "wrong_host_header"),
+        ("L2", "extra_credential"),
+        ("L3", "misplaced_credential"),
+        ("L3", "wrong_media_type"),
+        ("L1", "integer_flag"),
+        ("L4", "integer_format"),
         ("L1", "include_answer"),
         ("L3", "highlights"),
         ("L5", "numeric_bool"),
@@ -317,6 +332,8 @@ async def test_missing_reference_never_constructs_client(label: str, tmp_path: P
 async def test_exact_guard_stops_unapproved_requests_before_transport(
     label: str, mutation: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    forwarded = 0
+
     class Modified(httpx.AsyncClient):
         def build_request(self, method: str, url: httpx.URL | str, **kwargs: Any) -> httpx.Request:
             body = kwargs["json"]
@@ -327,7 +344,23 @@ async def test_exact_guard_stops_unapproved_requests_before_transport(
             elif mutation == "extract":
                 url = "https://api.nimbleway.com/v2/extract"
             elif mutation == "legacy_host":
-                url = "https://sdk.nimbleway.com/v2/search"
+                url = httpx.URL(url).copy_with(host="sdk.nimbleway.com")
+            elif mutation == "legacy_route":
+                url = "https://api.context.dev/v1/web/search"
+            elif mutation == "search":
+                url = "https://api.context.dev/v1/search"
+            elif mutation == "wrong_host_header":
+                kwargs["headers"]["Host"] = "sdk.nimbleway.com"
+            elif mutation == "extra_credential":
+                kwargs["headers"]["x-api-key"] = _MARKER
+            elif mutation == "misplaced_credential":
+                kwargs["headers"] = {"x-api-key": _MARKER}
+            elif mutation == "wrong_media_type":
+                kwargs["headers"]["Content-Type"] = "text/plain"
+            elif mutation == "integer_flag":
+                body["full_content"] = 0
+            elif mutation == "integer_format":
+                body["formats"]["markdown"] = 1
             elif mutation == "host":
                 url = "https://other.example.test/v1/web/scrape?private_marker=1"
             elif mutation == "extra_url":
@@ -341,7 +374,9 @@ async def test_exact_guard_stops_unapproved_requests_before_transport(
             return super().build_request(method, url, **kwargs)
 
     def forbidden(request: httpx.Request) -> httpx.Response:
-        pytest.fail("guard forwarded an unapproved request")
+        nonlocal forwarded
+        forwarded += 1
+        return httpx.Response(401)
 
     def factory(**kwargs: Any) -> httpx.AsyncClient:
         return Modified(transport=httpx.MockTransport(forbidden), **kwargs)
@@ -351,7 +386,83 @@ async def test_exact_guard_stops_unapproved_requests_before_transport(
     captured = capsys.readouterr().out
     assert "private_marker" not in captured and _MARKER not in captured
     report = json.loads(captured)
+    assert forwarded == 0
     assert not report["attempts"] and report["commands"] == 1 and report["cleanup"]
+
+
+async def test_observer_rejects_duplicate_search_fields_before_transport(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = 0
+
+    class DuplicateQuery(httpx.AsyncClient):
+        def build_request(self, method: str, url: httpx.URL | str, **kwargs: Any) -> httpx.Request:
+            body = json.dumps(kwargs.pop("json"))
+            kwargs["headers"]["Content-Type"] = "application/json"
+            kwargs["content"] = '{"query":"unapproved",' + body[1:]
+            return super().build_request(method, url, **kwargs)
+
+    def observe(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(401)
+
+    def factory(**kwargs: Any) -> httpx.AsyncClient:
+        return DuplicateQuery(transport=httpx.MockTransport(observe), **kwargs)
+
+    with pytest.raises(pytest.fail.Exception):
+        await _run(context_dev.SEARCH, _env("L3"), _paths(tmp_path), factory)
+    report = json.loads(capsys.readouterr().out)
+    assert calls == report["attempt_count"] == 0
+    assert report["category"] == "unexpected_request" and report["cleanup"]
+
+
+@pytest.mark.parametrize(
+    ("label", "official", "legacy"),
+    [
+        ("L1", "https://api.nimbleway.com/v2/search", "https://sdk.nimbleway.com/v2/search"),
+        ("L3", "https://api.context.dev/v1/search", "https://api.context.dev/v1/web/search"),
+    ],
+)
+@pytest.mark.parametrize("mutate_retry", [False, True])
+async def test_retry_never_reaches_legacy_address(
+    label: str,
+    official: str,
+    legacy: str,
+    mutate_retry: bool,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sent: list[str] = []
+
+    class RetryClient(httpx.AsyncClient):
+        def build_request(self, method: str, url: httpx.URL | str, **kwargs: Any) -> httpx.Request:
+            if sent and mutate_retry:
+                url = legacy
+            return super().build_request(method, url, **kwargs)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(str(request.url))
+        if len(sent) == 1:
+            raise httpx.ConnectError(_MARKER)
+        return httpx.Response(200, json={"results": [_HIT]})
+
+    def factory(**kwargs: Any) -> httpx.AsyncClient:
+        return RetryClient(**kwargs, transport=httpx.MockTransport(respond))
+
+    run = _run(_CASES[label], _env(label), _paths(tmp_path), factory)
+    if mutate_retry:
+        with pytest.raises(pytest.fail.Exception, match="unexpected_request"):
+            await run
+    else:
+        await run
+    output = capsys.readouterr().out
+    report = json.loads(output)
+    assert sent == [official] * (1 if mutate_retry else 2)
+    assert _MARKER not in output and report["cleanup"] and report["commands"] == 1
+    assert report["attempt_count"] == len(sent) and report["legacy_attempt_count"] == 0
+    assert report["attempts"][0]["outcome"] == "network"
+    assert report["accepted"] == int(not mutate_retry)
 
 
 @pytest.mark.parametrize("label", ["L1", "L7"])
@@ -565,8 +676,12 @@ async def test_paper_empty_primary_selects_at_most_one_alternate(
     assert report["accepted"] == int(category == "verified")
 
 
-async def test_context_dev_probe_checks_admitted_description_against_the_response(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("label", ["L1", "L3"])
+@pytest.mark.parametrize(
+    "changed", [{"description": "Different snippet"}, {"url": "https://wrong.test/"}]
+)
+async def test_search_probe_checks_admitted_metadata_against_the_response(
+    label: str, changed: dict[str, str], tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from tests.integration._live_nimble_context_valyu import Probe
 
@@ -576,8 +691,7 @@ async def test_context_dev_probe_checks_admitted_description_against_the_respons
     observe = Probe.response
 
     async def mismatched(probe: Probe, response: httpx.Response) -> None:
-        # Give the observer a different description from the one seen by the adapter.
-        payload = {"results": [{**_HIT, "description": "Different snippet"}]}
+        payload = {"results": [{**_HIT, "description": "Search snippet", **changed}]}
         await observe(probe, httpx.Response(response.status_code, json=payload))
 
     with (
@@ -585,13 +699,32 @@ async def test_context_dev_probe_checks_admitted_description_against_the_respons
         pytest.raises(pytest.fail.Exception, match="metadata_mismatch"),
     ):
         await _run(
-            _CASES["L3"],
-            _env("L3"),
+            _CASES[label],
+            _env(label),
             _paths(tmp_path),
             _client_factory(httpx.MockTransport(respond)),
         )
     report = json.loads(capsys.readouterr().out)
     assert report["commands"] == report["accepted"] == 1
+
+
+@pytest.mark.parametrize("label", ["L1", "L3"])
+async def test_search_evidence_requires_title_on_a_matched_url(
+    label: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        items = [{"url": _TARGET, "description": "Snippet"}, {"title": "Unrelated"}]
+        return httpx.Response(200, json={"results": items})
+
+    with pytest.raises(pytest.fail.Exception, match="missing_title"):
+        await _run(
+            _CASES[label],
+            _env(label),
+            _paths(tmp_path),
+            _client_factory(httpx.MockTransport(respond)),
+        )
+    report = json.loads(capsys.readouterr().out)
+    assert report["accepted"] == 1 and report["title_url_count"] == 0
 
 
 async def test_alternate_only_after_empty_can_verify_second_query(
