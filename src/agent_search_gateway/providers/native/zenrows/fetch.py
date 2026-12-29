@@ -62,6 +62,7 @@ def _search_results(payload: object, provider: str) -> list[object]:
     return require_list(parsed.get("organic_results"), provider, "search", "parsed.organic_results")
 
 
+_OWNED_QUERY_KEYS = frozenset({"apikey", "url", "extract", "response_type"})
 _MANUAL_KEYS = frozenset({"js_render", "premium_proxy"})
 
 
@@ -79,6 +80,8 @@ def _endpoint_settings(api_url: str) -> tuple[str, set[str]]:
     query = api_url.partition("#")[0].partition("?")[2]
     pairs = parse_qsl(query, keep_blank_values=True)
     keys = {key for key, _ in pairs}
+    if not _OWNED_QUERY_KEYS.isdisjoint(keys):
+        return "incompatible", keys
     manual = not _MANUAL_KEYS.isdisjoint(keys)
     if "mode" in keys:
         if manual or any(value != "auto" for key, value in pairs if key == "mode"):

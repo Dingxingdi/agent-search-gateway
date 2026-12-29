@@ -32,6 +32,7 @@ from .migration import (
     check_removed_roots,
     check_setting_locations,
     check_unknown_roots,
+    endpoint_replacement,
     is_context_search,
 )
 from .validation import (
@@ -420,6 +421,26 @@ def _native_binding(
     return endpoint, bindings[cast(NativeInterface, interface)]
 
 
+def _diagnostic_binding(
+    fields: Mapping[str, object], definition: ProviderDefinition
+) -> EndpointBinding | None:
+    """Check options on an invalid row only when the intended operation is clear."""
+    endpoint = fields.get("endpoint")
+    if not isinstance(endpoint, str):
+        return None
+    target = endpoint_replacement(definition.name, endpoint) or endpoint
+    operation = definition.endpoints.get(target)
+    if operation is None:
+        return None
+    if len(operation.bindings) == 1:
+        return operation.bindings[operation.default_interface]
+    interface = fields.get("interface")
+    for name, binding in operation.bindings.items():
+        if name == interface:
+            return binding
+    return None
+
+
 def _defaults(
     raw: object,
     path: str,
@@ -492,7 +513,13 @@ def _validate_row(
     defaults: NativeOptions = {}
     body = f"{path}.extra_body"
     if provider.kind != "agent" and "extra_body" in fields:
-        if binding is not None and policy is None:
+        option_binding = binding
+        if provider.kind == "native" and binding is None:
+            assert definition is not None
+            option_binding = _diagnostic_binding(fields, definition)
+            if option_binding is not None:
+                policy = option_binding.policy
+        if option_binding is not None and policy is None:
             validation.add(ConfigIssue(body, "unsupported", f"{body} is not supported"))
         else:
             raw = fields["extra_body"]

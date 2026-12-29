@@ -185,6 +185,47 @@ def test_context_search_reports_independent_limit_and_migration_errors(endpoint:
     ]
 
 
+@pytest.mark.parametrize(
+    ("provider", "endpoint", "interface", "options", "errors"),
+    [
+        (
+            "context_dev",
+            "web_search",
+            "web",
+            {"numResults": 0, "limit": False, "query": "private-marker"},
+            ["endpoint", "extra_body.numResults", "extra_body.limit", "extra_body"],
+        ),
+        ("zenrows", "scrape", "web", {"extract": "private-marker"}, ["endpoint", "extra_body"]),
+        ("zenrows", "scrape", "fetch", {"url": "private-marker"}, ["endpoint", "extra_body"]),
+        ("context_dev", "search", "fetch", {"queries": []}, ["interface", "extra_body"]),
+        ("zenrows", "fetch", "academic", {"url": "private-marker"}, ["interface"]),
+        ("context_dev", "unknown", "web", {"query": "private-marker"}, ["endpoint"]),
+    ],
+)
+def test_invalid_binding_checks_only_unambiguous_native_options(
+    provider: str, endpoint: str, interface: str, options: dict[str, object], errors: list[str]
+) -> None:
+    row = {
+        "name": "migrating",
+        "interface": interface,
+        "endpoint": endpoint,
+        "enabled": False,
+        "extra_body": options,
+    }
+    data = runtime_config({provider: {"instances": [row]}})
+    catalog = builtin_definitions()
+    env = runtime_environment()
+    result = collect_config(data, catalog, env)
+    assert result.config is None
+    assert [issue.path for issue in result.issues] == [
+        f"providers.{provider}.instances[0].{field}" for field in errors
+    ]
+    assert "private-marker" not in repr(result.issues)
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_config(data, catalog, env)
+    assert caught.value.message == result.issues[0].message
+
+
 def test_disabled_context_dev_search_migration_preserves_name() -> None:
     catalog = builtin_definitions()
     env = runtime_environment()
@@ -213,9 +254,47 @@ def test_disabled_context_dev_search_migration_preserves_name() -> None:
     resolve_config(data, catalog, env)
 
 
+@pytest.mark.parametrize(
+    "query",
+    ["url=fixed", "u%72l=&url=fixed", "api%6bey=", "extract", "response%5Ftype=html"],
+)
+def test_zenrows_rejects_owned_query_fields_before_assembly(query: str) -> None:
+    rows = [
+        {"name": "web", "interface": "web", "endpoint": "fetch"},
+        {"name": "fetch", "interface": "fetch", "endpoint": "fetch", "enabled": False},
+    ]
+    data = runtime_config(
+        {
+            "zenrows": {
+                "instances": rows,
+                "credentials": [
+                    {"api_url": "https://zenrows.test", "api_key_env": "ENV_A"},
+                    {
+                        "api_url": f"https://gateway.test/prefix?tenant=private-marker&{query}",
+                        "api_key_env": "ENV_A",
+                    },
+                ],
+            }
+        }
+    )
+    catalog = builtin_definitions()
+    env = runtime_environment()
+    result = collect_config(data, catalog, env)
+    assert result.config is None
+    assert [(issue.path, issue.related) for issue in result.issues] == [
+        (f"providers.zenrows.instances[{i}].extra_body", "providers.zenrows.credentials[1]")
+        for i in (0, 1)
+    ]
+    assert "private-marker" not in repr(result.issues)
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_config(data, catalog, env)
+    assert caught.value.message == result.issues[0].message
+
+
 async def test_disabled_zenrows_scrape_points_to_fetch_without_alias() -> None:
     catalog = builtin_definitions()
     env = runtime_environment()
+    base = "https://zenrows.test/prefix/?tenant=url%3Dfixed&trace=extract"
     rows = [
         {"name": "web", "interface": "web", "endpoint": "fetch", "enabled": True},
         {"name": "fetch", "interface": "fetch", "endpoint": "scrape", "enabled": False},
@@ -224,7 +303,7 @@ async def test_disabled_zenrows_scrape_points_to_fetch_without_alias() -> None:
         {
             "zenrows": {
                 "instances": rows,
-                "credentials": [{"api_url": "https://zenrows.test", "api_key_env": "ENV_A"}],
+                "credentials": [{"api_url": base, "api_key_env": "ENV_A"}],
             },
             **{name: {"instances": [dict(rows[1])]} for name in ("decodo", "firecrawl")},
         }
@@ -267,13 +346,17 @@ async def test_disabled_zenrows_scrape_points_to_fetch_without_alias() -> None:
     search, page = requests
     for request in requests:
         assert request.method == "GET"
-        assert str(request.url.copy_with(query=None)) == "https://zenrows.test/v1/"
+        assert str(request.url.copy_with(query=None)) == "https://zenrows.test/prefix/v1/"
     assert search.url.params.multi_items() == [
+        ("tenant", "url=fixed"),
+        ("trace", "extract"),
         ("apikey", env["ENV_A"]),
         ("url", "https://www.google.com/search?q=C%2B%2B+%26+web"),
         ("extract", "auto"),
     ]
     assert page.url.params.multi_items() == [
+        ("tenant", "url=fixed"),
+        ("trace", "extract"),
         ("apikey", env["ENV_A"]),
         ("url", target),
         ("response_type", "markdown"),

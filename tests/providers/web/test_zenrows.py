@@ -35,6 +35,11 @@ from tests.support.web_diagnostics import WebEndpoints
         ("mode=", {}),
         ("mode=private-marker&mode=auto", {}),
         ("ten%61nt=", {"tenant": "private-marker"}),
+        ("url=private-marker", {}),
+        ("u%72l=private-marker&url=", {}),
+        ("api%6bey=private-marker", {}),
+        ("extract", {}),
+        ("response%5Ftype=private-marker", {}),
     ],
 )
 async def test_zenrows_direct_request_checks_fixed_query(

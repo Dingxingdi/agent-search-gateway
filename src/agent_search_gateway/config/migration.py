@@ -207,18 +207,23 @@ def check_native_migration(
                     f"{path}.api_url must change to https://api.nimbleway.com",
                 )
     for path, row in _table_rows(table, label, "instances"):
-        if definition.name == "zenrows" and row.get("endpoint") == "scrape":
-            validation.explain(
-                path, "endpoint", f'{path}.endpoint must change from "scrape" to "fetch"'
-            )
-        elif definition.name == "context_dev" and row.get("endpoint") == "web_search":
-            validation.explain(
-                path,
-                "endpoint",
-                f'{path}.endpoint must change from "web_search" to "search". '
-                "Keep the instance name.",
-            )
+        endpoint = row.get("endpoint")
+        target = endpoint_replacement(definition.name, endpoint)
+        if target is not None:
+            reason = f'{path}.endpoint must change from "{endpoint}" to "{target}"'
+            if definition.name == "context_dev":
+                reason += ". Keep the instance name."
+            validation.explain(path, "endpoint", reason)
         _check_removed_native_body(row, path, label, definition, validation)
+
+
+def endpoint_replacement(provider: str, endpoint: object) -> str | None:
+    """Recognize retired names for migration diagnostics only."""
+    if provider == "zenrows" and endpoint == "scrape":
+        return "fetch"
+    if provider == "context_dev" and endpoint == "web_search":
+        return "search"
+    return None
 
 
 def _removed_native_option(key: str, label: str, definition: ProviderDefinition) -> str | None:
