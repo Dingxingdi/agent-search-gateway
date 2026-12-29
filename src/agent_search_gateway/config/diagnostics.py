@@ -30,6 +30,14 @@ class AgentCommandTarget:
 
 
 @dataclass(frozen=True, slots=True)
+class HTTPModeTarget:
+    use_proxy: bool
+
+
+DependencyTarget = HTTPModeTarget | AgentCommandTarget
+
+
+@dataclass(frozen=True, slots=True)
 class ConfigIssue:
     """A display-safe diagnosis. Never store arbitrary keys, values or exceptions."""
 

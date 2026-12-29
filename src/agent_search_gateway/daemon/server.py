@@ -1,6 +1,7 @@
 """Foreground Unix-socket daemon and graceful shutdown lifecycle."""
 
 import asyncio
+import fcntl
 import logging
 import os
 import socket
@@ -8,8 +9,8 @@ import stat
 import sys
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Mapping
-from contextlib import suppress
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import contextmanager, suppress
 from typing import Protocol
 
 from ..concurrency import join_cleanup
@@ -129,6 +130,47 @@ class ForegroundDaemon:
     def shutting_down(self) -> bool:
         return self._shutting_down
 
+    @contextmanager
+    def _socket_startup_lock(self) -> Iterator[None]:
+        """Serialize ASG probes and binds, including the gap from bind to listen.
+
+        This advisory lock only coordinates participating starters. Socket cleanup
+        still checks ownership in case another process has replaced the path.
+        """
+        path = self.paths.socket_file
+        lock = path.with_name(f".{path.name}.lock")
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(lock, flags, 0o600)
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_nlink != 1
+                or info.st_size != 0
+                or stat.S_IMODE(info.st_mode) != 0o600
+            ):
+                raise OSError("Unsafe daemon socket lock")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # A previous holder could have removed its file between open and flock.
+            if not os.path.samestat(info, lock.lstat()):
+                raise OSError("Daemon socket lock changed during startup")
+            try:
+                yield
+            finally:
+                try:
+                    if os.path.samestat(info, lock.lstat()):
+                        lock.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    log_event(self._logger, logging.ERROR, "daemon_socket_lock_unlink_failed")
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                log_event(self._logger, logging.ERROR, "daemon_socket_lock_close_failed")
+
     async def _initialize(self) -> None:
         """Only return once the complete runtime owns a listening socket."""
         try:
@@ -136,12 +178,14 @@ class ForegroundDaemon:
                 message = f"Failed to prepare daemon directory: {directory}"
                 directory.mkdir(parents=True, exist_ok=True)
             message = f"Unable to inspect daemon socket: {self.paths.socket_file}"
-            await self._prepare_socket_path()
+            with self._socket_startup_lock():
+                await self._prepare_socket_path()
             message = "Failed to initialize daemon runtime"
             self._runtime = await self._create_runtime()
             message = f"Failed to bind daemon socket: {self.paths.socket_file}"
             try:
-                self._server = await self._bind_socket()
+                with self._socket_startup_lock():
+                    self._server = await self._bind_socket()
             except BaseException:
                 with suppress(asyncio.CancelledError):
                     await join_cleanup(
@@ -529,13 +573,15 @@ class ForegroundDaemon:
 
         server = self._server
         self._server = None
-        if server is not None:
-            try:
-                server.close()
-            except Exception:
-                self._logger.error("daemon socket server close failed")
-
-        self._unlink_owned_socket()
+        # Keep the socket live until unlinked so another startup cannot see it as stale.
+        try:
+            self._unlink_owned_socket()
+        finally:
+            if server is not None:
+                try:
+                    server.close()
+                except Exception:
+                    self._logger.error("daemon socket server close failed")
         return server
 
     def _emit_session_stopped(self) -> None:

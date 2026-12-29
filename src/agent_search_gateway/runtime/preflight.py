@@ -13,7 +13,7 @@ from types import MappingProxyType
 import httpx
 
 from ..concurrency import join_cleanup
-from ..config.diagnostics import ConfigIssue, Validation
+from ..config.diagnostics import AgentCommandTarget, ConfigIssue, Validation
 from ..config.resolve import DependencyTargets
 from ..observability import log_event
 from .resources import _create_http_client, _prepare_direct_ssl_context
@@ -94,17 +94,16 @@ async def prepare_local(
     targets: DependencyTargets, environ: Mapping[str, str], cwd: Path | None, validation: Validation
 ) -> PreparedDependencies:
     commands = {}
-    for target in targets.commands:
-        entry, reason = _find_command(target.command, environ, cwd)
-        if entry is None:
-            validation.add(ConfigIssue(target.path, "executable", f"{target.path}: {reason}"))
-        else:
-            commands[target.provider, target.index] = entry
-
-    # HTTPX reads proxy and CA settings from the process, not the credential snapshot.
     direct = None
-    for use_proxy in targets.http_modes:
-        if use_proxy:
+    for target in targets.ordered:
+        if isinstance(target, AgentCommandTarget):
+            entry, reason = _find_command(target.command, environ, cwd)
+            if entry is None:
+                validation.add(ConfigIssue(target.path, "executable", f"{target.path}: {reason}"))
+            else:
+                commands[target.provider, target.index] = entry
+        # HTTPX reads proxy and CA settings from the process, not the credential snapshot.
+        elif target.use_proxy:
             issue = await _check_proxy()
             if issue is not None:
                 validation.add(issue)

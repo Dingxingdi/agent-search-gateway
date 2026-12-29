@@ -18,6 +18,8 @@ from .declarations import ProviderDeclaration, ResolvedInstance, _config_policy
 from .diagnostics import (
     AgentCommandTarget,
     ConfigIssue,
+    DependencyTarget,
+    HTTPModeTarget,
     InstanceNote,
     MemberNote,
     StrategyNote,
@@ -518,7 +520,7 @@ def _bind_agent(
     declaration: ProviderDeclaration,
     table: Mapping[str, object],
     validation: Validation,
-    commands: list[AgentCommandTarget],
+    targets: dict[DependencyTarget, None],
     *,
     active: bool,
 ) -> ResolvedProvider | None:
@@ -540,7 +542,7 @@ def _bind_agent(
         if member is not None:
             command, credential = _agent_member(member, member_path, validation)
             if active and command is not None:
-                commands.append(AgentCommandTarget(declaration.name, index, command))
+                targets[AgentCommandTarget(declaration.name, index, command)] = None
             if credential is not None:
                 _note_member(member_path, active, credential, validation)
                 members.append(credential)
@@ -562,20 +564,19 @@ def _bind_provider(
     environ: Mapping[str, str],
     quotas: QuotaIndex,
     validation: Validation,
-    modes: dict[bool, None],
-    commands: list[AgentCommandTarget],
+    targets: dict[DependencyTarget, None],
     *,
     active: bool,
 ) -> ResolvedProvider | None:
     if declaration.kind == "agent":
-        return _bind_agent(declaration, table, validation, commands, active=active)
+        return _bind_agent(declaration, table, validation, targets, active=active)
     before = validation.issue_count
     use_proxy, strategy, options = _provider_settings(
         declaration.name, table, definition, validation
     )
     _note_declaration(declaration, strategy, active, validation)
     if active and use_proxy is not None:
-        modes[use_proxy] = None
+        targets[HTTPModeTarget(use_proxy)] = None
     members = _credential_members(
         declaration.name, active, table, options, definition, environ, quotas, validation
     )
@@ -604,11 +605,10 @@ def validate_connections(
     validation: Validation,
     *,
     enabled_providers: set[str] | None = None,
-) -> tuple[tuple[ResolvedProvider, ...], tuple[bool, ...], tuple[AgentCommandTarget, ...]]:
+) -> tuple[tuple[ResolvedProvider, ...], tuple[DependencyTarget, ...]]:
     """Bind a single snapshot. No adapters or network clients are constructed."""
     providers = _require_mapping(data.get("providers", {}), "providers")
-    modes: dict[bool, None] = {}
-    commands: list[AgentCommandTarget] = []
+    targets: dict[DependencyTarget, None] = {}
     resolved = []
     with QuotaIndex() as quotas:
         for declaration in declarations:
@@ -619,8 +619,7 @@ def validate_connections(
                 environ,
                 quotas,
                 validation,
-                modes,
-                commands,
+                targets,
                 active=(
                     declaration.name in enabled_providers
                     if enabled_providers is not None
@@ -629,7 +628,7 @@ def validate_connections(
             )
             if provider is not None:
                 resolved.append(provider)
-    return tuple(resolved) if not validation.issues else (), tuple(modes), tuple(commands)
+    return tuple(resolved) if not validation.issues else (), tuple(targets)
 
 
 def bind_connections(
@@ -638,7 +637,5 @@ def bind_connections(
     catalog: Mapping[str, ProviderDefinition],
     environ: Mapping[str, str],
 ) -> tuple[ResolvedProvider, ...]:
-    providers, _, _ = validate_connections(
-        data, declarations, catalog, environ, Validation("first")
-    )
+    providers, _ = validate_connections(data, declarations, catalog, environ, Validation("first"))
     return providers

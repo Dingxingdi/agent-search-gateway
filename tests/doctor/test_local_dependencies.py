@@ -14,6 +14,8 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 
+from agent_search_gateway.config.loader import load_toml
+from agent_search_gateway.config.resolve import DependencyTargets, collect_config
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.requests import ShutdownRequest, StatusRequest
 from agent_search_gateway.contracts.results import SuccessResponse
@@ -22,6 +24,7 @@ from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.doctor import DoctorStatus, run_doctor
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.providers.agent.runner import AntigravityRunner
+from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.doctor._support import environment_name, write_instance_config
@@ -304,6 +307,52 @@ def _http_paths(
         """
     )
     return paths
+
+
+@pytest.mark.usefixtures("local_http")
+@pytest.mark.parametrize(
+    ("agent_first", "primary_proxy", "expected"),
+    [
+        (False, False, ("direct", "credentials[0].command", "proxy")),
+        (False, True, ("proxy", "credentials[0].command", "direct")),
+        (True, False, ("credentials[0].command", "direct", "proxy")),
+    ],
+)
+async def test_preflight_keeps_first_http_mode_and_command_in_declaration_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agent_first: bool,
+    primary_proxy: bool,
+    expected: tuple[str, ...],
+) -> None:
+    paths = _http_paths(tmp_path, primary_proxy=primary_proxy)
+    agent = """
+        [[providers.antigravity.credentials]]
+        command = "private-missing"
+        [[providers.antigravity.instances]]
+        name = "search"
+        interface = "web"
+        enabled = true
+    """
+    config = paths.config_file.read_text()
+    before = "[providers.primary]" if agent_first else "[providers.arxiv]"
+    paths.config_file.write_text(config.replace(before, agent + before))
+    env = {environment_name(): "present", "TEST_CONTACT": "test@example.org", "PATH": str(tmp_path)}
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "private-ca"))
+    monkeypatch.setenv("HTTPS_PROXY", "unknown://private-proxy.invalid")
+
+    result = collect_config(load_toml(paths.config_file), builtin_definitions(), env)
+    assert result.config is not None
+    assert result.targets == DependencyTargets.from_config(result.config)
+    assert result.targets.http_modes == (primary_proxy, not primary_proxy)
+
+    report = await run_doctor(paths, environ=env)
+    failures = [c.message for c in report.checks if c.status is DoctorStatus.FAIL]
+    assert len(failures) == 3
+    for label, failure in zip(expected, failures, strict=True):
+        assert label in failure
+    assert await _startup_failure(paths, env) == failures[0]
+    assert "private-" not in repr(report)
 
 
 @pytest.mark.usefixtures("local_http")
