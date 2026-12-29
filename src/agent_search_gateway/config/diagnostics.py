@@ -41,6 +41,16 @@ class Validation:
     def __init__(self, mode: Literal["first", "collect"]) -> None:
         self.mode = mode
         self._issues: dict[tuple[str, str, int | None], ConfigIssue] = {}
+        self.explained: dict[str, set[str]] = {}
+
+    def explain(self, table: str, key: str, reason: str) -> None:
+        """Record a recognized migration or misplaced field before generic checks."""
+        self.explained.setdefault(table, set()).add(key)
+        self.add(ConfigIssue(f"{table}.{key}", "location", reason))
+
+    @property
+    def issue_count(self) -> int:
+        return len(self._issues)
 
     @property
     def issues(self) -> tuple[ConfigIssue, ...]:

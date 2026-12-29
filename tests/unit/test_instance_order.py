@@ -5,7 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from agent_search_gateway.config.declarations import parse_declarations
+from agent_search_gateway.config.declarations import parse_declarations, validate_declarations
+from agent_search_gateway.config.diagnostics import Validation
 from agent_search_gateway.config.loader import load_toml
 from agent_search_gateway.config.references import resolve_fetch_order
 from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
@@ -39,6 +40,42 @@ def _planned_search(call: SearchCall) -> list[object]:
     else:
         options = call.binding.options.values if call.binding.options else {}
     return [call.position, call.key.provider, call.key.instance, options]
+
+
+def test_declaration_index_keeps_invalid_identities_and_original_order() -> None:
+    fetch = {"interface": "fetch", "endpoint": "extract"}
+    data = {
+        "providers": {
+            "tavily": {
+                "instances": [
+                    False,
+                    {**fetch, "name": "basic", "endpoint": "bad"},
+                    {**fetch, "name": "duplicate", "enabled": False},
+                    {**fetch, "name": "duplicate"},
+                    {**fetch, "name": "advanced"},
+                ]
+            }
+        }
+    }
+    validation = Validation("collect")
+    facts = validate_declarations(data, builtin_definitions(), validation)
+    assert [issue.path for issue in validation.issues] == [
+        "providers.tavily.instances[0]",
+        "providers.tavily.instances[1].endpoint",
+        "providers.tavily.instances[3].name",
+    ]
+    assert validation.issues[-1].related == "providers.tavily.instances[2]"
+    assert facts.rows[0].key is None
+    assert facts.rows[0].enabled is None
+    assert facts.rows[0].interface is None
+    assert facts.by_key[BASIC].instance is None
+    assert facts.by_key[BASIC].enabled is True
+    assert facts.by_key[BASIC].interface == "fetch"
+    assert facts.by_key[InstanceKey("tavily", "duplicate")].instance is None
+    assert InstanceKey("tavily", "missing") not in facts.by_key
+    (valid,) = facts.providers[0].instances
+    assert valid is facts.by_key[ADVANCED].instance
+    assert valid.order == 4 and valid.enabled
 
 
 def test_legacy_agent_without_a_switch_would_now_be_enabled() -> None:

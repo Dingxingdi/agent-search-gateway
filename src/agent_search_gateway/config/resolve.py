@@ -61,11 +61,11 @@ def _validate(
 ) -> ValidationResult:
     check_roots(data, validation)
     retry, limits = validate_globals(data, validation)
-    declarations = validation.check(
-        "providers", "declarations", validate_declarations, data, catalog
-    )
-    if declarations is None:
+    before = validation.issue_count
+    facts = validate_declarations(data, catalog, validation)
+    if validation.issue_count != before:
         return ValidationResult(validation.issues, None)
+    declarations = facts.providers
 
     order = validation.check("fetch", "order", resolve_fetch_order, data, declarations, catalog)
     pools = validation.check("fetch_llm", "pools", resolve_processing_pools, data, declarations)

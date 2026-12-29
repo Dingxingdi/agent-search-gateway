@@ -106,3 +106,114 @@ async def test_independent_bad_numbers_keep_declaration_order(
     failures = await _failures(tmp_path, source)
     assert [message.split()[0] for message in failures] == expected
     assert "0" * 40 not in repr(failures)
+
+
+async def test_invalid_row_does_not_renumber_later_instances(tmp_path: Path) -> None:
+    failures = await _failures(
+        tmp_path,
+        EXAMPLE_TOML
+        + """
+        [providers.linkup]
+        instances = [
+            false,
+            {name="held", endpoint="PRIVATE", interface="web", enabled=false},
+            {name="held", endpoint="search", interface="web", enabled="false"},
+        ]
+
+        [providers.another]
+        type = "llm"
+        [[providers.another.instances]]
+        name = "independent"
+        interface = "web"
+        protocol = "openai"
+        endpoint = "messages"
+        enabled = false
+        """,
+    )
+    rows = "providers.linkup.instances"
+    assert len(failures) == 5
+    assert failures[0] == f"{rows}[0] must be a table"
+    assert f"{rows}[1].endpoint" in failures[1] and "search" in failures[1]
+    assert f"{rows}[2]" in failures[2] and f"{rows}[1]" in failures[2]
+    assert f"{rows}[2].enabled" in failures[3]
+    assert "providers.another.instances[0].protocol" in failures[4]
+    assert "endpoint" in failures[4]
+    assert "PRIVATE" not in repr(failures)
+
+
+async def test_declaration_migrations_explain_only_their_own_fields(tmp_path: Path) -> None:
+    failures = await _failures(
+        tmp_path,
+        EXAMPLE_TOML
+        + """
+        [providers.legacy]
+        type = "llm"
+        protocol = "openai"
+        [[providers.legacy.instances]]
+        api_endpoint = "PRIVATE"
+        interface = "PRIVATE"
+        name = "  "
+        enabled = false
+        credential_strategy = "PRIVATE"
+        PRIVATE_KEY = true
+        SECOND_PRIVATE_KEY = true
+        """,
+    )
+    row = "providers.legacy.instances[0]"
+    assert len(failures) == 7
+    assert "providers.legacy.protocol was removed" in failures[0]
+    assert f"{row}.api_endpoint was removed" in failures[1]
+    assert f"{row}.credential_strategy belongs in providers.legacy" in failures[2]
+    assert any(f"{row}.name" in message for message in failures)
+    assert any(f"{row}.interface" in message for message in failures)
+    assert sum("unknown config key" in message for message in failures) == 2
+    assert "PRIVATE" not in repr(failures)
+
+
+async def test_disabled_rows_still_validate_explicit_values(tmp_path: Path) -> None:
+    oversized = "x" * 65536
+    failures = await _failures(
+        tmp_path,
+        EXAMPLE_TOML
+        + f"""
+        [providers.brave]
+        type = "llm"
+
+        [[providers.linkup.instances]]
+        name = "one"
+        endpoint = "fetch"
+        interface = "web"
+        enabled = false
+        extra_body = false
+
+        [[providers.linkup.instances]]
+        name = "two"
+        endpoint = "search"
+        interface = "web"
+        enabled = false
+        extra_body.q = "PRIVATE"
+
+        [[providers.antigravity.instances]]
+        name = "more"
+        interface = "processing"
+        model = "--PRIVATE"
+        enabled = false
+
+        [[providers.scrapingant.instances]]
+        name = "huge"
+        interface = "fetch"
+        endpoint = "markdown"
+        enabled = false
+        extra_body.option = "{oversized}"
+        """,
+    )
+    assert "providers.brave is reserved" in failures[0]
+    assert len(failures) == 7
+    assert any("linkup.instances[0].interface must be one of fetch" in s for s in failures)
+    assert any("linkup.instances[0].extra_body" in s for s in failures)
+    assert any("linkup.instances[1].extra_body" in s for s in failures)
+    assert any("antigravity.instances[1].interface" in s for s in failures)
+    assert any("antigravity.instances[1].model" in s for s in failures)
+    assert any("scrapingant.instances[0].extra_body" in s for s in failures)
+    assert "PRIVATE" not in repr(failures)
+    assert "x" * 40 not in repr(failures)

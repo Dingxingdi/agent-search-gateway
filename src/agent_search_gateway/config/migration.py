@@ -72,17 +72,15 @@ def check_roots(data: Mapping[str, object], validation: Validation | None = None
             validation.unknown("root", index, _ALLOWED_ROOTS)
 
 
-def _check_credential_field(key: str, path: str, label: str) -> None:
-    if key not in _CREDENTIAL_FIELDS:
-        return
+def _check_credential_field(key: str, path: str, label: str, validation: Validation) -> None:
     target = {
         "api_key": "api_key_env",
         "secret": "api_key_env",
         "contact_email": "contact_email_env",
         "default_max_concurrency": "max_concurrency",
     }.get(key, key)
-    raise _config_error(
-        f"{path}.{key} is not allowed. Configure {label}.credentials[].{target} instead."
+    validation.explain(
+        path, key, f"{path}.{key} is not allowed. Configure {label}.credentials[].{target} instead."
     )
 
 
@@ -98,92 +96,98 @@ def _table_rows(
 
 
 def check_setting_locations(
-    table: Mapping[str, object], label: str, settings: set[str], *, agent: bool
+    table: Mapping[str, object],
+    label: str,
+    settings: set[str],
+    validation: Validation,
+    *,
+    agent: bool,
 ) -> None:
     if not agent:
         for key in table:
-            _check_credential_field(key, label, label)
+            if key in _CREDENTIAL_FIELDS:
+                _check_credential_field(key, label, label, validation)
         for path, member in _table_rows(table, label, "credentials"):
             for key in member:
                 if key in _CONNECTION_FIELDS:
-                    raise _config_error(f"{path}.{key} belongs in {label}.")
+                    validation.explain(path, key, f"{path}.{key} belongs in {label}.")
     for path, row in _table_rows(table, label, "instances"):
         for key in row:
-            if not agent:
-                _check_credential_field(key, path, label)
+            if not agent and key in _CREDENTIAL_FIELDS:
+                _check_credential_field(key, path, label, validation)
             # Injected providers may also register a connection option named "name".
-            if key in settings and key not in _NATIVE_INSTANCE_FIELDS:
-                raise _config_error(f"{path}.{key} belongs in {label}.")
-    _check_keys(table, settings | {"instances"}, label)
+            elif key in settings and key not in _NATIVE_INSTANCE_FIELDS:
+                validation.explain(path, key, f"{path}.{key} belongs in {label}.")
+    _check_keys(table, settings | {"instances"}, label, validation=validation)
 
 
-def check_generated_table(table: Mapping[str, object], label: str) -> None:
-    for old in (*_INTERFACES, "processing", "model", "extra_body"):
-        if old in table:
-            raise _config_error(f"{label}.{old} was removed. Use [[{label}.instances]].")
-
-
-def check_llm_migration(table: Mapping[str, object], label: str) -> None:
+def check_generated_table(
+    table: Mapping[str, object], label: str, validation: Validation, *, llm: bool
+) -> None:
     hint = f"Specify protocol and endpoint on each [[{label}.instances]] row."
-    for key in ("protocol", "api_endpoint"):
-        if key in table:
-            raise _config_error(f"{label}.{key} was removed. {hint}")
-    for path, row in _table_rows(table, label, "instances"):
-        if "api_endpoint" in row:
-            raise _config_error(f"{path}.api_endpoint was removed. {hint}")
+    for key in table:
+        if key in (*_INTERFACES, "processing", "model", "extra_body"):
+            validation.explain(label, key, f"{label}.{key} was removed. Use [[{label}.instances]].")
+        elif llm and key in ("protocol", "api_endpoint"):
+            validation.explain(label, key, f"{label}.{key} was removed. {hint}")
+    if llm:
+        for path, row in _table_rows(table, label, "instances"):
+            if "api_endpoint" in row:
+                validation.explain(path, "api_endpoint", f"{path}.api_endpoint was removed. {hint}")
 
 
 def check_native_migration(
-    table: Mapping[str, object], label: str, definition: ProviderDefinition
+    table: Mapping[str, object],
+    label: str,
+    definition: ProviderDefinition,
+    validation: Validation,
 ) -> None:
-    for endpoint, value in table.items():
-        if endpoint in definition.endpoints and isinstance(value, list):
-            raise _config_error(
-                f"[[{label}.{endpoint}]] was removed. Use one [[{label}.instances]] per row "
-                f'with endpoint = "{endpoint}", name and interface.'
+    for key, value in table.items():
+        if key in definition.endpoints and isinstance(value, list):
+            reason = (
+                f"[[{label}.{key}]] was removed. Use one [[{label}.instances]] per row "
+                f'with endpoint = "{key}", name and interface.'
             )
-    for interface in _INTERFACES:
-        if isinstance(table.get(interface), dict):
+        elif key in _INTERFACES and isinstance(value, dict):
             targets = [
                 f'endpoint = "{name}"'
                 for name, endpoint in definition.endpoints.items()
-                if interface in endpoint.bindings
+                if key in endpoint.bindings
             ]
             hint = (
-                f'Use [[{label}.instances]] with name, interface = "{interface}" and '
+                f'Use [[{label}.instances]] with name, interface = "{key}" and '
                 + " or ".join(targets)
                 if targets
                 else "Remove this unsupported table"
             )
-            raise _config_error(f"{label}.{interface} was removed. {hint}.")
-    for endpoint in definition.endpoints:
-        if endpoint in table:
-            raise _config_error(
-                f"{label}.{endpoint} is not supported. "
+            reason = f"{label}.{key} was removed. {hint}."
+        elif key in definition.endpoints:
+            reason = (
+                f"{label}.{key} is not supported. "
                 f"Use the [[{label}.instances]] array with name, interface and endpoint."
             )
-    _check_removed_native_options(table, label, definition)
+        else:
+            location = _removed_native_option(key, label, definition)
+            if location is None:
+                continue
+            reason = f"{label}.{key} was removed. Move it to {location}."
+        validation.explain(label, key, reason)
     for path, row in _table_rows(table, label, "instances"):
-        _check_removed_native_body(row, path, label, definition)
+        _check_removed_native_body(row, path, label, definition, validation)
 
 
-def _check_removed_native_options(
-    table: Mapping[str, object],
-    label: str,
-    definition: ProviderDefinition,
-) -> None:
+def _removed_native_option(key: str, label: str, definition: ProviderDefinition) -> str | None:
     for endpoint, operation in definition.endpoints.items():
         for binding in operation.bindings.values():
             if binding.policy is None:
                 continue
-            for old, target in binding.policy.removed_config_keys.items():
-                if old not in table:
-                    continue
-                location = (
+            target = binding.policy.removed_config_keys.get(key)
+            if target is not None:
+                return (
                     f"{label}.instances[].extra_body.{target} in "
                     f'[[{label}.instances]] with endpoint = "{endpoint}"'
                 )
-                raise _config_error(f"{label}.{old} was removed. Move it to {location}.")
+    return None
 
 
 def _check_removed_native_body(
@@ -191,16 +195,21 @@ def _check_removed_native_body(
     path: str,
     label: str,
     definition: ProviderDefinition,
+    validation: Validation,
 ) -> None:
     body = row.get("extra_body")
     if not isinstance(body, dict):
         return
-    if isinstance(body.get("search"), dict):
-        raise _config_error(f"{path}.extra_body.search was removed. Use extra_body directly.")
-    if definition.name in {"zhihu", "baiduqianfan", "alphaxiv"}:
-        for branch in definition.endpoints:
-            if branch in body:
-                raise _config_error(
-                    f"{path}.extra_body.{branch} was removed. "
-                    f'Use [[{label}.instances]] with endpoint = "{branch}" instead.'
-                )
+    for key, value in body.items():
+        if key == "search" and isinstance(value, dict):
+            reason = f"{path}.extra_body.search was removed. Use extra_body directly."
+        elif (
+            definition.name in {"zhihu", "baiduqianfan", "alphaxiv"} and key in definition.endpoints
+        ):
+            reason = (
+                f"{path}.extra_body.{key} was removed. "
+                f'Use [[{label}.instances]] with endpoint = "{key}" instead.'
+            )
+        else:
+            continue
+        validation.explain(f"{path}.extra_body", key, reason)

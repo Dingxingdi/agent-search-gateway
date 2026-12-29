@@ -5,7 +5,7 @@ from collections.abc import Mapping
 
 from ..credentials.rate_limit import ResolvedRatePolicy, ResolvedRateWindow
 from ..errors import ConfigFailure, ErrorCode
-from .diagnostics import Validation
+from .diagnostics import ConfigIssue, Validation
 from .diagnostics import diagnostic_text as diagnostic_text
 
 WEB_ENDPOINT_KEYS = frozenset({"api_url", "search_api_url", "fetch_api_url"})
@@ -67,18 +67,30 @@ def _require_mapping(value: object, label: str) -> Mapping[str, object]:
 
 
 def _check_keys(
-    table: Mapping[str, object], allowed: set[str], label: str, *, credential: bool = False
+    table: Mapping[str, object],
+    allowed: set[str],
+    label: str,
+    *,
+    credential: bool = False,
+    validation: Validation | None = None,
 ) -> None:
-    _reject_removed_default_limit(table, label)
-    for key in table:
-        if key in allowed:
+    if validation is None:
+        validation = Validation("first")
+    explained = validation.explained.get(label, set())
+    for position, key in enumerate(table):
+        if key in allowed or key in explained:
+            continue
+        path = f"{label}.{key}" if key in _DIAGNOSTIC_FIELDS else label
+        if key == "default_max_concurrency":
+            validation.check(path, "removed", _reject_removed_default_limit, table, label)
             continue
         if credential and key not in {"api_key_env", "contact_email_env"}:
-            path = f"{label}.{key}" if key in _DIAGNOSTIC_FIELDS else label
-            raise _config_error(f"{path} contains an unknown credential option")
-        if key in _DIAGNOSTIC_FIELDS:
-            raise _config_error(f"{label}.{key} is not supported")
-        raise _config_error(f"{label} contains an unknown config key")
+            reason = f"{path} contains an unknown credential option"
+        elif key in _DIAGNOSTIC_FIELDS:
+            reason = f"{path} is not supported"
+        else:
+            reason = f"{label} contains an unknown config key"
+        validation.add(ConfigIssue(path, "unknown_key", reason), position=position)
 
 
 def _reject_removed_default_limit(table: Mapping[str, object], label: str) -> None:
