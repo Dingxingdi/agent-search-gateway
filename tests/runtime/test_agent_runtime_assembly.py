@@ -30,6 +30,7 @@ from agent_search_gateway.errors import ConfigFailure, ErrorCode, ExecutionFailu
 from agent_search_gateway.fetch import generated as generated_fetch
 from agent_search_gateway.fetch.options import FetchPreflight
 from agent_search_gateway.fetch.parser import parse_fetch_markdown
+from agent_search_gateway.input_limits import TRUNCATION_MARKER, PreparedInput, TruncatableMessage
 from agent_search_gateway.providers.agent import antigravity_cli
 from agent_search_gateway.providers.agent.runner import AntigravityRunner
 from agent_search_gateway.providers.http import HttpExecutor
@@ -723,6 +724,104 @@ def _agent_fetch(
         sleep=clock.sleep,
     )
     return generated_fetch.AgentFetchProvider(runner, AgentInvocation(config.name))
+
+
+@pytest.mark.parametrize(
+    ("model", "messages", "reason"),
+    [
+        (None, [{"role": "user", "content": "PRIVATE\0"}], "input_budget_unfit"),
+        (None, [TruncatableMessage("", "界" * 64 + "\0" + "文" * 64)], "input_budget_unfit"),
+        ("--PRIVATE", [], "execution_failure"),
+        (42, [], "execution_failure"),
+        ("界" * 22, [], "input_budget_unfit"),
+        (None, [{"role": "user"}], "input_budget_unfit"),
+        (None, [{"role": "user", "content": 42}], "input_budget_unfit"),
+        (None, [{"role": "", "content": "PRIVATE"}], "input_budget_unfit"),
+        (None, [{"role": "system", "content": "a" * 64}], "input_budget_unfit"),
+        (None, [{"role": "user", "content": "界" * 19}], "input_budget_unfit"),
+    ],
+)
+async def test_invalid_input_never_waits_for_an_agent_slot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model: Any,
+    messages: Any,
+    reason: str,
+) -> None:
+    gate = CapacityGate(1)
+    clock = ManualClock()
+    runner = _agent_fetch(tmp_path / "unused", gate, limit=64, clock=clock)._runner
+    held = await runner.try_reserve()
+    assert held is not None
+
+    async def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("invalid input reached capacity wait or process launch")
+
+    monkeypatch.setattr(antigravity_cli, "_system_argument_limit", lambda: 63)
+    monkeypatch.setattr(runner, "wait_available", forbidden)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden)
+    budget = SelectionBudget(3)
+    try:
+        with pytest.raises(ExecutionFailure) as caught:
+            await runner(model, messages)
+        assert caught.value.reason == reason and caught.value.__context__ is None
+        assert gate.in_use == 1
+        with pytest.raises(ExecutionFailure) as reserved:
+            await runner.run_reserved(model, messages, held, budget)
+        assert reserved.value.reason == reason and reserved.value.__context__ is None
+        assert gate.in_use == 0 and budget.remaining_seconds == 3
+        assert clock.now == 0 and not clock.sleepers
+    finally:
+        await held.release()
+    available = await runner.try_reserve()
+    assert available is not None
+    await available.release()
+
+
+@pytest.mark.parametrize("reserved", [False, True])
+async def test_agent_prepares_multibyte_prompt_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reserved: bool
+) -> None:
+    gate = CapacityGate(1)
+    command = write_fake_cli(
+        tmp_path,
+        'print(json.dumps({"status": "SUCCESS", "response": sys.argv[2] + sys.argv[-1]}))',
+    )
+    runner = _agent_fetch(command, gate, limit=64)._runner
+    observed: list[int] = []
+    prepare = antigravity_cli._prepare_prompt
+
+    def observe(*args: Any, **kwargs: Any) -> PreparedInput:
+        observed.append(gate.in_use)
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(antigravity_cli, "_prepare_prompt", observe)
+    messages = [TruncatableMessage("前", "界" * 64, "后")]
+    if reserved:
+        ticket = await runner.try_reserve()
+        assert ticket is not None
+        response = await runner.run_reserved("pin", messages, ticket, SelectionBudget(3))
+    else:
+        response = await runner("pin", messages)
+    assert observed == [int(reserved)]
+    assert gate.in_use == 0
+    assert response.startswith("[USER]\n前界") and response.endswith("界后pin")
+    assert TRUNCATION_MARKER in response and len(response.removesuffix("pin").encode()) <= 64
+
+
+async def test_agent_checks_reservation_before_invalid_input(tmp_path: Path) -> None:
+    gate = CapacityGate(1)
+    owner = _agent_fetch(tmp_path / "unused", gate)._runner
+    other = _agent_fetch(tmp_path / "unused", gate)._runner
+    ticket = await owner.try_reserve()
+    assert ticket is not None
+    with pytest.raises(ValueError, match="another runner"):
+        await other.run_reserved("--invalid", [], ticket, SelectionBudget(1))
+    assert gate.in_use == 1
+    await ticket.release()
+    with pytest.raises(RuntimeError, match="no longer available"):
+        await owner.run_reserved("--invalid", [], ticket, SelectionBudget(1))
+    assert gate.in_use == 0
 
 
 async def test_agent_rejects_all_fetch_overrides_and_foreign_reservations(tmp_path: Path) -> None:

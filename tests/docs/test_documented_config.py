@@ -1478,7 +1478,8 @@ async def test_migration_examples_select_the_documented_instances(
         assert question in bodies["openai.test"]["messages"][-1]["content"]
         agent.assert_awaited_once()
         assert agent.await_args is not None
-        assert question in agent.await_args.args[1][-1]["content"]
+        prompt = agent.await_args.args[1].content.decode("utf-8")
+        assert question in prompt.partition("[USER]\n")[2]
 
         requests.clear()
         assert await runtime.fetch_orchestrator.url_fetch(fetch) == "clean"

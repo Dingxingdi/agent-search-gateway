@@ -30,6 +30,7 @@ from agent_search_gateway.errors import (
 from agent_search_gateway.fetch import workflow as fetch_module
 from agent_search_gateway.fetch.processing import ProcessingScheduler
 from agent_search_gateway.fetch.workflow import FetchWorkflow
+from agent_search_gateway.input_limits import PreparedInput
 from agent_search_gateway.llm.stages import LLMStages
 from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.agent.runner import AntigravityRunner
@@ -968,8 +969,9 @@ def generated_source(
     if request.param == "llm":
         return _body_llm(source), source
 
-    async def launch(model: str, messages: Sequence[ChatMessage], **kwargs: object) -> str:
-        return await source.complete_text(LLMInvocation(source.name, model), messages)
+    async def launch(model: str, prepared: PreparedInput, **kwargs: object) -> str:
+        prompt = {"role": "user", "content": prepared.content.decode("utf-8")}
+        return await source.complete_text(LLMInvocation(source.name, model), [prompt])
 
     monkeypatch.setattr("agent_search_gateway.providers.agent.runner.run_antigravity", launch)
     settings = {

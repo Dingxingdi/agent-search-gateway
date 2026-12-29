@@ -323,16 +323,24 @@ async def test_agent_previews_the_sent_prompt_and_full_stdout_safely(
         assert fields["request_body_preview"] is None
 
 
-@pytest.mark.parametrize("case", ["protected", "nul", "invalid_utf8"])
+@pytest.mark.parametrize("case", ["protected", "nul", "truncated_nul", "invalid_utf8"])
 async def test_unfit_prompt_is_rejected_before_quota_and_spawn(
     case: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     import asyncio
     import logging
 
+    from agent_search_gateway.contracts.execution import ChatMessage
+    from agent_search_gateway.input_limits import TruncatableMessage
     from agent_search_gateway.providers.agent.antigravity_cli import run_antigravity
 
-    content = "PRIVATE" + {"protected": "x" * 100, "nul": "\x00", "invalid_utf8": "\ud800"}[case]
+    message: ChatMessage
+    if case == "truncated_nul":
+        message = TruncatableMessage("", "界" * 64 + "PRIVATE\0" + "文" * 64)
+    else:
+        suffixes = {"protected": "x" * 100, "nul": "\x00", "invalid_utf8": "\ud800"}
+        content = "PRIVATE" + suffixes[case]
+        message = {"role": "system", "content": content}
     gate = CapacityGate(1)
 
     async def forbidden(*args: object, **kwargs: object) -> None:
@@ -343,7 +351,7 @@ async def test_unfit_prompt_is_rejected_before_quota_and_spawn(
     with pytest.raises(ExecutionFailure) as caught:
         await run_antigravity(
             None,
-            ({"role": "system", "content": content},),
+            (message,),
             provider_name="agy",
             command="unused",
             timeout_seconds=1,
@@ -365,7 +373,8 @@ async def test_unfit_prompt_is_rejected_before_quota_and_spawn(
     if case == "invalid_utf8":
         assert "request_body_original_bytes" not in fields
     else:
-        assert fields["request_body_original_bytes"] == len(("[SYSTEM]\n" + content).encode())
+        original = f"[{message['role'].upper()}]\n{message['content']}"
+        assert fields["request_body_original_bytes"] == len(original.encode())
     assert not record.exc_info
     assert "PRIVATE" not in repr(fields) + caplog.text + str(caught.value)
 

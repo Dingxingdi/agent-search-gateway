@@ -17,10 +17,11 @@ def is_safe_agent_command(command: str) -> bool:
     )
 
 
-def is_safe_agent_model(model: str) -> bool:
+def is_safe_agent_model(model: object) -> bool:
     """Keep an argv value nonblank, UTF-8 encodable and distinct from a flag."""
     return (
-        bool(model.strip())
+        isinstance(model, str)
+        and bool(model.strip())
         and not model.lstrip().startswith("-")
         and not _INVALID_ARGV.search(model)
     )

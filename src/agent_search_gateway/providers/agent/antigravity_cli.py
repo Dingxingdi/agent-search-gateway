@@ -7,7 +7,7 @@ import logging
 import os
 import signal
 import sys
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from decimal import Decimal
@@ -284,20 +284,34 @@ def _system_argument_limit() -> int | None:
     return 32 * page_size - 1
 
 
-def _prepare_prompt(messages: Sequence[ChatMessage], max_bytes: int) -> PreparedInput:
+def _format_message(message: ChatMessage) -> str:
+    if not isinstance(message, Mapping):
+        raise InputBudgetUnfit()
+    role, content = message.get("role"), message.get("content")
+    if not isinstance(role, str) or not role.strip() or not isinstance(content, str):
+        raise InputBudgetUnfit()
+    return f"[{role.upper()}]\n{content}"
+
+
+def _prepare_prompt(
+    messages: Sequence[ChatMessage], max_bytes: int, *, model: str | None = None
+) -> PreparedInput:
     original_bytes: int | None = None
 
     def encode(candidate: Sequence[ChatMessage]) -> bytes:
         nonlocal original_bytes
-        content = "\n\n".join(
-            f"[{message['role'].upper()}]\n{message['content']}" for message in candidate
-        ).encode("utf-8")
+        content = "\n\n".join(_format_message(message) for message in candidate).encode("utf-8")
         if original_bytes is None:
             original_bytes = len(content)
+        # The first encoding covers the entire input, including any later omitted middle.
+        if b"\0" in content:
+            raise InputBudgetUnfit()
         return content
 
     system_limit: int | None = None
     try:
+        if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes, bytearray)):
+            raise InputBudgetUnfit()
         prepared = fit_messages_to_budget(
             messages,
             max_bytes=max_bytes,
@@ -309,9 +323,10 @@ def _prepare_prompt(messages: Sequence[ChatMessage], max_bytes: int) -> Prepared
             ),
         )
         system_limit = _system_argument_limit()
-        if system_limit is not None and len(prepared.content) > system_limit:
-            raise InputBudgetUnfit()
-        if b"\0" in prepared.content:
+        if system_limit is not None and (
+            len(prepared.content) > system_limit
+            or (model is not None and len(model.encode("utf-8")) > system_limit)
+        ):
             raise InputBudgetUnfit()
         return prepared
     except InputBudgetUnfit:
@@ -331,6 +346,15 @@ def _prepare_prompt(messages: Sequence[ChatMessage], max_bytes: int) -> Prepared
     raise _execution_failure("input_budget_unfit")
 
 
+def prepare_agent_input(
+    model: str | None, messages: Sequence[ChatMessage], prompt_max_bytes: int
+) -> PreparedInput:
+    """Validate and encode one invocation before selecting a launch slot."""
+    if model is not None and not is_safe_agent_model(model):
+        raise _execution_failure("execution_failure")
+    return _prepare_prompt(messages, prompt_max_bytes, model=model)
+
+
 class _SpawnReady(asyncio.Future[None]):
     """Forward parent cancellation to a launch that is still waiting for its rate permit."""
 
@@ -344,7 +368,7 @@ class _SpawnReady(asyncio.Future[None]):
 
 async def run_antigravity(
     model: str | None,
-    messages: Sequence[ChatMessage],
+    messages: Sequence[ChatMessage] | PreparedInput,
     *,
     provider_name: str,
     command: str,
@@ -354,10 +378,17 @@ async def run_antigravity(
     acquire_rate_permit: Callable[[], Awaitable[float]] | None = None,
     prompt_max_bytes: int = 98304,
 ) -> str:
-    if model is not None and not is_safe_agent_model(model):
-        raise _execution_failure("execution_failure")
+    """Run one process with raw messages or an already validated Agent prompt.
+
+    A PreparedInput must come from prepare_agent_input for this same model and invocation.
+    Its byte limits, truncation and private preview policy have already been applied.
+    """
+    prepared = (
+        messages
+        if isinstance(messages, PreparedInput)
+        else prepare_agent_input(model, messages, prompt_max_bytes)
+    )
     private = agent_model_is_private()
-    prepared = _prepare_prompt(messages, prompt_max_bytes)
     prompt = prepared.content.decode("utf-8")
     timeout_argument = format(Decimal(str(timeout_seconds)), "f")
     if "." in timeout_argument:

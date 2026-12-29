@@ -12,7 +12,8 @@ from ...config.declarations import AgentProviderConfig
 from ...contracts.execution import ChatMessage, FetchReservation
 from ...credentials.rate_limit import SelectionBudget, make_rate_gate
 from ...errors import ErrorCode, ExecutionFailure
-from .antigravity_cli import run_antigravity
+from ...input_limits import PreparedInput
+from .antigravity_cli import prepare_agent_input, run_antigravity
 
 
 class _ProcessReservation:
@@ -27,10 +28,14 @@ class _ProcessReservation:
     def require_owner(self, owner: "AntigravityRunner") -> None:
         if self._owner is not owner:
             raise ValueError("reservation belongs to another runner")
+        self._require_available()
 
-    def consume(self) -> CapacityLease | None:
+    def _require_available(self) -> None:
         if not self._available:
             raise RuntimeError("process reservation is no longer available")
+
+    def consume(self) -> CapacityLease | None:
+        self._require_available()
         self._available = False
         return self._lease
 
@@ -99,10 +104,11 @@ class AntigravityRunner:
         )
 
     async def __call__(self, model: str | None, messages: Sequence[ChatMessage]) -> str:
+        prepared = prepare_agent_input(model, messages, self._prompt_max_bytes)
         budget = SelectionBudget(self._timeout)
         while (first := await self.try_reserve()) is None:
             await self.wait_available(budget)
-        return await self.run_reserved(model, messages, first, budget)
+        return await self._run_prepared(model, prepared, self.require_reservation(first), budget)
 
     def require_reservation(self, first: FetchReservation) -> _ProcessReservation:
         if not isinstance(first, _ProcessReservation):
@@ -117,11 +123,26 @@ class AntigravityRunner:
         first: FetchReservation,
         budget: SelectionBudget,
     ) -> str:
-        lease = self.require_reservation(first).consume()
+        ticket = self.require_reservation(first)
+        try:
+            prepared = prepare_agent_input(model, messages, self._prompt_max_bytes)
+        except BaseException:
+            await ticket.release()
+            raise
+        return await self._run_prepared(model, prepared, ticket, budget)
+
+    async def _run_prepared(
+        self,
+        model: str | None,
+        prepared: PreparedInput,
+        ticket: _ProcessReservation,
+        budget: SelectionBudget,
+    ) -> str:
+        lease = ticket.consume()
         async with lease if lease is not None else nullcontext():
             return await run_antigravity(
                 model,
-                messages,
+                prepared,
                 provider_name=self._config.name,
                 command=self._command,
                 timeout_seconds=self._config.timeout_seconds,
@@ -130,5 +151,4 @@ class AntigravityRunner:
                 acquire_rate_permit=partial(
                     self._rate.permit, timeout_seconds=self._timeout, budget=budget
                 ),
-                prompt_max_bytes=self._prompt_max_bytes,
             )
