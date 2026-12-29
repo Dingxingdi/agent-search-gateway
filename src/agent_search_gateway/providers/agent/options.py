@@ -14,6 +14,8 @@ def is_safe_agent_command(command: object) -> TypeGuard[str]:
         or _INVALID_ARGV.search(command)
         or any(character in command for character in "|&;<>`$()")
         or re.search(r"(?:^|\s)-", command)
+        or re.match(r"[A-Za-z_][A-Za-z0-9_]*=\S*\s", command)
+        or re.search(r"\s(?:[?*]|\[[^\s/\]]+\])[^\s/]*(?:\s|$)", command)
         or ("/" not in command and any(character.isspace() for character in command))
     )
 

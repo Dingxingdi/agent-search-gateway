@@ -48,6 +48,41 @@ async def test_doctor_reports_configured_and_unlimited_credential_limits(
     ) in details
 
 
+@pytest.mark.parametrize("provider", ["arxiv", "antigravity"])
+@pytest.mark.parametrize("field", ["max_concurrency", "requests"])
+async def test_doctor_bounds_oversized_credential_counts(
+    tmp_path: Path, provider: str, field: str
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    write_instance_config(paths.config_file)
+    huge = "0x" + "f" * 3600
+    capacity = huge if field == "max_concurrency" else "2"
+    requests = huge if field == "requests" else "3"
+    instance = (
+        'interface = "academic"\nendpoint = "query"' if provider == "arxiv" else 'interface = "web"'
+    )
+    with paths.config_file.open("a", encoding="utf-8") as target:
+        target.write(
+            f"\n[[providers.{provider}.instances]]\n"
+            f'name = "sample"\nenabled = true\n{instance}\n'
+            f"[[providers.{provider}.credentials]]\n"
+            f"max_concurrency = {capacity}\n"
+            f"rate_limits = [{{ requests = {requests}, period_seconds = 2 }}]\n"
+        )
+
+    report = await run_doctor(paths, environ={environment_name(): "present"})
+
+    assert report.exit_code == 0
+    shown_capacity = "<too large to display>" if field == "max_concurrency" else "2"
+    shown_requests = "<too large to display>" if field == "requests" else "3"
+    expected = (
+        f"providers.{provider}.credentials[0]: max_concurrency={shown_capacity}, "
+        f"rate_limits=[{shown_requests} requests/2.0s], min_interval_seconds=none"
+    )
+    details = [check.message for check in report.checks if check.status is DoctorStatus.INFO]
+    assert expected in details
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 def test_member_limits_collect_explicit_fields_in_order(enabled: bool) -> None:
     import tomllib

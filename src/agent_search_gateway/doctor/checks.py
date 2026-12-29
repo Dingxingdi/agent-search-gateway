@@ -44,13 +44,18 @@ async def run_doctor(
     return DoctorReport(tuple(checks))
 
 
+def _display_count(value: int) -> str:
+    # Bound decimal conversion even for arbitrarily long hexadecimal TOML integers.
+    return str(value) if value < 10**64 else "<too large to display>"
+
+
 def _credential_limits_summary(credential: ResolvedCredential | AgentCredential) -> str:
-    capacity = (
-        str(credential.max_concurrency) if credential.max_concurrency is not None else "unlimited"
-    )
+    limit = credential.max_concurrency
+    capacity = _display_count(limit) if limit is not None else "unlimited"
     policy = credential.rate_policy
     windows = ", ".join(
-        f"{window.requests} requests/{window.period_seconds}s" for window in policy.windows
+        f"{_display_count(window.requests)} requests/{window.period_seconds}s"
+        for window in policy.windows
     )
     rate_limits = f"[{windows}]" if windows else "none"
     interval = (

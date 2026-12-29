@@ -717,6 +717,22 @@ def test_agent_binds_ordered_credentials_with_independent_defaults() -> None:
         second.command = "other"  # type: ignore[misc]
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize(
+    "command",
+    ["AGY_PROFILE=demo /opt/agy", "/opt/agy *", "/opt/agy ?", "/opt/agy *.txt", "/opt/agy [ab]"],
+)
+def test_agent_rejects_shell_syntax_in_command_paths(command: str, enabled: bool) -> None:
+    data = _agent_data(
+        instances=[{"name": "web", "interface": "web", "enabled": enabled}],
+        credentials=[{"command": command}],
+    )
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_config(data, {}, _environment())
+    assert "providers.antigravity.credentials[0].command" in caught.value.message
+    assert command not in caught.value.message
+
+
 def test_disabled_agent_member_still_validates_pass_env() -> None:
     data = _agent_data(
         instances=[{"name": "web", "interface": "web", "enabled": False}],
