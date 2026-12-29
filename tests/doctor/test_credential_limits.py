@@ -46,3 +46,59 @@ async def test_doctor_reports_configured_and_unlimited_credential_limits(
         "providers.primary.credentials[1]: max_concurrency=unlimited, "
         "rate_limits=none, min_interval_seconds=none"
     ) in details
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_member_limits_collect_explicit_fields_in_order(enabled: bool) -> None:
+    import tomllib
+
+    from agent_search_gateway.config.resolve import collect_config
+    from agent_search_gateway.providers.native.registry import builtin_definitions
+    from tests.support.instance_config import EXAMPLE_ENV, EXAMPLE_TOML
+
+    data = tomllib.loads(EXAMPLE_TOML)
+    data["providers"]["deepseek"] = {
+        "instances": [{"name": "a", "endpoint": "search", "interface": "web", "enabled": enabled}],
+        "credential_strategy": "PRIVATE",
+        "use_proxy": 1,
+        "credentials": [
+            {
+                "min_interval_seconds": float("inf"),
+                "api_url": "PRIVATE",
+                "PRIVATE": 0,
+                "max_concurrency": False,
+                "rate_limits": [
+                    False,
+                    {"period_seconds": 10**400, "requests": False},
+                    {"PRIVATE": 1, "SECOND_PRIVATE": 2},
+                    {"requests": 0},
+                ],
+                "api_key_env": "   ",
+            },
+            {"api_key_env": "TAVILY_KEY", "api_url": "https://two.test", "rate_limits": {}},
+        ],
+    }
+    result = collect_config(data, builtin_definitions(), EXAMPLE_ENV)
+    assert result.config is None
+    p = "providers.deepseek"
+    m = f"{p}.credentials[0]"
+    assert [i.path for i in result.issues] == [
+        f"{p}.credential_strategy",
+        f"{p}.use_proxy",
+        f"{m}.min_interval_seconds",
+        f"{m}.api_url",
+        m,
+        f"{m}.max_concurrency",
+        f"{m}.rate_limits[0]",
+        f"{m}.rate_limits[1].period_seconds",
+        f"{m}.rate_limits[1].requests",
+        f"{m}.rate_limits[2]",
+        f"{m}.rate_limits[2]",
+        f"{m}.rate_limits[2].requests",
+        f"{m}.rate_limits[2].period_seconds",
+        f"{m}.rate_limits[3].requests",
+        f"{m}.rate_limits[3].period_seconds",
+        f"{m}.api_key_env",
+        f"{p}.credentials[1].rate_limits",
+    ]
+    assert "PRIVATE" not in repr(result)

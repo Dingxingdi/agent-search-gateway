@@ -1053,3 +1053,41 @@ def test_instance_resolver_validates_defaults_with_each_contact() -> None:
     assert "credentials[1]" in failure.value.message
     assert "PRIVATE" not in failure.value.message
     assert failure.value.__context__ is None
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_member_query_conflicts_keep_both_source_paths(enabled: bool) -> None:
+    from agent_search_gateway.config.resolve import collect_config
+    from tests.support.instance_config import EXAMPLE_ENV, EXAMPLE_TOML
+
+    data = tomllib.loads(EXAMPLE_TOML)
+    row = {
+        "interface": "web",
+        "endpoint": "search",
+        "extra_body": {"tenant": "PRIVATE"},
+        "enabled": enabled,
+    }
+    url = "https://one.test/?ten%61nt=PRIVATE"
+    member = {"search_api_url": url, "fetch_api_url": "https://two.test"}
+    data["providers"]["tinyfish"] = {
+        "instances": [dict(row, name="a"), dict(row, name="b")],
+        "credentials": [
+            False,
+            {**member, "api_key_env": "MISSING"},
+            {**member, "api_key_env": "TAVILY_KEY"},
+        ],
+    }
+    result = collect_config(data, builtin_definitions(), EXAMPLE_ENV)
+    members = "providers.tinyfish.credentials"
+    expected = [(f"{members}[0]", None)]
+    if enabled:
+        expected.append((f"{members}[1].api_key_env", None))
+    assert [(i.path, i.related) for i in result.issues] == [
+        *expected,
+        *[
+            (f"providers.tinyfish.instances[{i}].extra_body", f"{members}[{j}]")
+            for i in (0, 1)
+            for j in (1, 2)
+        ],
+    ]
+    assert result.config is None and "PRIVATE" not in repr(result)

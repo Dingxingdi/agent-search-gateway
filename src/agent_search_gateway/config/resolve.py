@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from ..contracts.instances import InstanceKey, ProviderDefinition
 from ..credentials.retry import RetryPolicy
-from .connections import ResolvedProvider, bind_connections
+from .connections import ResolvedProvider, validate_connections
 from .declarations import validate_declarations
 from .diagnostics import ConfigIssue, Validation
 from .loader import ResolvedInputLimits, validate_globals
@@ -25,6 +25,8 @@ class ResolvedConfig:
 @dataclass(frozen=True, slots=True)
 class DependencyTargets:
     """Locally checkable dependencies from validated portions of the configuration."""
+
+    http_modes: tuple[bool, ...] = ()  # Distinct use_proxy values in declaration order.
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,11 +68,10 @@ def _validate(
     pools = validate_processing_pools(data, facts, validation)
     if not facts.providers_readable:
         return ValidationResult(validation.issues, None)
-    providers = validation.check(
-        "providers", "credentials", bind_connections, data, facts.providers, catalog, environ
-    )
+    providers, modes = validate_connections(data, facts.providers, catalog, environ, validation)
+    targets = DependencyTargets(http_modes=modes)
     if validation.issues:
-        return ValidationResult(validation.issues, None)
+        return ValidationResult(validation.issues, None, targets)
     assert retry is not None and limits is not None
-    assert order is not None and pools is not None and providers is not None
-    return ValidationResult((), ResolvedConfig(providers, order, pools, retry, limits))
+    assert order is not None and pools is not None
+    return ValidationResult((), ResolvedConfig(providers, order, pools, retry, limits), targets)

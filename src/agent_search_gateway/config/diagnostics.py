@@ -40,7 +40,7 @@ class Validation:
 
     def __init__(self, mode: Literal["first", "collect"]) -> None:
         self.mode = mode
-        self._issues: dict[tuple[str, str, int | None], ConfigIssue] = {}
+        self._issues: dict[tuple[str, str, str | None, int | None], ConfigIssue] = {}
         self.explained: dict[str, set[str]] = {}
 
     def explain(self, table: str, key: str, reason: str) -> None:
@@ -59,7 +59,7 @@ class Validation:
     def add(self, issue: ConfigIssue, *, position: int | None = None) -> None:
         if self.mode == "first":
             raise ConfigFailure(ErrorCode.CONFIG_ERROR, issue.message)
-        self._issues.setdefault((issue.path, issue.rule, position), issue)
+        self._issues.setdefault((issue.path, issue.rule, issue.related, position), issue)
 
     def unknown(self, path: str, position: int, allowed: Iterable[str]) -> None:
         reason = f"{path} only accepts {', '.join(sorted(allowed))}"

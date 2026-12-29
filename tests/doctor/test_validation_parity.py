@@ -273,3 +273,134 @@ async def test_invalid_fetch_tables_do_not_imply_empty_pools(tmp_path: Path) -> 
     source = "fetch = false\nfetch_llm = false\n" + EXAMPLE_TOML.split("[fetch]")[0]
     failures = await _failures(tmp_path, source)
     assert failures == ["fetch must be a table", "fetch_llm must be a table"]
+
+
+async def test_independent_member_failures_keep_their_declared_indices(tmp_path: Path) -> None:
+    failures = await _failures(
+        tmp_path,
+        EXAMPLE_TOML
+        + """
+        [providers.deepseek]
+        instances = [{name="a", endpoint="search", interface="web"}]
+        credentials = [
+            false,
+        {api_url="https://a",rate_limits=[{requests=true,period_seconds=2}],api_key_env="MISSING"},
+            {api_url="PRIVATE", api_key_env="TAVILY_KEY"},
+        ]
+
+        [providers.crossref]
+        instances = [{name="b", endpoint="works", interface="academic"}]
+        credentials = [{contact_email_env="PRIVATE@example.test"}]
+        """,
+    )
+    members = "providers.deepseek.credentials"
+    assert failures == [
+        f"{members}[0] must be a table",
+        f"{members}[1].rate_limits[0].requests must be a positive integer",
+        f"{members}[1].api_key_env: environment variable MISSING is required",
+        f"{members}[2].api_url must be a non-empty HTTP(S) URL",
+        "providers.crossref.credentials[0].contact_email_env: environment variable is required",
+    ]
+
+
+def test_only_active_members_need_credentials_and_explicit_references() -> None:
+    data = tomllib.loads(EXAMPLE_TOML)
+    providers = data["providers"]
+    providers["semantic_scholar"] = {
+        "instances": [{"name": "a", "endpoint": "paper_search", "interface": "academic"}],
+        "credentials": [{}, {"api_key_env": "EMPTY"}],
+    }
+    providers["unpaywall"] = {
+        "instances": [{"name": "b", "endpoint": "doi", "interface": "resolve"}],
+        "credentials": [{}, {"contact_email_env": "EMPTY"}],
+    }
+    providers["tinyfish"] = {
+        "instances": [{"name": "c", "endpoint": "search", "interface": "web"}],
+        "credentials": [{}, {}],
+    }
+    providers["deepseek"] = {
+        "instances": [{"name": "d", "endpoint": "search", "interface": "web"}],
+    }
+    catalog = builtin_definitions()
+    result = collect_config(data, catalog, {**EXAMPLE_ENV, "EMPTY": ""})
+    assert [issue.path for issue in result.issues] == [
+        "providers.semantic_scholar.credentials[1].api_key_env",
+        "providers.unpaywall.credentials[0].contact_email_env",
+        "providers.unpaywall.credentials[1].contact_email_env",
+        "providers.tinyfish.credentials[0].fetch_api_url",
+        "providers.tinyfish.credentials[0].search_api_url",
+        "providers.tinyfish.credentials[0].api_key_env",
+        "providers.tinyfish.credentials[1].fetch_api_url",
+        "providers.tinyfish.credentials[1].search_api_url",
+        "providers.tinyfish.credentials[1].api_key_env",
+        "providers.deepseek.credentials",
+    ]
+    for name in ("semantic_scholar", "unpaywall", "tinyfish", "deepseek"):
+        providers[name]["instances"][0]["enabled"] = False
+    resolved = resolve_config(data, catalog, EXAMPLE_ENV)
+    assert all(not provider.credentials for provider in resolved.providers[-4:])
+
+
+def test_dependency_targets_require_a_known_active_http_mode() -> None:
+    data = tomllib.loads(EXAMPLE_TOML)
+    providers = data["providers"]
+    for name in ("tavily", "valyu", "jina", "openai_main"):
+        providers[name]["use_proxy"] = False
+    providers["deepseek"] = {"use_proxy": True}
+    catalog = builtin_definitions()
+    result = collect_config(data, catalog, EXAMPLE_ENV)
+    assert result.config is not None
+    assert result.targets.http_modes == (False,)
+
+    providers["openai_main"]["use_proxy"] = True
+    providers["openai_main"]["credentials"] = []
+    result = collect_config(data, catalog, EXAMPLE_ENV)
+    assert result.config is None
+    assert result.targets.http_modes == (False, True)
+    providers["openai_main"]["use_proxy"] = "PRIVATE"
+    assert collect_config(data, catalog, EXAMPLE_ENV).targets.http_modes == (False,)
+
+
+async def test_invalid_member_locations_are_explained_once(tmp_path: Path) -> None:
+    failures = await _failures(
+        tmp_path,
+        EXAMPLE_TOML
+        + """
+        [providers.apify]
+        [[providers.apify.credentials]]
+        credential_strategy = "PRIVATE"
+        fetch_api_url = "https://PRIVATE.test/#bad"
+        search_api_url = "https://PRIVATE.test/#bad"
+        api_key_env = "NOT_SET"
+        """,
+    )
+    member = "providers.apify.credentials[0]"
+    assert failures == [
+        f"{member}.credential_strategy belongs in providers.apify.",
+        f"{member}.fetch_api_url is invalid",
+        f"{member}.search_api_url is invalid",
+    ]
+
+
+async def test_misplaced_references_do_not_create_missing_member_errors(tmp_path: Path) -> None:
+    failures = await _failures(
+        tmp_path,
+        EXAMPLE_TOML
+        + """
+        [providers.openalex]
+        instances = [{name="a", endpoint="works", interface="academic"}]
+        api_key_env = "PRIVATE"
+        credentials = [{}, {contact_email_env="MISSING"}]
+
+        [providers.unpaywall]
+        instances = [{name="b", endpoint="doi", interface="resolve"}]
+        contact_email_env = "PRIVATE"
+        credentials = [{}]
+        """,
+    )
+    assert [message.split()[0] for message in failures] == [
+        "providers.openalex.api_key_env",
+        "providers.unpaywall.contact_email_env",
+        "providers.openalex.credentials[1].contact_email_env:",
+    ]
+    assert "PRIVATE" not in repr(failures)

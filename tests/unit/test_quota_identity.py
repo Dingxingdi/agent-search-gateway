@@ -516,3 +516,59 @@ def test_instance_anonymous_quota_uses_normalized_open_websearch_base_only() -> 
     assert left.options["query_fields"] == ("ti", "abs")
     assert left.quota_ref is right.quota_ref
     assert left.quota_ref is not first.quota_ref
+
+
+def test_quota_conflicts_ignore_invalid_policy_and_unresolved_identities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tomllib
+
+    from agent_search_gateway.config.resolve import collect_config
+    from agent_search_gateway.credentials.quota import QuotaIndex
+    from tests.support.instance_config import EXAMPLE_ENV, EXAMPLE_TOML
+
+    cleared = []
+    clear = QuotaIndex.clear
+
+    def record_clear(index: QuotaIndex) -> None:
+        clear(index)
+        cleared.append(index)
+
+    monkeypatch.setattr(QuotaIndex, "clear", record_clear)
+    data = tomllib.loads(EXAMPLE_TOML)
+    providers = data["providers"]
+    providers["semantic_scholar"] = {
+        "instances": [{"name": "a", "endpoint": "paper_search", "interface": "academic"}],
+        "credentials": [
+            {"max_concurrency": False},
+            {"api_key_env": "MISSING"},
+            {"max_concurrency": 1},
+            {"max_concurrency": 2},
+            {"api_key_env": "ALIAS", "max_concurrency": 3},
+        ],
+    }
+    providers["open_websearch"] = _web(
+        {"api_url": "PRIVATE"},
+        {"api_url": "HTTPS://FIRST.test:443/path/?token=PRIVATE", "max_concurrency": 1},
+        {"api_url": "https://first.test/path", "max_concurrency": 2},
+    )
+    env = {**EXAMPLE_ENV, "ALIAS": EXAMPLE_ENV["OPENAI_KEY"]}
+    result = collect_config(data, builtin_definitions(), env)
+    assert result.config is None and len(cleared) == 1
+    scholar = "providers.semantic_scholar.credentials"
+    web = "providers.open_websearch.credentials"
+    assert [issue.path for issue in result.issues] == [
+        f"{scholar}[0].max_concurrency",
+        f"{scholar}[1].api_key_env",
+        f"{scholar}[3]",
+        f"{scholar}[4]",
+        f"{web}[0].api_url",
+        f"{web}[2]",
+    ]
+    assert [i.message for i in result.issues if i.rule == "quota"] == [
+        f"{scholar}[2] and {scholar}[3] disagree on max_concurrency",
+        f"providers.openai_main.credentials[0] and {scholar}[4] disagree on max_concurrency",
+        f"{web}[1] and {web}[2] disagree on max_concurrency",
+    ]
+    assert "PRIVATE" not in repr(result)
+    assert EXAMPLE_ENV["OPENAI_KEY"] not in repr(result)

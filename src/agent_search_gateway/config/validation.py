@@ -76,21 +76,33 @@ def _check_keys(
 ) -> None:
     if validation is None:
         validation = Validation("first")
-    explained = validation.explained.get(label, set())
     for position, key in enumerate(table):
-        if key in allowed or key in explained:
-            continue
-        path = f"{label}.{key}" if key in _DIAGNOSTIC_FIELDS else label
-        if key == "default_max_concurrency":
-            validation.check(path, "removed", _reject_removed_default_limit, table, label)
-            continue
-        if credential and key not in {"api_key_env", "contact_email_env"}:
-            reason = f"{path} contains an unknown credential option"
-        elif key in _DIAGNOSTIC_FIELDS:
-            reason = f"{path} is not supported"
-        else:
-            reason = f"{label} contains an unknown config key"
-        validation.add(ConfigIssue(path, "unknown_key", reason), position=position)
+        if key not in allowed:
+            _unsupported_key(table, key, label, position, validation, credential=credential)
+
+
+def _unsupported_key(
+    table: Mapping[str, object],
+    key: str,
+    label: str,
+    position: int,
+    validation: Validation,
+    *,
+    credential: bool = False,
+) -> None:
+    if key in validation.explained.get(label, set()):
+        return
+    path = f"{label}.{key}" if key in _DIAGNOSTIC_FIELDS else label
+    if key == "default_max_concurrency":
+        validation.check(path, "removed", _reject_removed_default_limit, table, label)
+        return
+    if credential and key not in {"api_key_env", "contact_email_env"}:
+        reason = f"{path} contains an unknown credential option"
+    elif key in _DIAGNOSTIC_FIELDS:
+        reason = f"{path} is not supported"
+    else:
+        reason = f"{label} contains an unknown config key"
+    validation.add(ConfigIssue(path, "unknown_key", reason), position=position)
 
 
 def _reject_removed_default_limit(table: Mapping[str, object], label: str) -> None:
@@ -155,39 +167,60 @@ def _numeric_table(
     return counts, durations
 
 
+class CredentialLimits:
+    """Collect independent dimensions without applying an invalid policy to a quota."""
+
+    def __init__(self) -> None:
+        self.capacity: int | None = None
+        self.interval: float | None = None
+        self.windows: tuple[ResolvedRateWindow, ...] = ()
+        self.valid = True
+
+    def check(self, key: str, value: object, label: str, validation: Validation) -> None:
+        path = f"{label}.{key}"
+        before = validation.issue_count
+        if key == "max_concurrency":
+            self.capacity = validation.check(path, "positive_int", _positive_int, value, path)
+        elif key == "min_interval_seconds":
+            self.interval = validation.check(path, "positive_float", _positive_float, value, path)
+        elif key == "rate_limits":
+            self.windows = _rate_windows(value, path, validation)
+        if validation.issue_count != before:
+            self.valid = False
+
+    @property
+    def policy(self) -> ResolvedRatePolicy:
+        return ResolvedRatePolicy(self.windows, self.interval)
+
+
+def _rate_windows(
+    value: object, label: str, validation: Validation
+) -> tuple[ResolvedRateWindow, ...]:
+    rows = validation.table_array(value, label)
+    windows = []
+    for index, row in enumerate(rows or ()):
+        path = f"{label}[{index}]"
+        fields = _numeric_table(
+            row, path, validation, integers=("requests",), seconds=("period_seconds",)
+        )
+        if not isinstance(row, dict):
+            continue
+        for key in ("requests", "period_seconds"):
+            if key not in row:
+                missing = f"{path}.{key}"
+                validation.add(ConfigIssue(missing, "required", f"{missing} is required"))
+        if fields is not None and "requests" in row and "period_seconds" in row:
+            counts, durations = fields
+            windows.append(ResolvedRateWindow(counts["requests"], durations["period_seconds"]))
+    return tuple(windows)
+
+
 def _resolve_credential_limits(
     table: Mapping[str, object], label: str
 ) -> tuple[int | None, ResolvedRatePolicy]:
-    capacity = (
-        _positive_int(table["max_concurrency"], f"{label}.max_concurrency")
-        if "max_concurrency" in table
-        else None
-    )
-    return capacity, _resolve_rate_policy(table, label)
-
-
-def _resolve_rate_policy(table: Mapping[str, object], label: str) -> ResolvedRatePolicy:
-    raw_windows = table.get("rate_limits", [])
-    if not isinstance(raw_windows, list):
-        raise _config_error(f"{label}.rate_limits must be an array of tables")
-    windows: list[ResolvedRateWindow] = []
-    for index, raw_window in enumerate(raw_windows):
-        window_label = f"{label}.rate_limits[{index}]"
-        window = _require_mapping(raw_window, window_label)
-        if set(window) - {"requests", "period_seconds"}:
-            raise _config_error(f"{window_label} only accepts requests and period_seconds")
-        for key in ("requests", "period_seconds"):
-            if key not in window:
-                raise _config_error(f"{window_label}.{key} is required")
-        windows.append(
-            ResolvedRateWindow(
-                _positive_int(window["requests"], f"{window_label}.requests"),
-                _positive_float(window["period_seconds"], f"{window_label}.period_seconds"),
-            )
-        )
-    interval = (
-        _positive_float(table["min_interval_seconds"], f"{label}.min_interval_seconds")
-        if "min_interval_seconds" in table
-        else None
-    )
-    return ResolvedRatePolicy(tuple(windows), interval)
+    validation = Validation("first")
+    limits = CredentialLimits()
+    for key, value in table.items():
+        if key in _LIMIT_FIELDS:
+            limits.check(key, value, label, validation)
+    return limits.capacity, limits.policy
