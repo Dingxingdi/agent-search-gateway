@@ -2,7 +2,11 @@
 
 import asyncio
 import json
+import logging
+import os
 from collections.abc import Iterator
+from functools import partial
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -10,17 +14,23 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from agent_search_gateway.errors import UNAVAILABLE_MESSAGE
+from agent_search_gateway.daemon.server import ForegroundDaemon
+from agent_search_gateway.doctor import run_doctor
+from agent_search_gateway.errors import UNAVAILABLE_MESSAGE, ConfigFailure
+from agent_search_gateway.observability import DiagnosticText, configure_debug_logging
+from agent_search_gateway.runtime import Runtime
 from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.storage.url_store import URLStatus
 from agent_search_gateway.url_normalization import normalize_url
-from tests.acceptance.test_gateway_workflows import _filtering_cli
+from tests.acceptance.test_gateway_workflows import _filtering_cli, _running_daemon
 from tests.acceptance.test_search_cost_arxiv_proxy_cli import (
     _completion,
     _gateway,
     web_fetch_instances,
 )
-from tests.support.agent_cli import write_fake_cli
+from tests.support.agent_cli import process_is_alive, write_fake_cli
+from tests.support.agent_search import web_markdown
+from tests.support.instance_config import PROCESSOR_TOML, PUBLIC_POOL_TOML
 from tests.support.unified_search import cli
 
 _URL = "https://example.test/article"
@@ -400,3 +410,248 @@ async def test_search_only_body_resumes_at_safety_and_keeps_focus_request_local(
         assert _text(await client.call_tool("fetch", {"url": _URL})) == "Clean article"
         assert runtime.store.get(key) is ready
         assert calls == ["/search", "judge", "content_clean", "safety", "safety", "focus_summary"]
+
+
+def _check_channel(channel: str, content: str) -> None:
+    # Report only the channel and the category, even when pytest rewrites assertions.
+    for label, marker in {
+        "key": "synthetic-key",
+        "contact": "synthetic-contact",
+        "proxy": "synthetic-proxy",
+        "query": "synthetic-query",
+        "executable": "synthetic-command",
+        "argument": "72.987s",
+        "member A": "synthetic-first",
+        "member B": "synthetic-second",
+        "environment": "MEMBER_ONLY_",
+        "echo": "synthetic-echo",
+        "unknown": "synthetic-unknown",
+        "control": "\nforged-line",
+        "options": "synthetic-option",
+        "model": "synthetic-model",
+        "prompt": "synthetic-prompt",
+    }.items():
+        if marker in content:
+            pytest.fail(f"Leaked {label} in {channel}", pytrace=False)
+
+
+def _mixed_configuration(home: Path) -> str:
+    for member in ("A", "B"):
+        write_fake_cli(
+            home,
+            f"""
+            member = {member!r}
+            names = [k for k in os.environ if k.startswith("MEMBER_ONLY_")]
+            own = "MEMBER_ONLY_" + member
+            with Path({str(home / "launches")!r}).open("a") as log:
+                print(json.dumps([member, names == [own], os.getpid(), os.getcwd()]), file=log)
+            value = os.environ[own]
+            if member == "A":
+                sys.stderr.write("synthetic-echo " + repr(sys.argv))
+                message = "invalid " + " ".join(sys.argv[5:7]) + " " + value
+                print(json.dumps({{"status": "ERROR", "error": {{"message": message}}}}))
+            else:
+                print(json.dumps({{"status": "SUCCESS", "response": {web_markdown()!r},
+                    "details": value + " synthetic-key synthetic-contact@example.test",
+                    "url": "https://user:synthetic-proxy@doi.test/?q=synthetic-query"}}))
+            """,
+            name=f"synthetic-command-{member}",
+        )
+    return (
+        PROCESSOR_TOML
+        + PUBLIC_POOL_TOML
+        + """
+    [retry]
+    max_attempts = 1
+    [[providers.local.instances]]
+    name = "online"
+    interface = "web"
+    protocol = "openai"
+    endpoint = "chat_completions"
+    model = "public"
+    extra_body = {user = "synthetic-option"}
+    [[providers.unpaywall.credentials]]
+    contact_email_env = "CONTACT"
+    api_url = "https://doi.test/?q=synthetic-query"
+    [[providers.unpaywall.instances]]
+    name = "doi"
+    interface = "resolve"
+    endpoint = "doi"
+    [providers.antigravity]
+    credential_strategy = "fill_first"
+    [[providers.antigravity.credentials]]
+    command = "synthetic-command-A"
+    timeout_seconds = 72.987
+    pass_env = ["MEMBER_ONLY_A"]
+    [[providers.antigravity.credentials]]
+    command = "synthetic-command-B"
+    timeout_seconds = 5
+    pass_env = ["MEMBER_ONLY_B"]
+    [[providers.antigravity.instances]]
+    name = "web"
+    interface = "web"
+    [[providers.antigravity.instances]]
+    name = "hidden\\nforged-line"
+    interface = "web"
+    enabled = false
+    """
+    )
+
+
+async def _check_mixed_frontends(home: Path, paths: RuntimePaths) -> None:
+    from mcp import types
+    from mcp.shared.exceptions import MCPError
+
+    from tests.mcp._support import http_frontend
+    from tests.mcp.test_stdio import _text
+
+    async with http_frontend(home) as client:
+        code, out, err = await _filtering_cli(paths, ["status"])
+        _check_channel("CLI status", out + err)
+        assert code == 0 and not err
+        assert 'provider="antigravity" type=agent instance="web" interface=web\n' in out
+        assert not any(s in out for s in ("credential", "command", "pass_env", "timeout_seconds"))
+        status = await client.call_tool("status")
+        _check_channel("MCP status", repr(status))
+        public = json.loads(_text(status))["providers"]
+        assert public["antigravity"] == {
+            "type": "agent",
+            "instances": {"web": {"interface": "web"}},
+        }
+        assert not (home / "launches").exists()
+        code, out, err = await _filtering_cli(paths, ["search", "--question", "graph"])
+        _check_channel("CLI search", out + err)
+        assert code == 0 and not err
+        row = Path(out.strip()).read_text()
+        _check_channel("CLI result", row)
+        result = await client.call_tool("search", {"question": "graph"})
+        _check_channel("MCP search", repr(result))
+        assert _text(result) == row
+        assert json.loads(row)["abstract"] == "Agent result"
+
+        entry = {"instance": "web", "extra_body": {"model": "synthetic-model"}}
+        bad = {"antigravity": [entry]}
+        args = {"question": "synthetic-prompt", "providers": bad}
+        argv = ["search", "--question", "synthetic-prompt", "--providers", json.dumps(bad)]
+        code, out, err = await _filtering_cli(paths, argv)
+        _check_channel("CLI rejection", out + err)
+        assert code == 1 and not out
+        with pytest.raises(MCPError) as rejected:
+            await client.call_tool("search", args)
+        _check_channel("MCP rejection", repr(rejected.value))
+        if rejected.value.__cause__ is not None or rejected.value.__context__ is not None:
+            pytest.fail("MCP error retained an exception chain", pytrace=False)
+        assert rejected.value.code == types.INVALID_PARAMS
+
+
+async def test_mixed_debug_start_never_exposes_member_settings(
+    home: Path, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pytest.importorskip("mcp")
+    paths = RuntimePaths.from_home(home)
+    paths.config_file.parent.mkdir(parents=True)
+    source = _mixed_configuration(home)
+    env = {
+        "HOME": str(home),
+        "PATH": str(home),
+        "POST_KEY": "synthetic-key",
+        "CONTACT": "synthetic-contact@example.test",
+        "HTTPS_PROXY": "http://user:synthetic-proxy@proxy.test",
+        "MEMBER_ONLY_A": "synthetic-first",
+        "MEMBER_ONLY_B": "synthetic-second",
+    }
+    clients: list[httpx.AsyncClient] = []
+    requests: list[bool] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content)["user"] == "synthetic-option")
+        return httpx.Response(400, json={"error": {"message": request.content.decode()}})
+
+    def factory(**kwargs: object) -> httpx.AsyncClient:
+        client = httpx.AsyncClient(transport=httpx.MockTransport(respond), trust_env=False)
+        clients.append(client)
+        return client
+
+    logger = logging.getLogger("agent_search_gateway")
+    stream = StringIO()
+    session = configure_debug_logging(paths.debug_log_file, stderr=stream)
+    logger.addHandler(caplog.handler)
+    try:
+        with patch.dict(os.environ, env, clear=True):
+            paths.config_file.write_text(source + "\nsynthetic-unknown = true\n")
+            with pytest.raises(ConfigFailure) as failure:
+                async with asyncio.timeout(5):
+                    await ForegroundDaemon(paths, environ=env).start()
+            error = failure.value
+            _check_channel("startup", str(error))
+            if error.__cause__ is not None or error.__context__ is not None:
+                pytest.fail("Startup failure retained an exception chain", pytrace=False)
+            assert "providers.antigravity.instances[1]" in error.message
+            paths.config_file.write_text(source)
+            report = await run_doctor(paths, environ=env)
+            _check_channel("report", repr(report))
+            assert report.exit_code == 0
+            for argv in (["doctor"], ["doctor", "--verbose"]):
+                code, out, err = await _filtering_cli(paths, argv)
+                _check_channel("doctor", out + err)
+                assert code == 0 and not err
+            assert r"name=hidden\nforged-line, enabled=false" in out
+            assert "providers.antigravity.credentials[1]" in out
+            assert "environment variable CONTACT is set" in out
+            daemon = ForegroundDaemon(paths, environ=env, debug=True, logging_session=session)
+            build = partial(Runtime.build, http_client_factory=factory)
+            with patch.object(Runtime, "build", build):
+                async with _running_daemon(daemon):
+                    await _check_mixed_frontends(home, paths)
+    finally:
+        logger.removeHandler(caplog.handler)
+        session.close()
+
+    for key in ("MEMBER_ONLY_A", "MEMBER_ONLY_B"):
+        if session._redactor.redact(env[key]) != env[key]:
+            pytest.fail("Member environment retained in the daemon redactor", pytrace=False)
+    _check_channel("debug log", paths.debug_log_file.read_text())
+    _check_channel("debug stream", stream.getvalue())
+    stdout, stderr = capsys.readouterr()
+    _check_channel("stdout", stdout)
+    _check_channel("stderr", stderr)
+    events = [
+        (vars(record)["gateway_event"], vars(record)["gateway_fields"])
+        for record in caplog.records
+        if hasattr(record, "gateway_event")
+    ]
+    for event, fields in events:
+        _check_channel(event, repr(fields))
+        for field in fields.values():
+            if isinstance(field, DiagnosticText):
+                _check_channel(event, field.text)
+    diagnostics = [fields for event, fields in events if event == "agent_process_diagnostic"]
+    assert [(row["credential_index"], row["reason"]) for row in diagnostics] == [
+        (0, "terminal_status_failure"),
+        (1, "success"),
+    ] * 2
+    assert all(row["stage"] == "agent_process" and row["elapsed_ms"] >= 0 for row in diagnostics)
+    assert all(row["provider"] == "antigravity" and row["instance"] == "web" for row in diagnostics)
+    chosen = [
+        fields["credential_index"]
+        for event, fields in events
+        if event == "credential_selected" and fields["provider"] == "antigravity"
+    ]
+    assert chosen == [0, 1] * 2
+    assert [f["credential_index"] for e, f in events if e == "credential_fallback"] == [0, 0]
+    previews = [fields for event, fields in events if event == "upstream_body_preview"]
+    private = [fields for fields in previews if fields["provider"] == "local"]
+    assert len(private) == 2
+    assert all(p["request_body_preview"] is p["response_body_preview"] is None for p in private)
+    replies = [p["response_body_preview"] for p in previews if p["provider"] == "antigravity"]
+    assert [reply is None for reply in replies] == [True, False] * 2
+    assert all("Agent result" in reply and "<redacted>" in reply for reply in replies[1::2])
+    sessions = [event for event, _ in events if event.startswith("session_")]
+    assert sessions == ["session_started", "session_stopped"]
+    launches = [json.loads(line) for line in (home / "launches").read_text().splitlines()]
+    assert [member for member, *_ in launches] == ["A", "B"] * 2
+    for _, isolated, pid, cwd in launches:
+        assert isolated and not process_is_alive(pid) and not Path(cwd).exists()
+    assert requests == [True, True]
+    assert clients and all(client.is_closed for client in clients)
+    assert not paths.socket_file.exists()

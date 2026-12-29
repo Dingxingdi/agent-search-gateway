@@ -307,7 +307,7 @@ class ForegroundDaemon:
             self._logging_session.add_secrets(
                 secret
                 for provider in config.providers
-                if provider.active
+                if provider.active and provider.kind != "agent"
                 for credential in provider.credentials
                 if isinstance(credential, ResolvedCredential)
                 for secret in (credential.api_key, credential.contact_email)

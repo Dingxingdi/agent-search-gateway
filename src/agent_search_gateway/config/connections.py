@@ -480,7 +480,9 @@ def _agent_member(
                 reason = f"{label} must be an array of environment variable names"
                 validation.add(ConfigIssue(label, "pass_env", reason))
         else:
-            _unsupported_key(member, key, path, position, validation, credential=True)
+            _unsupported_key(
+                member, key, path, position, validation, credential=True, allowed=_AGENT_FIELDS
+            )
     if validation.issue_count != before or path in validation.explained:
         return command, None
     assert timeout is not None and command is not None

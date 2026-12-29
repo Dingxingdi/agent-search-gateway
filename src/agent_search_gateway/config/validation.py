@@ -108,8 +108,12 @@ def _unsupported_key(
     validation: Validation,
     *,
     credential: bool = False,
+    allowed: set[str] | None = None,
 ) -> None:
     if key in validation.explained.get(label, set()):
+        return
+    if key not in _DIAGNOSTIC_FIELDS and allowed is not None:
+        validation.unknown(label, position, allowed)
         return
     path = f"{label}.{key}" if key in _DIAGNOSTIC_FIELDS else label
     if key == "default_max_concurrency":

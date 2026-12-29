@@ -83,14 +83,20 @@ def _reject_constant(value: str) -> None:
     raise ValueError("Nonstandard JSON constant")
 
 
-def _echoes_argv(output: bytes | bytearray) -> bool:
-    # Both switches are mandatory even for an unpinned launch. They survive quoting
-    # in JSON, shell commands and Python list representations of the argument list.
-    return b"--output-format" in output and b"--print-timeout" in output
+def _echoes_argv(output: bytes | bytearray, timeout: bytes | None = None) -> bool:
+    # A parser can echo just the offending option and its value. Match the actual
+    # launch value so mentioning a single switch in ordinary prose remains safe.
+    return b"--print-timeout" in output and (
+        b"--output-format" in output or (timeout is not None and timeout in output)
+    )
 
 
 def _decode_terminal_response(
-    stdout: bytes | bytearray, returncode: int, *, diagnostics: dict[str, object] | None = None
+    stdout: bytes | bytearray,
+    returncode: int,
+    *,
+    diagnostics: dict[str, object] | None = None,
+    timeout: bytes | None = None,
 ) -> str:
     if returncode != 0:
         raise _execution_failure("nonzero_exit")
@@ -105,7 +111,9 @@ def _decode_terminal_response(
         )
     # A failed CLI can repeat the entire command in its error message, which is
     # recorded separately from the optional stdout preview.
-    private = agent_model_is_private() or (envelope["status"] != "SUCCESS" and _echoes_argv(stdout))
+    private = agent_model_is_private() or (
+        envelope["status"] != "SUCCESS" and _echoes_argv(stdout, timeout)
+    )
     if diagnostics is not None:
         diagnostics.update(
             best_effort_diagnostics(
@@ -411,6 +419,7 @@ async def run_antigravity(
     timeout_argument = format(Decimal(str(timeout_seconds)), "f")
     if "." in timeout_argument:
         timeout_argument = timeout_argument.rstrip("0").rstrip(".")
+    timeout_value = f"{timeout_argument}s"
     argv = [
         command,
         "-p",
@@ -418,7 +427,7 @@ async def run_antigravity(
         "--output-format",
         "json",
         "--print-timeout",
-        f"{timeout_argument}s",
+        timeout_value,
     ]
     if model is not None:
         argv.extend(["--model", model])
@@ -432,7 +441,7 @@ async def run_antigravity(
             process: asyncio.subprocess.Process | None = None
             stdout_count, stderr_count = _ByteCount(), _ByteCount()
             diagnostics: dict[str, object] = {}
-            env_redactor = SecretRedactor()
+            launch_redactor = SecretRedactor((SecretValue(command),))
             failure: ExecutionFailure | None = None
             cancelled = False
 
@@ -471,7 +480,7 @@ async def run_antigravity(
                 # Scrub before the failure can carry reflected text into another event.
                 for key, value in fields.items():
                     if isinstance(value, DiagnosticText):
-                        fields[key] = value.redacted(env_redactor)
+                        fields[key] = value.redacted(launch_redactor)
                 if failure is not None:
                     failure.diagnostics = fields
                 log_event(
@@ -497,11 +506,9 @@ async def run_antigravity(
                 try:
                     env = _curated_environment(pass_env)
                     # Use this launch's snapshot without registering values process-wide.
-                    env_redactor.add_secrets(SecretValue(env[k]) for k in pass_env if k in env)
+                    launch_redactor.add_secrets(SecretValue(env[k]) for k in pass_env if k in env)
                     if acquire_rate_permit is not None:
                         await acquire_rate_permit()
-                except RateLimitWaitTimeout:
-                    raise _execution_failure("rate_limit_wait_timeout") from None
                 finally:
                     if not ready.done():
                         ready.set_result(None)
@@ -546,8 +553,13 @@ async def run_antigravity(
                     tasks.extend((stdout, stderr, wait))
                     await asyncio.gather(*tasks)
                     response = _decode_terminal_response(
-                        stdout_capture, wait.result(), diagnostics=diagnostics
+                        stdout_capture,
+                        wait.result(),
+                        diagnostics=diagnostics,
+                        timeout=timeout_value.encode(),
                     )
+            except RateLimitWaitTimeout:
+                failure = _execution_failure("rate_limit_wait_timeout")
             except TimeoutError:
                 failure = _execution_failure("timeout")
             except OSError as exc:
@@ -587,11 +599,13 @@ async def run_antigravity(
                                 transport="agent_cli",
                                 prepared_body=prepared,
                                 response_body=lambda: (
-                                    None if _echoes_argv(stdout_capture) else bytes(stdout_capture)
+                                    None
+                                    if _echoes_argv(stdout_capture, timeout_value.encode())
+                                    else bytes(stdout_capture)
                                 ),
                                 response_body_bytes=stdout_count.observed,
                                 response_incomplete=stdout_incomplete,
-                                extra_redactor=env_redactor,
+                                extra_redactor=launch_redactor,
                             )
             # Raise outside handlers so errors cannot expose argv or OS details via context.
             if failure is not None:
