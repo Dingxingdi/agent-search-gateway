@@ -1,9 +1,12 @@
 """Offline coverage for live probe response validation and LLM configuration."""
 
+import asyncio
 import json
+import os
 from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import httpx
@@ -24,6 +27,8 @@ from tests.integration.test_live_rate_limits_and_inputs import (
     _agent_reply_error,
     _llm_probe_settings,
 )
+from tests.support import live_config
+from tests.support.agent_cli import read_cli_events, write_recording_cli
 from tests.support.http import llm_text_response
 from tests.support.live_config import key_env
 
@@ -60,9 +65,95 @@ async def test_missing_service_settings_report_no_attempts(
         await langsearch.test_live_langsearch_search(tmp_path)
     with pytest.raises(pytest.skip.Exception, match="OPEN_WEBSEARCH_API_URL.*zero attempts"):
         await web_smoke.test_live_search_returns_valid_urls("open_websearch")
-    monkeypatch.setattr(inputs, "shutil", SimpleNamespace(which=lambda _: None))
+    monkeypatch.setattr(live_config, "shutil", SimpleNamespace(which=lambda _, *, path: None))
     with pytest.raises(pytest.skip.Exception, match="zero attempts"):
         await inputs.test_live_agent_large_input(monkeypatch)
+
+
+@pytest.mark.parametrize("case", ["ready", "capped", "missing", "failed"])
+async def test_agent_probe_uses_only_the_selected_template_member(
+    case: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    template = tmp_path / "example.toml"
+    source = f"""
+[retry]
+max_attempts = 3
+[input_limits]
+agent_prompt_bytes = 32768
+[[providers.antigravity.credentials]]
+command = "A"
+timeout_seconds = {300 if case == "capped" else 11}
+max_concurrency = 2
+rate_limits = [{{requests = 1, period_seconds = 10}}]
+pass_env = ["ASG_TEST_A", "HTTPS_PROXY"]
+[[providers.antigravity.credentials]]
+command = "B"
+timeout_seconds = 17
+max_concurrency = 1
+pass_env = ["ASG_TEST_B"]
+[[providers.antigravity.instances]]
+name = "other"
+interface = "web"
+model = "other-model"
+[[providers.antigravity.instances]]
+name = "web"
+interface = "web"
+model = "selected-model"
+"""
+    template.write_text(source, encoding="utf-8")
+    monkeypatch.setattr(live_config, "TEMPLATE", template)
+    markers = ("ASG_TEST_A", "ASG_TEST_B", "ASG_TEST_EXTRA", "HTTPS_PROXY", "http_proxy")
+    env = dict.fromkeys(markers, "PRIVATE_VALUE")
+    env.update(HOME=str(tmp_path), PATH=str(tmp_path))
+    monkeypatch.setattr(os, "environ", env)
+    for name in ("A", "B"):
+        if case != "missing" or name != "A":
+            write_recording_cli(tmp_path, name, {"selected-model": '{"ok":true}'}, markers)
+    if case == "failed":
+        (tmp_path / "fail-A").touch()
+
+    sizes: list[int] = []
+    spawn = asyncio.create_subprocess_exec
+
+    async def synthetic_only(program: str, *args: str, **kwargs: Any) -> asyncio.subprocess.Process:
+        sizes.append(len(args[args.index("-p") + 1].encode("utf-8")))
+        assert program == str(tmp_path / "A")
+        return await spawn(program, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", synthetic_only)
+    try:
+        if case == "failed":
+            with pytest.raises(pytest.fail.Exception, match="nonzero_exit"):
+                await inputs.test_live_agent_large_input(monkeypatch)
+        else:
+            await inputs.test_live_agent_large_input(monkeypatch)
+    except pytest.skip.Exception as exc:
+        assert case == "missing" and "zero attempts" in str(exc)
+    else:
+        assert case != "missing"
+
+    assert template.read_text(encoding="utf-8") == source
+    assert len(live_config.provider_template("antigravity")["credentials"]) == 2
+    events = read_cli_events(tmp_path)
+    captured = capsys.readouterr()
+    assert not captured.err
+    if case == "missing":
+        assert not sizes and not events and not captured.out
+        return
+    assert [(e.kind, e.command) for e in events] == [("start", "A"), ("end", "A")]
+    timeout = "120s" if case == "capped" else "11s"
+    assert events[0].options == ["--print-timeout", timeout, "--model", "selected-model"]
+    assert events[0].flags == ["ASG_TEST_A", "HTTPS_PROXY", "http_proxy"]
+    assert "PRIVATE" not in captured.out and "ARTICLE_START" not in captured.out
+    report = json.loads(captured.out)
+    assert report["category"] == ("nonzero_exit" if case == "failed" else "success")
+    assert report["attempts"] == len(sizes) == 1
+    assert report["input_sent_bytes"] == sizes[0] == 32768
+    assert report["input_original_bytes"] > sizes[0]
+    assert report["input_truncated"] and report["preview_sent_bytes_match"]
 
 
 def test_llm_smoke_prefers_configured_openrouter_free_model(

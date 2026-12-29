@@ -5,7 +5,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -16,14 +15,12 @@ from typing import Any
 import httpx
 import pytest
 
-from agent_search_gateway.concurrency import CapacityGate
 from agent_search_gateway.contracts.execution import LLMInvocation
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.errors import ExecutionFailure
 from agent_search_gateway.input_limits import MAX_PREVIEW_SCAN_BYTES
 from agent_search_gateway.llm.prompts import judge_messages
 from agent_search_gateway.observability import KeyValueFormatter, SecretRedactor, SecretValue
-from agent_search_gateway.providers.agent.antigravity_cli import run_antigravity
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.llm.openai_chat import OpenAIChatCompletionsClient
 from tests.support.live_config import (
@@ -32,9 +29,9 @@ from tests.support.live_config import (
     direct_adapters,
     direct_client,
     input_limit,
+    live_agent,
     live_retry,
     provider_template,
-    selected_template,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -308,18 +305,8 @@ def _agent_reply_error(reply: str) -> str | None:
 
 
 async def test_live_agent_large_input(monkeypatch: pytest.MonkeyPatch) -> None:
-    provider, row = selected_template(InstanceKey("antigravity", "web"))
-    agent = provider["credentials"][0]
-    command = shutil.which(agent["command"])
-    if command is None:
-        pytest.skip("Configured Agent command is not installed (zero attempts)")
-    obs = _Observation(
-        "agent_large_input", "installed_session", cap=input_limit("agent_prompt_bytes")
-    )
-    proxy_names = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
-    pass_env = tuple(
-        name for upper in proxy_names for name in (upper, upper.lower()) if name in os.environ
-    )
+    runner, model, cap = live_agent(os.environ)
+    obs = _Observation("agent_large_input", "installed_session", cap=cap)
     real_spawn = asyncio.create_subprocess_exec
 
     async def observed_spawn(program: str, *args: str, **kwargs: Any) -> asyncio.subprocess.Process:
@@ -332,18 +319,9 @@ async def test_live_agent_large_input(monkeypatch: pytest.MonkeyPatch) -> None:
         )
         return await real_spawn(program, *args, **kwargs)
 
-    with _probe(obs, ()):
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", observed_spawn)
-        reply = await run_antigravity(
-            row.get("model"),
-            judge_messages(_article(obs.cap)),
-            provider_name="live_agent",
-            command=command,
-            timeout_seconds=min(120, agent["timeout_seconds"]),
-            prompt_max_bytes=obs.cap,
-            pass_env=pass_env,
-            quota=CapacityGate(agent["max_concurrency"]),
-        )
+    with _probe(obs, ()), monkeypatch.context() as patch:
+        patch.setattr(asyncio, "create_subprocess_exec", observed_spawn)
+        reply = await runner(model, judge_messages(_article(obs.cap)))
         error = _agent_reply_error(reply)
         obs.valid = error is None
         if error is not None:

@@ -1,8 +1,10 @@
 """Build isolated opt-in probes from this checkout's public configuration example."""
 
 import re
+import shutil
 from collections.abc import Callable, Mapping
 from copy import deepcopy
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -11,7 +13,7 @@ from urllib.parse import urlsplit
 import httpx
 import pytest
 
-from agent_search_gateway.config.connections import _validate_http_url
+from agent_search_gateway.config.connections import AgentCredential, _validate_http_url
 from agent_search_gateway.config.declarations import parse_declarations
 from agent_search_gateway.config.loader import load_toml, resolve_retry_policy
 from agent_search_gateway.config.resolve import ResolvedConfig, resolve_config
@@ -23,9 +25,10 @@ from agent_search_gateway.credentials.rate_limit import RateGate, make_rate_gate
 from agent_search_gateway.credentials.retry import RetryPolicy
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.observability import SecretValue
+from agent_search_gateway.providers.agent.runner import AntigravityRunner
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.native.registry import builtin_definitions
-from agent_search_gateway.runtime.resources import _create_adapter, native_adapter_key
+from agent_search_gateway.runtime.resources import _create_adapter, build_agent, native_adapter_key
 from tests.support.instance_config import unused_web
 from tests.support.native_config import resolve_with_postprocessor
 
@@ -253,6 +256,34 @@ def build_live_config(
         },
         selected,
     )
+
+
+def live_agent(env: Mapping[str, str]) -> tuple[AntigravityRunner, str | None, int]:
+    """Build a one-member runner for the template's Web probe, with no fallback."""
+    config = build_live_config(InstanceKey("antigravity", "web"), env, attempts=1)
+    (provider,) = (p for p in config.providers if p.kind == "agent")
+    (row,) = provider.instances
+    (member,) = provider.credentials
+    assert isinstance(member, AgentCredential)
+    command = shutil.which(member.command, path=env.get("PATH", ""))
+    if command is None:
+        pytest.skip("Configured Agent command is not installed (zero attempts)")
+
+    proxies = (
+        name
+        for upper in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+        for name in (upper, upper.lower())
+        if name in env
+    )
+    selected = replace(
+        member,
+        command=command,
+        timeout_seconds=min(120.0, member.timeout_seconds),
+        pass_env=tuple(dict.fromkeys((*member.pass_env, *proxies))),
+    )
+    cap = config.input_limits.agent_prompt_bytes
+    runner = build_agent(replace(provider, credentials=(selected,)), config.retry, cap)
+    return runner, row.model, cap
 
 
 def probe_headers_match(request: httpx.Request, *, auth: tuple[str, str] | None = None) -> bool:
