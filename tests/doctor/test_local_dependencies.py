@@ -199,7 +199,8 @@ async def test_start_keeps_checked_entry_names_with_its_own_path_and_cwd(
     env = {environment_name(): "present", "PATH": "missing:bin"}
     report = await run_doctor(paths, environ=env)
     assert report.exit_code == 0
-    assert "private" not in repr(report)
+    assert alias.name not in repr(report)
+    assert spaced.name not in repr(report)
     daemon = ForegroundDaemon(paths, environ=env)
     env["PATH"] = ""
     async with _running(daemon) as runtime:

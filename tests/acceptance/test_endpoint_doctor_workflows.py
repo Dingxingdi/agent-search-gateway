@@ -205,7 +205,8 @@ async def test_context_selector_and_mixed_search_publish_only_valid_batches(home
                 argv.extend(["--question", "graph"])
             before = set(paths.results_dir.glob("*"))
             path = Path(await cli(home, "asg", *argv))
-            assert set(paths.results_dir.glob("*")) - before == {path}
+            (published,) = set(paths.results_dir.glob("*")) - before
+            assert path == published.resolve()
             text = await _search_file_text(client, paths, **args)
             assert text == path.read_text()
             if query == "empty":
