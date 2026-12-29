@@ -836,14 +836,14 @@ api_key_env = "KEY"
 api_url = "https://second.test?tenant=private-marker&{query}"
 api_key_env = "KEY"
 [[providers.zenrows.instances]]
-endpoint = "scrape"
+endpoint = "fetch"
 name = "web"
 interface = "web"
 enabled = true
 [providers.zenrows.instances.extra_body]
 {web}
 [[providers.zenrows.instances]]
-endpoint = "scrape"
+endpoint = "fetch"
 name = "fetch"
 interface = "fetch"
 enabled = true
@@ -951,8 +951,8 @@ async def test_invalid_defaults_stop_doctor_and_start_before_assembly(
         ),
         (
             "zenrows",
-            "scrape",
-            "scrape",
+            "fetch",
+            "fetch",
             {"api_url": "https://direct.test", "api_key_env": "A"},
             {"api_url": "https://second.test?mode=auto", "api_key_env": "B"},
             {"js_render": True},

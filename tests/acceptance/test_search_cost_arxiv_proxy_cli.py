@@ -62,7 +62,7 @@ _DEFAULT_INSTANCES: dict[str, list[dict[str, object]]] = {
     "exa": web_fetch_instances("search", "contents"),
     "linkup": web_fetch_instances("search", "fetch"),
     "brightdata": web_fetch_instances("request", "request"),
-    "zenrows": web_fetch_instances("scrape", "scrape"),
+    "zenrows": web_fetch_instances("fetch", "fetch"),
     "decodo": web_fetch_instances("search", "scrape"),
     "apify": web_fetch_instances("web_search", "web_fetch"),
     "deepseek": web_fetch_instances("search", "fetch"),

@@ -198,6 +198,10 @@ def check_native_migration(
             reason = f"{label}.{key} was removed. Move it to {location}."
         validation.explain(label, key, reason)
     for path, row in _table_rows(table, label, "instances"):
+        if definition.name == "zenrows" and row.get("endpoint") == "scrape":
+            validation.explain(
+                path, "endpoint", f'{path}.endpoint must change from "scrape" to "fetch"'
+            )
         _check_removed_native_body(row, path, label, definition, validation)
 
 

@@ -96,7 +96,7 @@ def _validate_transport(fields: NativeOptions, kind: str) -> None:
         raise OptionError("Incompatible ZenRows endpoint settings")
 
 
-class _ZenRowsScrape:
+class _ZenRowsFetchBase:
     search_policy = OperationPolicy(
         protected=(
             ("apikey",),
@@ -162,7 +162,7 @@ class _ZenRowsScrape:
         return query_url(endpoint(self._api_url, "/v1/"), parameters)
 
 
-class ZenRowsSearch(_ZenRowsScrape):
+class ZenRowsSearch(_ZenRowsFetchBase):
     async def search(
         self, query: str, *, effective_options: PreparedOptions | None = None
     ) -> list[KeywordSearchHit]:
@@ -225,7 +225,7 @@ class ZenRowsSearch(_ZenRowsScrape):
         return {"semantic_result": "success", "response_kind": "object"}
 
 
-class ZenRowsFetch(_ZenRowsScrape):
+class ZenRowsFetch(_ZenRowsFetchBase):
     async def fetch(
         self, url: NormalizedURL, *, effective_options: PreparedOptions | None = None
     ) -> URLFetchCandidate:

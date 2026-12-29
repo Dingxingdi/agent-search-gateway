@@ -17,7 +17,7 @@ from agent_search_gateway.observability import (
 )
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.native.web_common import HttpRequester
-from agent_search_gateway.providers.native.zenrows.scrape import ZenRowsFetch, ZenRowsSearch
+from agent_search_gateway.providers.native.zenrows.fetch import ZenRowsFetch, ZenRowsSearch
 from agent_search_gateway.providers.response import ResponseContext
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.http import RecordingHttpExecutor
@@ -573,7 +573,7 @@ async def test_zenrows_search_propagates_record_cancellation(
         raise cancellation
 
     monkeypatch.setattr(
-        "agent_search_gateway.providers.native.zenrows.scrape.optional_string", cancel_metadata
+        "agent_search_gateway.providers.native.zenrows.fetch.optional_string", cancel_metadata
     )
     executor = RecordingHttpExecutor(
         json_responses=[{"parsed": {"organic_results": [{"url": "/goto?url=CAESAA_bb-12"}]}}]
@@ -809,7 +809,7 @@ async def test_scrape_binds_markdown_and_search_to_different_targets() -> None:
     catalog = builtin_definitions()
     assert "zenrows" in catalog
     provider = catalog["zenrows"]
-    endpoint = provider.endpoints["scrape"]
+    endpoint = provider.endpoints["fetch"]
     assert endpoint.default_interface == "fetch"
     markdown = endpoint.bindings[endpoint.default_interface]
     extract = endpoint.bindings["web"]

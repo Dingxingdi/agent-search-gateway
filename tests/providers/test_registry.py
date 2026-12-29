@@ -68,7 +68,7 @@ from agent_search_gateway.providers.native.valyu.search import ValyuSearch
 from agent_search_gateway.providers.native.youcom.contents import YouComContents
 from agent_search_gateway.providers.native.youcom.search import YouComSearch
 from agent_search_gateway.providers.native.yuanbao.search_pro import YuanbaoAdapter
-from agent_search_gateway.providers.native.zenrows.scrape import ZenRowsFetch, ZenRowsSearch
+from agent_search_gateway.providers.native.zenrows.fetch import ZenRowsFetch, ZenRowsSearch
 from agent_search_gateway.providers.native.zhihu.global_search import GlobalSearch
 from agent_search_gateway.providers.native.zhihu.zhihu_search import ZhihuSearch
 from agent_search_gateway.runtime.bindings import RuntimeBindings
@@ -83,7 +83,7 @@ _WEB_FACTORIES: dict[str, list[tuple[str, NativeInterface, type[object]]]] = {
     "alphaxiv": [("get_paper_content", "fetch", AlphaXivFetchAdapter)],
     "valyu": [("search", "web", ValyuSearch), ("contents", "fetch", ValyuContents)],
     "brightdata": [("request", "web", BrightDataSearch), ("request", "fetch", BrightDataFetch)],
-    "zenrows": [("scrape", "web", ZenRowsSearch), ("scrape", "fetch", ZenRowsFetch)],
+    "zenrows": [("fetch", "web", ZenRowsSearch), ("fetch", "fetch", ZenRowsFetch)],
     "linkup": [("search", "web", LinkupSearch), ("fetch", "fetch", LinkupFetch)],
     "parallel": [("search", "web", ParallelSearch), ("extract", "fetch", ParallelExtract)],
     "tinyfish": [("search", "web", TinyFishSearch), ("fetch", "fetch", TinyFishFetch)],

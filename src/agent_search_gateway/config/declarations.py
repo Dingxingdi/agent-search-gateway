@@ -402,9 +402,10 @@ def _native_binding(
 ) -> tuple[str, EndpointBinding] | None:
     endpoint = fields.get("endpoint")
     if not isinstance(endpoint, str) or endpoint not in definition.endpoints:
-        path = f"{row.path}.endpoint"
-        reason = f"{path} must be one of {', '.join(definition.endpoints)}"
-        validation.add(ConfigIssue(path, "endpoint", reason))
+        if "endpoint" not in validation.explained.get(row.path, set()):
+            path = f"{row.path}.endpoint"
+            reason = f"{path} must be one of {', '.join(definition.endpoints)}"
+            validation.add(ConfigIssue(path, "endpoint", reason))
         row.interface = _interface(
             fields.get("interface"), row.path, (*PUBLIC_INTERFACES, "resolve"), validation
         )

@@ -284,7 +284,7 @@ api_key_env = "SCRAPE_DO_API_KEY"
 [providers.zenrows]
 
 [[providers.zenrows.instances]]
-endpoint = "scrape"
+endpoint = "fetch"
 name = "web"
 interface = "web"
 enabled = false
@@ -296,7 +296,7 @@ enabled = false
 # extra_body.mode = "auto"
 
 [[providers.zenrows.instances]]
-endpoint = "scrape"
+endpoint = "fetch"
 name = "fetch"
 interface = "fetch"
 enabled = false

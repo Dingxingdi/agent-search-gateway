@@ -435,7 +435,7 @@ Write each instance’s previous effective `name` and `interface` explicitly. Pr
 | Native endpoint arrays such as `[[providers.tavily.search]]`, interface tables or older `web_providers`, `academic_providers` and `oa_resolvers` | Use one `[[providers.<name>.instances]]` row per operation. Write `endpoint = "search"` for Tavily Search. Find each supported `interface` in the [endpoint and cost reference](docs/provider-rate-limits.md#native-request-options-and-costs). Move `extra_body` to that row and remove unsupported placeholders. |
 | Zhihu and Baidu Qianfan combined settings | Move each branch's options out of its wrapper. To preserve order, declare `zhihu_search` before `global_search` and `web_search` before `agentic_search`. Enable only the calls you want to pay for. |
 | alphaXiv Academic | Declare `discover_papers` before `lookup_paper`. Move `difficulty` and `prioritize` only to discovery. Use `get_paper_content` for Fetch. |
-| Valyu, Bright Data and ZenRows | Give each purpose a distinct `name` and `interface` on the shared endpoint (`search`, `request` or `scrape` respectively). Keep one credential array per provider. |
+| Valyu, Bright Data and ZenRows | Give each purpose a distinct `name` and `interface` on the shared endpoint (`search`, `request` or `fetch` respectively). Keep one credential array per provider. |
 | LLM or Agent interface tables, `llm_providers`, `agent_providers` or per-call models | Use `[[providers.<name>.instances]]` for each model and option set. Keep `type = "llm"` on custom LLM providers. Move `protocol` to each LLM row, rename `api_endpoint` to `endpoint` there and remove both provider-level fields. Keep Antigravity command, environment and process limits on the provider. |
 | `web_providers.fetch_order` or string entries in `fetch.order` | Use objects with `provider` and optional `instance`. A provider alone expands to all its Fetch instances. |
 | Flat Fetch options | Move fields into `options.<provider>.extra_body` or `options.<provider>.instances.<name>.extra_body`. |
@@ -734,7 +734,7 @@ All enabled instances of one provider use its ordered credential pool and cursor
 
 #### ZenRows and Decodo
 
-Both providers support independent Search and Fetch. ZenRows uses two `[[providers.zenrows.instances]]` (`endpoint = "scrape"`) rows with `name` and `interface` set to `web` or `fetch`. Decodo uses `search` and `scrape`. Both start disabled. Set `enabled = true` on the desired rows, supply the chosen environment variable and restart the daemon.
+Both providers support independent Search and Fetch. ZenRows uses two `[[providers.zenrows.instances]]` (`endpoint = "fetch"`) rows with `name` and `interface` set to `web` or `fetch`. Decodo uses `search` and `scrape`. Both start disabled. Set `enabled = true` on the desired rows, supply the chosen environment variable and restart the daemon.
 
 | Provider | Credential `api_url` | Example `api_key_env` | Example member limit |
 |---|---|---|---|
@@ -1382,14 +1382,14 @@ enabled = false
 extra_body.count = 10
 
 [[providers.zenrows.instances]]
-endpoint = "scrape"
+endpoint = "fetch"
 enabled = false
 name = "web"
 interface = "web"
 extra_body.mode = "auto"
 
 [[providers.zenrows.instances]]
-endpoint = "scrape"
+endpoint = "fetch"
 enabled = false
 name = "fetch"
 interface = "fetch"
@@ -1474,7 +1474,7 @@ asg search --keywords retrieval --providers '{"open_websearch":[{"instance":"sea
 
 To keep ZenRows adaptive access on every credential, including backups, choose one approach for the whole pool.
 
-- **Instance settings.** Remove `mode` from every credential URL. In each `[[providers.zenrows.instances]]` (`endpoint = "scrape"`) row, set `extra_body.mode = "auto"` only for operations requiring adaptive access.
+- **Instance settings.** Remove `mode` from every credential URL. In each `[[providers.zenrows.instances]]` (`endpoint = "fetch"`) row, set `extra_body.mode = "auto"` only for operations requiring adaptive access.
 - **Credential URLs.** Set `mode=auto` on every credential URL. This applies to both operations. Omit `mode` from the provider settings and from request overrides.
 
 A mixed pool can leave a backup without adaptive access. If even one URL supplies `mode`, a shared setting or request override for that key conflicts with it. When using adaptive access, remove `js_render` and `premium_proxy` for that operation from the credential URLs, settings and requests, even when false.

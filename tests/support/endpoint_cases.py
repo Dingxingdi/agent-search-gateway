@@ -28,7 +28,7 @@ ENDPOINT_CASES = (
     EndpointCase("valyu", "search", "web", ("web", "academic")),
     EndpointCase("valyu", "contents", "fetch", ("fetch",)),
     EndpointCase("brightdata", "request", "web", ("web", "fetch")),
-    EndpointCase("zenrows", "scrape", "fetch", ("web", "fetch")),
+    EndpointCase("zenrows", "fetch", "fetch", ("web", "fetch")),
     EndpointCase("linkup", "search", "web", ("web",)),
     EndpointCase("linkup", "fetch", "fetch", ("fetch",)),
     EndpointCase("parallel", "search", "web", ("web",)),

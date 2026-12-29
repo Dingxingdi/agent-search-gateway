@@ -594,7 +594,7 @@ CASES: dict[CaseKey, OperationCase] = {
         {"token": "PRIVATE_AUTH", "url": _PROXY_URL, "output": "markdown"},
         {"output": "other"},
     ),
-    _case_key("zenrows", "scrape", "web"): _proxy_query_case(
+    _case_key("zenrows", "fetch", "web"): _proxy_query_case(
         "/v1/",
         {
             "apikey": "PRIVATE_AUTH",
@@ -609,7 +609,7 @@ CASES: dict[CaseKey, OperationCase] = {
         ),
         result=[KeywordSearchHit("https://example.com/asyncio", "Asyncio", "First result")],
     ),
-    _case_key("zenrows", "scrape", "fetch"): _proxy_query_case(
+    _case_key("zenrows", "fetch", "fetch"): _proxy_query_case(
         "/v1/",
         {"apikey": "PRIVATE_AUTH", "url": _PROXY_URL, "response_type": "markdown"},
         {"response_type": "other"},

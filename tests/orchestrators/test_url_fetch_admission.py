@@ -104,7 +104,7 @@ async def test_encoded_fetch_target_is_checked_before_singleflight_without_optio
     data["providers"]["zenrows"] = {
         "credentials": [{"api_url": "https://native.test", "api_key_env": "KEY"}],
         "instances": [
-            {"interface": "fetch", "endpoint": "scrape", "name": "reader", "enabled": True}
+            {"interface": "fetch", "endpoint": "fetch", "name": "reader", "enabled": True}
         ],
     }
     config = resolve_config(data, builtin_definitions(), {"POST_KEY": "post", "KEY": "test"})

@@ -30,7 +30,7 @@ from agent_search_gateway.providers.native.serpapi.search import SerpApiAdapter
 from agent_search_gateway.providers.native.tavily.search import TavilySearch
 from agent_search_gateway.providers.native.tinyfish.search import TinyFishSearch
 from agent_search_gateway.providers.native.web_common import HttpRequester, JsonRequester
-from agent_search_gateway.providers.native.zenrows.scrape import ZenRowsSearch
+from agent_search_gateway.providers.native.zenrows.fetch import ZenRowsSearch
 from tests.support.http import RecordingHttpExecutor, RecordingJsonExecutor
 from tests.support.logging import structured_test_logger, without_debug_body_previews
 from tests.support.provider_option_cases import linkup_search_options

@@ -353,7 +353,7 @@ def test_fetch_order_prioritizes_then_appends_enabled_providers(
         },
         "zenrows": {
             "instances": [
-                {"name": "scrape", "interface": "fetch", "endpoint": "scrape", "enabled": False}
+                {"name": "scrape", "interface": "fetch", "endpoint": "fetch", "enabled": False}
             ]
         },
     }

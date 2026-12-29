@@ -445,7 +445,7 @@ async def test_uncommented_option_reaches_only_its_operation(
 @pytest.mark.parametrize("flag", ["js_render", "premium_proxy"])
 def test_template_rejects_zenrows_auto_and_manual_options(operation: str, flag: str) -> None:
     source = (_ROOT / "config.example.toml").read_text(encoding="utf-8")
-    key: CaseKey = ("zenrows", "scrape", "web" if operation == "search" else "fetch")
+    key: CaseKey = ("zenrows", "fetch", "web" if operation == "search" else "fetch")
     raw = tomllib.loads(_uncomment(source, key, "mode"))
     row = template_row(raw, key)
     row["enabled"] = True
@@ -969,7 +969,7 @@ def test_native_option_review_covers_registered_operations() -> None:
     firecrawl = rows["firecrawl", "scrape", "fetch"]
     assert "10 MB" in firecrawl and "per page" in firecrawl and "fallback" in firecrawl
     for interface, endpoint in (("web", "search"), ("fetch", "contents")):
-        zenrows = rows["zenrows", "scrape", interface]
+        zenrows = rows["zenrows", "fetch", interface]
         assert all(term in zenrows for term in ("mode=auto", "js_render", "premium_proxy"))
         youcom = rows["youcom", endpoint, interface]
         assert "REST" in youcom and "/mcp/free" in youcom
@@ -1763,7 +1763,7 @@ def _v9_request_options() -> dict[str, Any]:
         name, endpoint, role = field.binding
         rows = providers.setdefault(name, {}).setdefault("instances", [])
         instance = endpoint
-        if (name, endpoint) in {("valyu", "search"), ("zenrows", "scrape")}:
+        if (name, endpoint) in {("valyu", "search"), ("zenrows", "fetch")}:
             instance = role
         if not rows or (rows[-1]["endpoint"], rows[-1]["interface"]) != (endpoint, role):
             rows.append(
@@ -2713,7 +2713,7 @@ def test_zenrows_decodo_usage_documents_opt_in_and_manual_migration(
         "credential_strategy",
         "use_proxy",
         "[[providers.zenrows.instances]]",
-        'endpoint = "scrape"',
+        'endpoint = "fetch"',
         "`search` and `scrape`",
         "--providers",
         "restart",

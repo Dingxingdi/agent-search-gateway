@@ -1,4 +1,4 @@
-"""ZenRows scrape bindings."""
+"""ZenRows fetch bindings."""
 
 from ....contracts.inputs import prefer_question
 from ....contracts.instances import (
@@ -8,7 +8,7 @@ from ....contracts.instances import (
     endpoint_map,
 )
 from ....contracts.results import KeywordSearchHit, URLFetchCandidate
-from .scrape import ZenRowsFetch, ZenRowsSearch
+from .fetch import ZenRowsFetch, ZenRowsSearch
 
 __all__ = ["DEFINITION"]
 
@@ -16,7 +16,7 @@ DEFINITION = ProviderDefinition(
     "zenrows",
     endpoint_map(
         (
-            "scrape",
+            "fetch",
             EndpointDefinition(
                 "fetch",
                 {

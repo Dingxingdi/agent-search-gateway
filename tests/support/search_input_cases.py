@@ -85,7 +85,7 @@ WEB_CASES = (
         _google(Q, bright=True),
     ),
     InputCase(("scrape_do", "google_search", "web"), {"q": K}, {"q": Q}, {"q": Q}),
-    InputCase(("zenrows", "scrape", "web"), _google(K), _google(Q), _google(Q)),
+    InputCase(("zenrows", "fetch", "web"), _google(K), _google(Q), _google(Q)),
     InputCase(("decodo", "search", "web"), _query(K), _query(Q), _query(Q)),
     InputCase(("scrapingdog", "google", "web"), _query(K), _query(Q), _query(Q)),
     InputCase(("scrapegraphai", "search", "web"), _query(K), _query(Q), _query(Q)),

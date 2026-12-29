@@ -63,7 +63,7 @@ from agent_search_gateway.providers.native.pooled import (
 )
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.providers.native.yuanbao.search_pro import YuanbaoAdapter
-from agent_search_gateway.providers.native.zenrows.scrape import ZenRowsFetch, ZenRowsSearch
+from agent_search_gateway.providers.native.zenrows.fetch import ZenRowsFetch, ZenRowsSearch
 from agent_search_gateway.providers.native.zhihu.zhihu_search import ZhihuSearch
 from agent_search_gateway.runtime.assembly import Runtime
 from agent_search_gateway.runtime.bindings import bind_processing, build_bindings
@@ -2246,7 +2246,7 @@ async def test_runtime_rebuild_starts_fresh_fetch_cursor_and_shared_gates(
 
 def _native_endpoints(provider: str, *, search: bool, fetch: bool) -> dict[str, object]:
     web, page = {
-        "zenrows": ("scrape", "scrape"),
+        "zenrows": ("fetch", "fetch"),
         "decodo": ("search", "scrape"),
         "deepseek": ("search", "fetch"),
     }[provider]
@@ -2334,12 +2334,14 @@ async def test_runtime_native_enabled_adapters_share_logical_provider_and_close_
                 assert len(adapters) == int(search) + int(fetch)
                 if search:
                     if provider_name == "zenrows":
-                        assert isinstance(adapters[("scrape", "web")], ZenRowsSearch)
+                        assert isinstance(adapters[("fetch", "web")], ZenRowsSearch)
                     else:
                         assert isinstance(adapters[("search", "web")], DecodoSearch)
                 if fetch:
-                    expected = ZenRowsFetch if provider_name == "zenrows" else DecodoScrape
-                    assert isinstance(adapters[("scrape", "fetch")], expected)
+                    if provider_name == "zenrows":
+                        assert isinstance(adapters[("fetch", "fetch")], ZenRowsFetch)
+                    else:
+                        assert isinstance(adapters[("scrape", "fetch")], DecodoScrape)
                 for adapter in adapters.values():
                     assert isinstance(
                         adapter, ZenRowsSearch | ZenRowsFetch | DecodoSearch | DecodoScrape

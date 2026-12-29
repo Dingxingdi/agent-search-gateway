@@ -34,11 +34,8 @@ _PROVIDERS = ("zenrows", "decodo")
 
 
 def _options(name: str, *, web: bool = True, fetch: bool = True) -> dict[str, object]:
-    return {
-        "instances": web_fetch_instances(
-            "scrape" if name == "zenrows" else "search", "scrape", web=web, fetch=fetch
-        )
-    }
+    endpoints = ("fetch", "fetch") if name == "zenrows" else ("search", "scrape")
+    return {"instances": web_fetch_instances(*endpoints, web=web, fetch=fetch)}
 
 
 _TARGET = "https://article.test/page"

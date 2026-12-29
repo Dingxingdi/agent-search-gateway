@@ -1101,14 +1101,14 @@ def test_zenrows_manual_controls_conflict_by_presence(
     interface = "web" if operation == "search" else "fetch"
     rows: list[dict[str, object]] = [
         {
-            "endpoint": "scrape",
+            "endpoint": "fetch",
             "name": "web",
             "interface": "web",
             "enabled": True,
             "extra_body": auto if interface == "web" else manual,
         },
         {
-            "endpoint": "scrape",
+            "endpoint": "fetch",
             "name": "fetch",
             "interface": "fetch",
             "enabled": True,
@@ -1848,12 +1848,12 @@ _SYNTHETIC_QUERY_BYTES = {
     + _PROXY_URL_BYTES
     + b"&output=markdown"
     + _PROXY_OPTION_BYTES,
-    ("zenrows", "scrape", "web"): (
+    ("zenrows", "fetch", "web"): (
         b"apikey=PRIVATE_AUTH&url=https%3A%2F%2Fwww.google.com%2Fsearch%3F"
         b"q%3D%25E9%259B%25AA%2B%252B%2525%2526&extract=auto"
     )
     + _PROXY_OPTION_BYTES,
-    ("zenrows", "scrape", "fetch"): b"apikey=PRIVATE_AUTH&"
+    ("zenrows", "fetch", "fetch"): b"apikey=PRIVATE_AUTH&"
     + _PROXY_URL_BYTES
     + b"&response_type=markdown"
     + _PROXY_OPTION_BYTES,

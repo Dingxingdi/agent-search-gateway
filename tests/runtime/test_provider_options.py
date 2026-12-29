@@ -347,8 +347,8 @@ async def test_zenrows_validates_independent_endpoints_without_merging_queries(
     raw["providers"] = {
         "zenrows": {
             "instances": [
-                {"endpoint": "scrape", "name": "web", "interface": "web", "enabled": True},
-                {"endpoint": "scrape", "name": "fetch", "interface": "fetch", "enabled": True},
+                {"endpoint": "fetch", "name": "web", "interface": "web", "enabled": True},
+                {"endpoint": "fetch", "name": "fetch", "interface": "fetch", "enabled": True},
             ],
             "credential_strategy": "fill_first",
             "credentials": [

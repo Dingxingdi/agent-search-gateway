@@ -488,8 +488,8 @@ async def test_zenrows_fallback_manual_flag_conflicts_with_explicit_auto(
     web: dict[str, object] = {
         "zenrows": {
             "instances": [
-                {"endpoint": "scrape", "enabled": True, "name": "search", "interface": "web"},
-                {"endpoint": "scrape", "enabled": True, "name": "reader", "interface": "fetch"},
+                {"endpoint": "fetch", "enabled": True, "name": "search", "interface": "web"},
+                {"endpoint": "fetch", "enabled": True, "name": "reader", "interface": "fetch"},
             ],
             "credential_strategy": "fill_first",
             "credentials": members,

@@ -337,7 +337,7 @@ async def test_zenrows_explicit_auto_survives_retry_and_fallback(
     assert retry["status"] == 429 and retry["delay_source"] == "retry_after"
     previews = records.fields("upstream_body_preview")
     assert len(previews) == 5
-    assert all(row["endpoint"] == "scrape" and row["instance"] == "web" for row in previews)
+    assert all(row["endpoint"] == "fetch" and row["instance"] == "web" for row in previews)
     assert all(row["response_body_preview"] is None for row in previews)
 
 

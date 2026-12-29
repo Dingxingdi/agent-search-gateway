@@ -13,7 +13,7 @@ from agent_search_gateway.observability import SecretValue
 from agent_search_gateway.providers.http import HttpExecutor, HttpStatusFailure
 from agent_search_gateway.providers.native.decodo.scrape import DecodoScrape
 from agent_search_gateway.providers.native.decodo.search import DecodoSearch
-from agent_search_gateway.providers.native.zenrows.scrape import ZenRowsFetch, ZenRowsSearch
+from agent_search_gateway.providers.native.zenrows.fetch import ZenRowsFetch, ZenRowsSearch
 from agent_search_gateway.url_normalization import normalize_url
 from tests.support.logging import structured_test_logger, without_debug_body_previews
 

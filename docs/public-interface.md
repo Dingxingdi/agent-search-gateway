@@ -399,7 +399,7 @@ After editing, restart the daemon. To disable dblp, set `enabled = false` and re
 
 ### ZenRows and Decodo
 
-Both providers start disabled. Enable each desired instance independently with `enabled = true`. ZenRows uses two `[[providers.zenrows.instances]]` (`endpoint = "scrape"`) rows with `name` and `interface` set to `web` or `fetch`. Decodo uses `search` and `scrape`. Supply the corresponding environment variables and restart the daemon.
+Both providers start disabled. Enable each desired instance independently with `enabled = true`. ZenRows uses two `[[providers.zenrows.instances]]` (`endpoint = "fetch"`) rows with `name` and `interface` set to `web` or `fetch`. Decodo uses `search` and `scrape`. Supply the corresponding environment variables and restart the daemon.
 
 | Provider | Member `api_url` | Example `api_key_env` | Adapter paths |
 |---|---|---|---|
