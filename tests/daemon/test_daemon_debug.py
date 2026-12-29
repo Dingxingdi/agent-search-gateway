@@ -119,12 +119,17 @@ async def test_normal_daemon_does_not_create_debug_log(tmp_path: Path) -> None:
     assert not paths.debug_log_file.exists()
 
 
-async def test_runtime_failure_before_bind_has_no_successful_session_marker(tmp_path: Path) -> None:
+@pytest.mark.parametrize("unexpected", [False, True])
+async def test_runtime_failure_before_bind_has_no_successful_session_marker(
+    tmp_path: Path, unexpected: bool
+) -> None:
     paths = RuntimePaths.from_home(tmp_path)
     session = configure_debug_logging(paths.debug_log_file, stderr=StringIO())
 
     def fail_runtime() -> _Runtime:
-        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "runtime failed")
+        if unexpected:
+            raise RuntimeError("private-runtime")
+        raise ConfigFailure(ErrorCode.CONFIG_ERROR, "runtime failed") from OSError("private-cause")
 
     daemon = ForegroundDaemon(
         paths,
@@ -133,12 +138,15 @@ async def test_runtime_failure_before_bind_has_no_successful_session_marker(tmp_
         logging_session=session,
     )
     try:
-        with pytest.raises(ConfigFailure, match="runtime failed"):
+        expected = "Failed to initialize daemon runtime" if unexpected else "runtime failed"
+        with pytest.raises(ConfigFailure, match=expected) as caught:
             await daemon.start()
+        assert caught.value.__cause__ is caught.value.__context__ is None
     finally:
         session.close()
 
     text = paths.debug_log_file.read_text(encoding="utf-8")
+    assert "private-" not in text
     assert "event=session_started" not in text
     assert "event=session_stopped" not in text
 

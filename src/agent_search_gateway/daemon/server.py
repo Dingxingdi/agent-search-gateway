@@ -129,30 +129,36 @@ class ForegroundDaemon:
     def shutting_down(self) -> bool:
         return self._shutting_down
 
-    async def start(self) -> None:
-        for directory in (self.paths.socket_file.parent, self.paths.results_dir):
-            try:
-                directory.mkdir(parents=True, exist_ok=True)
-            except OSError:
-                raise ConfigFailure(
-                    ErrorCode.CONFIG_ERROR, f"Failed to prepare daemon directory: {directory}"
-                ) from None
+    async def _initialize(self) -> None:
+        """Only return once the complete runtime owns a listening socket."""
         try:
+            for directory in (self.paths.socket_file.parent, self.paths.results_dir):
+                message = f"Failed to prepare daemon directory: {directory}"
+                directory.mkdir(parents=True, exist_ok=True)
+            message = f"Unable to inspect daemon socket: {self.paths.socket_file}"
             await self._prepare_socket_path()
+            message = "Failed to initialize daemon runtime"
             self._runtime = await self._create_runtime()
+            message = f"Failed to bind daemon socket: {self.paths.socket_file}"
             try:
                 self._server = await self._bind_socket()
-            except BaseException as exc:
+            except BaseException:
                 with suppress(asyncio.CancelledError):
                     await join_cleanup(
                         asyncio.create_task(self._close_runtime_after_startup_failure())
                     )
-                if isinstance(exc, OSError):
-                    raise ConfigFailure(
-                        ErrorCode.CONFIG_ERROR,
-                        f"Failed to bind daemon socket: {self.paths.socket_file}",
-                    ) from exc
                 raise
+            return
+        except ConfigFailure as exc:
+            failure = ConfigFailure(exc.code, exc.message, reason=exc.reason)
+        except Exception:
+            failure = ConfigFailure(ErrorCode.CONFIG_ERROR, message)
+        # Leave the handler so neither a cause nor an implicit context can expose details.
+        raise failure
+
+    async def start(self) -> None:
+        try:
+            await self._initialize()
             if self._debug:
                 log_event(
                     self._logger,
@@ -185,7 +191,10 @@ class ForegroundDaemon:
                 )
             return await asyncio.start_unix_server(self._handle_connection, sock=listener)
         except BaseException:
-            listener.close()
+            try:
+                listener.close()
+            except Exception:
+                log_event(self._logger, logging.ERROR, "daemon_socket_close_failed")
             self._unlink_owned_socket()
             raise
 
@@ -239,42 +248,34 @@ class ForegroundDaemon:
             path.unlink()
         except FileNotFoundError:
             return
-        except OSError as exc:
+        except OSError:
             raise ConfigFailure(
                 ErrorCode.CONFIG_ERROR,
                 f"Failed to remove stale daemon socket: {path}",
-            ) from exc
+            ) from None
 
     async def _create_runtime(self) -> RuntimeLike:
-        try:
-            if self._runtime_factory is not None:
-                return self._runtime_factory()
-            data = load_toml(self.paths.config_file)
-            config = resolve_config(data, builtin_definitions(), self._environ)
-            if self._logging_session is not None:
-                self._logging_session.add_secrets(
-                    secret
-                    for provider in config.providers
-                    if provider.active
-                    for credential in provider.credentials
-                    if isinstance(credential, ResolvedCredential)
-                    for secret in (credential.api_key, credential.contact_email)
-                    if secret is not None
-                )
-            prepared = await prepare_local(
-                DependencyTargets.from_config(config),
-                self._environ,
-                startup_cwd(),
-                Validation("first"),
+        if self._runtime_factory is not None:
+            return self._runtime_factory()
+        data = load_toml(self.paths.config_file)
+        config = resolve_config(data, builtin_definitions(), self._environ)
+        if self._logging_session is not None:
+            self._logging_session.add_secrets(
+                secret
+                for provider in config.providers
+                if provider.active
+                for credential in provider.credentials
+                if isinstance(credential, ResolvedCredential)
+                for secret in (credential.api_key, credential.contact_email)
+                if secret is not None
             )
-            return await Runtime.build(config, self.paths, prepared=prepared)
-        except ConfigFailure:
-            raise
-        except Exception as exc:
-            raise ConfigFailure(
-                ErrorCode.CONFIG_ERROR,
-                "Failed to initialize daemon runtime",
-            ) from exc
+        prepared = await prepare_local(
+            DependencyTargets.from_config(config),
+            self._environ,
+            startup_cwd(),
+            Validation("first"),
+        )
+        return await Runtime.build(config, self.paths, prepared=prepared)
 
     async def _close_runtime_after_startup_failure(self) -> None:
         runtime = self._runtime
@@ -283,7 +284,7 @@ class ForegroundDaemon:
             return
         try:
             await runtime.aclose()
-        except Exception:
+        except (asyncio.CancelledError, Exception):
             log_event(self._logger, logging.ERROR, "daemon_runtime_close_failed")
 
     async def _handle_connection(
@@ -562,7 +563,7 @@ class ForegroundDaemon:
         except FileNotFoundError:
             pass
         except OSError:
-            self._logger.error("daemon socket unlink failed")
+            log_event(self._logger, logging.ERROR, "daemon_socket_unlink_failed")
 
     async def stop_for_test(self) -> None:
         task = await self._begin_shutdown()

@@ -29,10 +29,15 @@ from agent_search_gateway.errors import ConfigFailure, ErrorCode
 from agent_search_gateway.providers.http import HttpExecutor
 from agent_search_gateway.providers.llm.anthropic_messages import AnthropicMessagesClient
 from agent_search_gateway.providers.native.registry import builtin_definitions
-from agent_search_gateway.runtime import assembly, resources
+from agent_search_gateway.runtime import assembly, bindings, resources
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.support.http import llm_text_response
-from tests.support.instance_config import runtime_config, runtime_environment
+from tests.support.instance_config import (
+    PROCESSOR_TOML,
+    PUBLIC_POOL_TOML,
+    runtime_config,
+    runtime_environment,
+)
 from tests.support.instance_gateway import CountingAsyncClient
 
 
@@ -657,3 +662,90 @@ async def test_native_options_cannot_replace_runtime_arguments(
     assert caught.value.code is ErrorCode.CONFIG_ERROR
     assert "PRIVATE_OVERRIDE" not in str(caught.value)
     assert client.is_closed and client.close_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_clients", "message"),
+    [
+        ("allocation", 1, "Failed to initialize daemon runtime"),
+        ("instance", 2, "Missing instance adapter"),
+        ("socket", 2, "Failed to bind daemon socket"),
+        ("unexpected-socket", 2, "Failed to bind daemon socket"),
+        ("cancel", 2, "cancel startup"),
+    ],
+)
+async def test_partial_startup_keeps_the_origin_failure_and_closes_clients_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: str,
+    expected_clients: int,
+    message: str,
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    paths.config_file.parent.mkdir(parents=True)
+    paths.config_file.write_text(
+        PROCESSOR_TOML
+        + PUBLIC_POOL_TOML
+        + """
+        [providers.open_websearch]
+        use_proxy = true
+        credentials = [{}]
+        [[providers.open_websearch.instances]]
+        name = "search"
+        interface = "web"
+        endpoint = "search"
+        enabled = true
+        """
+    )
+    daemon = ForegroundDaemon(paths, environ={"POST_KEY": "fixture"})
+    temporary = CountingAsyncClient()
+    monkeypatch.setattr(httpx, "AsyncClient", Mock(return_value=temporary))
+    clients: list[CountingAsyncClient] = []
+
+    class FailingClose(CountingAsyncClient):
+        async def aclose(self) -> None:
+            await super().aclose()
+            raise RuntimeError("private-cleanup")
+
+    def allocate(*args: object, **kwargs: object) -> CountingAsyncClient:
+        assert temporary.is_closed
+        if clients and failure == "allocation":
+            raise ValueError("private-allocation")
+        if clients and failure == "cancel":
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel(message)
+        clients.append(CountingAsyncClient() if clients else FailingClose())
+        return clients[-1]
+
+    monkeypatch.setattr(resources, "_create_http_client", allocate)
+    if failure == "instance":
+        error = ConfigFailure(ErrorCode.CONFIG_ERROR, message)
+        error.__cause__ = TypeError("private-adapter")
+        bind = Mock(wraps=bindings._bind_instance, side_effect=[DEFAULT, error])
+        monkeypatch.setattr(bindings, "_bind_instance", bind)
+    if failure in {"socket", "unexpected-socket"}:
+        fault = OSError if failure == "socket" else RuntimeError
+        monkeypatch.setattr(
+            asyncio, "start_unix_server", AsyncMock(side_effect=fault("private-socket"))
+        )
+
+    if failure == "cancel":
+        with pytest.raises(asyncio.CancelledError, match=message):
+            await asyncio.wait_for(asyncio.create_task(daemon.start()), timeout=3)
+    else:
+        with pytest.raises(ConfigFailure, match=message) as caught:
+            await asyncio.wait_for(daemon.start(), timeout=3)
+        assert caught.value.code is ErrorCode.CONFIG_ERROR
+        assert caught.value.__cause__ is caught.value.__context__ is None
+    assert len(clients) == expected_clients
+    assert all(client.is_closed and client.close_calls == 1 for client in clients)
+    assert temporary.is_closed and temporary.close_calls == 1
+    assert not daemon.ready.is_set()
+    assert daemon._runtime is None and daemon._server is None
+    assert not paths.socket_file.exists()
+    assert any(
+        getattr(r, "gateway_event", None) == "runtime_client_close_failed" for r in caplog.records
+    )
+    assert "private-" not in caplog.text

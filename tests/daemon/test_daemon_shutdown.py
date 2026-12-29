@@ -1,4 +1,5 @@
 import asyncio
+import socket
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -376,3 +377,52 @@ async def test_shutdown_joins_oa_children_before_runtime_close(
     assert snapshots == [(2, 0, 0, False)]
     assert clients and all(client.is_closed for client in clients)
     assert not paths.socket_file.exists()
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+@pytest.mark.parametrize("close_error", [RuntimeError, asyncio.CancelledError])
+async def test_cancelled_bind_cleanup_preserves_the_original_cancellation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    replacement: bool,
+    close_error: type[BaseException],
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+
+    class FailingRuntime(_Runtime):
+        async def aclose(self) -> None:
+            await super().aclose()
+            raise close_error("private-runtime")
+
+    runtime = FailingRuntime()
+    daemon = ForegroundDaemon(paths, runtime_factory=lambda: runtime)
+    with socket.socket(socket.AF_UNIX) as competitor:
+
+        async def interrupt(*args: object, sock: socket.socket, **kwargs: object) -> None:
+            if replacement:
+                paths.socket_file.unlink()
+                competitor.bind(str(paths.socket_file))
+                competitor.listen()
+            close = socket.socket.close
+
+            def fail_close(listener: socket.socket) -> None:
+                close(listener)
+                if listener is sock:
+                    raise OSError("private-listener")
+
+            monkeypatch.setattr(socket.socket, "close", fail_close)
+            raise asyncio.CancelledError("stop binding")
+
+        monkeypatch.setattr(asyncio, "start_unix_server", interrupt)
+        with pytest.raises(asyncio.CancelledError, match="stop binding"):
+            await asyncio.create_task(daemon.start())
+        assert paths.socket_file.is_socket() is replacement
+    assert runtime.close_calls == 1
+    assert not daemon.ready.is_set()
+    assert daemon._runtime is None and daemon._server is None
+    assert "private-" not in caplog.text
+    assert {getattr(r, "gateway_event", None) for r in caplog.records} >= {
+        "daemon_socket_close_failed",
+        "daemon_runtime_close_failed",
+    }

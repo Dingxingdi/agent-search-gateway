@@ -1,5 +1,7 @@
 """Prepare local dependencies without running an Agent or building business clients."""
 
+import asyncio
+import logging
 import os
 import ssl
 import stat
@@ -10,8 +12,10 @@ from types import MappingProxyType
 
 import httpx
 
+from ..concurrency import join_cleanup
 from ..config.diagnostics import ConfigIssue, Validation
 from ..config.resolve import DependencyTargets
+from ..observability import log_event
 from .resources import _create_http_client, _prepare_direct_ssl_context
 
 
@@ -69,7 +73,20 @@ async def _check_proxy() -> ConfigIssue | None:
         return ConfigIssue(
             "http.proxy", "initialization", "Invalid TLS or proxy environment for HTTP providers"
         )
-    await client.aclose()
+    # Keep a close failure from replacing cancellation while the caller joins cleanup.
+    failure: Exception | None = None
+
+    async def close() -> None:
+        nonlocal failure
+        try:
+            await client.aclose()
+        except Exception as exc:
+            log_event(logging.getLogger(__package__), logging.ERROR, "runtime_client_close_failed")
+            failure = exc
+
+    await join_cleanup(asyncio.create_task(close()))
+    if failure is not None:
+        raise failure
     return None
 
 

@@ -15,6 +15,9 @@ import httpx
 import pytest
 
 from agent_search_gateway.contracts.instances import InstanceKey
+from agent_search_gateway.contracts.requests import ShutdownRequest, StatusRequest
+from agent_search_gateway.contracts.results import SuccessResponse
+from agent_search_gateway.daemon.protocol import send_request
 from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.doctor import DoctorStatus, run_doctor
 from agent_search_gateway.errors import ConfigFailure, ErrorCode
@@ -425,3 +428,99 @@ async def test_explicit_ca_file_precedes_invalid_directory(
     assert (await run_doctor(paths, environ=env)).exit_code == 0
     async with _running(ForegroundDaemon(paths, environ=env)):
         assert paths.socket_file.is_socket()
+
+
+@pytest.mark.usefixtures("local_http")
+@pytest.mark.parametrize(("cancel", "close_failure"), [(True, False), (True, True), (False, True)])
+async def test_start_joins_temporary_client_close_before_propagating_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    cancel: bool,
+    close_failure: bool,
+) -> None:
+    paths = _http_paths(tmp_path, primary_proxy=True, arxiv=False)
+    daemon = ForegroundDaemon(
+        paths, environ={environment_name(): "present", "TEST_CONTACT": "test@example.org"}
+    )
+    started, resume = asyncio.Event(), asyncio.Event()
+    close = httpx.AsyncClient.aclose
+    closing: list[httpx.AsyncClient] = []
+
+    async def slow_close(client: httpx.AsyncClient) -> None:
+        closing.append(client)
+        started.set()
+        await resume.wait()
+        await close(client)
+        if close_failure:
+            raise RuntimeError("private-close")
+
+    build = AsyncMock(side_effect=AssertionError("unexpected business allocation"))
+    monkeypatch.setattr(httpx.AsyncClient, "aclose", slow_close)
+    monkeypatch.setattr(Runtime, "build", build)
+    async with asyncio.timeout(3):
+        task = asyncio.create_task(daemon.start())
+        try:
+            await started.wait()
+            if cancel:
+                task.cancel("cancel preparation")
+                await asyncio.sleep(0)
+                assert not task.done()
+        finally:
+            resume.set()
+        if cancel:
+            with pytest.raises(asyncio.CancelledError, match="cancel preparation"):
+                await task
+        else:
+            with pytest.raises(
+                ConfigFailure, match="Failed to initialize daemon runtime"
+            ) as caught:
+                await task
+            assert caught.value.__cause__ is caught.value.__context__ is None
+    assert len(closing) == 1 and closing[0].is_closed
+    build.assert_not_awaited()
+    assert not daemon.ready.is_set() and daemon._runtime is None
+    assert not paths.socket_file.exists()
+    assert "private-close" not in caplog.text
+    events = [getattr(r, "gateway_event", None) for r in caplog.records]
+    assert events.count("runtime_client_close_failed") == int(close_failure)
+
+
+@pytest.mark.usefixtures("local_http")
+async def test_live_socket_precedes_invalid_config_and_start_does_not_probe_health(
+    tmp_path: Path,
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    write_instance_config(paths.config_file)
+    with paths.config_file.open("a") as config:
+        config.write(
+            """
+            [providers.open_websearch]
+            credentials = [{}]
+            [[providers.open_websearch.instances]]
+            name = "search"
+            interface = "web"
+            endpoint = "search"
+            enabled = true
+            """
+        )
+    daemon = ForegroundDaemon(paths, environ={environment_name(): "fixture"})
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        group.create_task(daemon.start())
+        try:
+            await daemon.ready.wait()
+            assert paths.socket_file.is_socket()
+            paths.config_file.write_text("invalid TOML")
+            duplicate = ForegroundDaemon(paths, environ={})
+            with pytest.raises(ConfigFailure, match="already running"):
+                await duplicate.start()
+            assert not duplicate.ready.is_set() and duplicate._runtime is None
+            status = await send_request(paths.socket_file, StatusRequest())
+            assert isinstance(status, SuccessResponse)
+            assert "open_websearch" in status.text
+            assert await send_request(paths.socket_file, ShutdownRequest()) == SuccessResponse(
+                "Daemon stopped."
+            )
+        finally:
+            await daemon.stop_for_test()
+    assert not paths.socket_file.exists() and daemon._runtime is None
