@@ -26,6 +26,9 @@ class ToolCall:
 
 def read_call(request: httpx.Request) -> ToolCall:
     body = json.loads(request.content)
+    assert body["jsonrpc"] == "2.0"
+    assert body["method"] == "tools/call", "expected tools/call"
+    assert isinstance(body["id"], str) and body["id"]
     params = body["params"]
     return ToolCall(request, params["name"], params["arguments"], body["id"])
 

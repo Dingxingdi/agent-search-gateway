@@ -265,7 +265,9 @@ def assert_request(
     )
 
 
-def assert_youcom_rpc(request: httpx.Request, tool: str, arguments: dict[str, object]) -> str:
+def assert_youcom_rpc(
+    request: httpx.Request, tool: str, arguments: dict[str, object], *, instance: str = "youcom"
+) -> str:
     assert request.method == "POST"
     assert str(request.url) == YOU_FREE
     assert request.headers.get_list("content-type") == ["application/json"]
@@ -275,6 +277,8 @@ def assert_youcom_rpc(request: httpx.Request, tool: str, arguments: dict[str, ob
     assert request.headers.get_list("mcp-name") == [tool]
     assert not {"authorization", "x-api-key", "cookie", "mcp-session-id"} & request.headers.keys()
     body = json.loads(request.content, object_pairs_hook=unique_fields)
+    actual_tool = body["params"]["name"]
+    assert actual_tool == tool, f"{instance} expected {tool}, got {actual_tool}"
     rpc_id = body["id"]
     assert isinstance(rpc_id, str) and rpc_id
     expected = {
@@ -319,3 +323,58 @@ def youcom_reply(
             headers={"content-type": "text/event-stream"},
         )
     return httpx.Response(200, json=envelope)
+
+
+def vercel_headers(key: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {key}",
+        "ai-gateway-auth-method": "api-key",
+        "ai-gateway-protocol-version": "0.0.1",
+        "ai-language-model-specification-version": "4",
+        "ai-language-model-id": "recursive/flint-v1.1",
+        "ai-language-model-streaming": "false",
+    }
+
+
+def vercel_body(tool: str, prompt: str, args: Fields) -> Fields:
+    return {
+        "prompt": [{"role": "user", "content": [{"type": "text", "text": prompt}]}],
+        "tools": [
+            {
+                "type": "provider",
+                "id": f"gateway.{tool}",
+                "name": tool,
+                "args": args,
+            }
+        ],
+        "toolChoice": {"type": "required"},
+        "maxOutputTokens": 3072,
+        "providerOptions": {
+            "gateway": {"has": ["tool-use"], "models": ["nvidia/nemotron-3.5-lightning-free"]}
+        },
+    }
+
+
+def vercel_reply(tool: str, inputs: dict[str, str], result: dict[str, object]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "content": [
+                {"type": "reasoning", "text": "IGNORE_REASONING"},
+                {
+                    "type": "tool-call",
+                    "toolName": tool,
+                    "toolCallId": "c1",
+                    "providerExecuted": True,
+                    "input": inputs,
+                },
+                {
+                    "type": "tool-result",
+                    "toolName": tool,
+                    "toolCallId": "c1",
+                    "result": result,
+                },
+                {"type": "text", "text": "IGNORE_ANSWER"},
+            ],
+        },
+    )
