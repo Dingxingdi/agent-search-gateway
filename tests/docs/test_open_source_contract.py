@@ -66,6 +66,14 @@ def test_governance_markdown_has_no_broken_local_links() -> None:
     assert not broken
 
 
+def test_unreleased_provider_and_doctor_migration() -> None:
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    notice = changelog.split("## [Unreleased]", 1)[1].split("\n## ", 1)[0]
+    assert "README.md#provider-configuration-migration" in notice
+    for term in ("Breaking", "ZenRows", "Context.dev", "Nimble", "Antigravity", "doctor --verbose"):
+        assert term in notice
+
+
 def test_v0_23_provider_options_breaking_change() -> None:
     changelog = (ROOT / "CHANGELOG.md").read_text()
     notice = changelog.split("## [0.23.0]", 1)[1].split("\n## ", 1)[0]

@@ -4,7 +4,7 @@
 
 ## Supported user-facing interfaces
 
-This policy describes the v0.29.0 source. Use the policy and template matching `asg --version` for a published package. [Migrate the configuration and Status consumers](../README.md#provider-configuration-migration) before switching to the new instance format.
+This policy covers the current checkout, including [unreleased changes](../CHANGELOG.md#unreleased) since v0.29.0. Use the policy and template matching `asg --version` for a published package. [Migrate the configuration and Status consumers](../README.md#provider-configuration-migration) before switching to the new instance format.
 
 Named provider instances first appeared in v0.28.0. The [original v0.28.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/19d01878b82f01f9b7b0af30f4222c50a4719970/docs/public-interface.md) covers Native endpoint arrays and provider-level LLM protocols. These links use the [historical mapping](designs/architectures/20261227-release-history-migration.md#11-版本对照和清理边界) and open the original source policies under their old numbers. See the [v0.27.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/c2816c43c52850c43a48d93569d34ab3aa38071c/docs/public-interface.md), [v0.26.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/d71f1c2e8f1e04312fce4a738e4a85db07aaeac5/docs/public-interface.md), [v0.25.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/0382b698d5811ade61bd57ef7bd5fe571abb638c/docs/public-interface.md), [v0.24.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/485c8664699a3ed80475c63848c950d56a3c4c7a/docs/public-interface.md), or [v0.22.0 policy](https://github.com/Dingxingdi/agent-search-gateway/blob/877ccce425d7f61ee2383a4d27b8e2d221415680/docs/public-interface.md).
 
@@ -24,7 +24,7 @@ Changes to those interfaces require tests, documentation, and a changelog entry.
 
 ### Search and Fetch
 
-Both executables provide `search [--keywords TERM ...] [--question TEXT] [--providers JSON] [--include-others]` and `fetch URL [FOCUS] [--options JSON]`. The management commands remain `start` (optionally `--debug`), `stop`, `doctor` and `status`. Fetch accepts focus before or after the options argument. The CLI prints only the absolute result path for successful Search and the final text for successful Fetch.
+Both executables provide `search [--keywords TERM ...] [--question TEXT] [--providers JSON] [--include-others]` and `fetch URL [FOCUS] [--options JSON]`. The management commands remain `start` (optionally `--debug`), `stop`, `doctor [--verbose]` and `status`. Fetch accepts focus before or after the options argument. The CLI prints only the absolute result path for successful Search and the final text for successful Fetch.
 
 | Search field | Meaning |
 |---|---|
@@ -32,6 +32,8 @@ Both executables provide `search [--keywords TERM ...] [--question TEXT] [--prov
 | `question` | A nonblank string. The gateway now preserves leading and trailing whitespace in the original question. Before migration it trimmed this field. Supply keywords, a question or both. |
 | `providers` | Map exact provider names to nonempty arrays of entries. Omit this field to run every eligible enabled Search instance once. An explicit empty map is invalid. |
 | `include_others` | Defaults to false with an explicit map. Set true to include eligible instances of unlisted providers only. |
+
+Use **provider + instance** for selection. A Native `endpoint` names an upstream operation. Its `interface` determines the Gateway workflow. The adapter defines the URL. MCP-only operations use the upstream tool name. Operations supporting both REST and MCP retain the REST key and the credential selects the transport. The public MCP tools remain `search`, `fetch` and `status`.
 
 Run `asg status` to find the exact, case-sensitive provider and instance names. Provider names cannot contain a colon. Each entry accepts only optional `instance` and `extra_body` fields. Use an enabled `web` or `academic` instance. Unknown or disabled targets, Fetch-only instances, internal roles and invalid overrides fail the entire request before scheduling. Validation covers even calls that lack inputs.
 
@@ -383,6 +385,8 @@ Parallel Search can add `objective` while the gateway supplies `search_queries`.
 
 arXiv keeps its compiler setting `query_fields` (nonempty ordered unique list of `ti`/`abs`, default `["ti", "abs"]`) on the provider. Set native fields under `extra_body`. The gateway omits unspecified fields, including `max_results` (integer 1–100), `sortBy` (`relevance`/`submittedDate`/`lastUpdatedDate`) and `sortOrder` (`ascending`/`descending`). Ordinary terms are AND-connected, fields within each term are OR-connected, and quoted phrases stay grouped. There is one logical query with existing retries, without LLM rewriting or a second retrieval pass. Literal inputs that cannot preserve their meaning in upstream syntax fail the arXiv provider with `PROTOCOL_ERROR` before HTTP; successful sibling providers remain usable. Long natural-language AND queries may reduce recall.
 
+For [manual migration](../README.md#provider-configuration-migration), keep instance names and update the affected endpoint keys, request options and credential URLs. The changes apply to disabled rows too. Nimble uses `https://api.nimbleway.com` with `POST /v2/search` and `POST /v2/extract`.
+
 Nimble (`nimble`), Context.dev (`context_dev`) and Valyu (`valyu`) each support independently enabled Web Search and Fetch. Web Search retains metadata only. To retrieve a body, call `fetch` explicitly. Select an enabled Search provider with `--providers`; configure Fetch enablement and `fetch.order` to select or prioritize Fetch providers. Leaving Nimble `search_depth` to the service can cost more than explicitly selecting `lite`.
 
 Context.dev Search accepts queries of 1–500 characters. Keep `name = "web_search"` and set `endpoint = "search"` for `POST /v1/search`. Use `extra_body.limit` to request 1–100 results. Omitting it leaves the service default of 10. The `web_scrape` instance continues to use `POST /v1/web/scrape`. The adapter rejects queries outside this range before sending an HTTP request. When using `--providers '{"context_dev":[{"instance":"web_search"}]}'`, shorten an overlong query or select another enabled Search provider.
@@ -411,7 +415,7 @@ Both providers start disabled. Enable each desired instance independently with `
 
 Set each credential’s `api_url` to an origin without an API suffix. The adapters append their paths. Environment names are examples resolved through `api_key_env`, not hardcoded adapter lookups. Append another `[[providers.zenrows.credentials]]` or `[[providers.decodo.credentials]]` table to add a member, giving it its own endpoint, environment reference and optional gates. The existing provider-level `credential_strategy` and `use_proxy` controls retain their usual meaning.
 
-ZenRows Search uses `extract=auto` to parse results. Neither this setting nor Markdown Fetch selects adaptive access. To opt in, set `mode=auto` per operation. It conflicts with any manual `js_render` or `premium_proxy` setting, even `false` or a flag in a credential endpoint query.
+ZenRows uses `GET /v1/` for both interfaces. Keep `apikey`, `url`, `extract` and `response_type` out of every credential URL query. The adapter supplies the key and the Google search URL with `extract=auto` for Web, or the target URL with `response_type=markdown` for Fetch. Neither output mode selects adaptive access. To opt in, set `mode=auto` per operation. It conflicts with any manual `js_render` or `premium_proxy` setting, even `false` or a flag in a credential endpoint query.
 
 Search returns URL/title/snippet metadata only. An explicit `fetch` requests native Markdown and follows the existing Fetch pipeline. Use `--providers '{"zenrows":[{"instance":"web"}]}'` or `--providers '{"decodo":[{"instance":"search"}]}'` to select an enabled Search provider. Fetch has no `--providers` selector: set `enabled = true` on the Fetch row only for the intended provider to isolate it, or use `fetch.order` to prioritize multiple enabled providers. Native upstream contracts are documented by [ZenRows Search Extract](https://www.zenrows.com/scrape/google-search), [ZenRows Markdown](https://docs.zenrows.com/fetch/features/markdown.md), [Decodo Search](https://help.decodo.com/docs/web-data-api-search-parameters) and [Decodo Markdown](https://help.decodo.com/docs/web-data-api-markdown-response).
 
@@ -609,6 +613,9 @@ Move `command`, `timeout_seconds`, `pass_env`, `max_concurrency`,
 `rate_limits` and `min_interval_seconds` into the first credential and remove
 them from the root. Each member defaults to `agy`, 300 seconds, no extra
 environment variables and no concurrency or rate limit.
+
+Set each member's `command` to a single executable name on PATH, an absolute path or a path relative to the startup directory. Shell syntax, inline assignments and embedded flags are invalid. Keep the model on the instance. Requests cannot choose an account, command, environment or model. With `round_robin`, a reservation advances the shared cursor. With `fill_first`, selection starts at the first available member each time. Both skip busy and rate-limited entries. The operator must isolate accounts and profiles. Repeating a login can exceed its quota. See the [two-launcher example](../README.md#agent-configuration-and-selection).
+
 Proxy variables, like other extra environment variables, must exist in the daemon's
 environment and be explicitly named in `pass_env`; the gateway does not assign their
 values or load shell startup files. Configure the uppercase and/or lowercase
@@ -621,9 +628,9 @@ configuration.
 The selected instance supplies its model. Without one, the Harness uses its saved default.
 Agent calls can produce Web results, papers or Fetch content according to the enabled interface. An Agent-only Search configuration still
 requires valid configuration for all four Fetch LLM stages.
-Each process is noninteractive. Execution failures may switch to another member.
+Each process is noninteractive. Execution failures may switch to another member after cleanup. Input errors, cancellation, failed cleanup and content rejection after a successful process do not trigger another launch. Agent calls ignore HTTP retry counts and backoff.
 Each member runs at most once per instance call. Waiting for available credentials
-shares one `retry.request_timeout_seconds` budget across members. The
+shares one `retry.request_timeout_seconds` budget across members per instance call. Only waiting consumes that budget. The
 configured single-process deadline and output limits apply. `timeout_seconds` defaults
 to 300 and accepts representable finite positive numbers without a Gateway-imposed
 upper bound. Each agy invocation still receives that timeout and has Python protection
@@ -686,13 +693,21 @@ After configuration, run `agent-search-gateway doctor` before starting the Gatew
 
 ### Configuration doctor
 
-`doctor` validates TOML, resolved configuration and required environment variables, then checks the socket parent, results and log directories for writability or creatability. It uses temporary filesystem probes with cleanup, so it is not strictly filesystem-read-only. Directory checks still run when configuration fails. Each enabled or referenced HTTP credential member is diagnosed separately by provider name, enabled instances and array index; a successful member cannot hide another member's configuration or health failure.
+By default, `asg doctor` prints failures and a count, or just `[ok] all checks passed`. Run `asg doctor --verbose` to include successful checks, instance names, interfaces, endpoints where applicable, `credential_strategy`, per-member limits and inactive settings. Both modes check the file on disk. Neither changes the running daemon. Use CLI or MCP `status` to see which public instances are live.
 
-It makes no network requests when `open_websearch` is absent or both Search and Fetch are disabled. With valid configuration and either capability enabled, it sends one credential-free `GET /health` per configured open-webSearch member endpoint; one failed probe gives exit code 1. Invalid configuration skips these dependency requests. A healthy response confirms open-webSearch daemon liveness only. Search engine and browser readiness, cloud API key validity, permissions, quotas and service availability, and Agent executable availability and login remain unverified. These health checks do not perform paid Search or Fetch or measure balances. Some Web provider option values, including their types, are validated when the runtime is built.
+`doctor` collects independent errors. `start` stops at the first error in the same configuration and local preflight checks. Run both from the same directory with the same environment.
 
-`doctor` does not inspect the Gateway socket. A stale or invalid Gateway socket entry alone does not fail doctor when its parent directory is valid; startup may still reject that entry. Conversely, invalid configuration still fails doctor even with a live Gateway listener. An unhealthy open-webSearch dependency can fail `doctor` while `status` succeeds.
+- Enable at least one `web`, `academic` or `fetch` instance. A `resolve` or `processing` instance alone cannot serve requests. Even a Search-only setup needs an enabled LLM `processing` instance available to each of `judge`, `safety`, `content_clean` and `focus_summary` through its own pool or the shared `fetch_llm` pool.
+- Disabled rows still need valid field names, types, unique instance names, compatible interfaces, endpoints and protocols, and valid declared options and limits. A fully disabled provider needs no local secrets or installed executable. For active providers, both commands check every credential, required environment variables, model settings and quota consistency.
+- For each active Agent credential, both commands check for a regular executable file without launching it. For enabled HTTP paths they check local TLS initialization and, where applicable, environment proxy settings. A custom CA is optional. `SSL_CERT_FILE` takes precedence over `SSL_CERT_DIR`, then the default trust store applies. These checks cannot verify logins, model access, API permissions, balances, remote certificates or proxy connectivity.
 
-Normal doctor reports go to stdout. Any `[fail]` check gives exit code 1; a report with only `[ok]` and `[info]` checks gives exit code 0. An unexpected internal exception produces `[fail] doctor internal error` on stderr and exit code 1.
+`doctor` also checks the socket parent, results and log directories for writability or creatability using temporary files and directories with cleanup. These checks run even if TOML parsing fails.
+
+It makes no network requests when `open_websearch` is absent or both Search and Fetch are disabled. With valid configuration, successful local preflight and either capability enabled, it sends one credential-free `GET /health` per configured open-webSearch member. The probe bypasses environment proxies and refuses redirects. Its timeout is two seconds and its response limit is 64 KiB. A failed probe gives exit code 1. Success confirms open-webSearch daemon liveness only. It cannot establish engine or browser readiness. `start` skips this probe. Neither command performs a paid Search or Fetch.
+
+`doctor` does not inspect the Gateway socket. A stale or invalid Gateway socket entry alone does not fail doctor when its parent directory is valid. During startup, a short-lived per-socket lock (`.daemon.sock.lock` beside the socket) coordinates the socket checks and bind. Startup can still fail on a socket conflict or during runtime initialization. Conversely, invalid configuration still fails doctor even with a live Gateway listener. An unhealthy open-webSearch dependency can fail `doctor` while `status` succeeds.
+
+Normal doctor reports go to stdout. Any `[fail]` check gives exit code 1. A report with only `[ok]` and `[info]` checks gives exit code 0. An unexpected internal exception produces `[fail] doctor internal error` on stderr and exit code 1.
 
 ### Gateway status
 

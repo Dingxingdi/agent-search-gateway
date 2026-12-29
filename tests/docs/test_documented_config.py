@@ -1206,6 +1206,42 @@ def test_agent_example_config_matches_documented_command() -> None:
     ]
 
 
+@pytest.mark.parametrize("path", ["README.md", "docs/public-interface.md"])
+def test_current_native_operations_keep_distinct_instance_names(path: str) -> None:
+    document = (_ROOT / path).read_text(encoding="utf-8")
+    usage = document.split("### Named instance example")[-1]
+    assert "https://api.nimbleway.com" in usage
+    assert "sdk.nimbleway.com" not in usage
+    context = next(line for line in usage.splitlines() if line.startswith("Context.dev Search"))
+    assert 'name = "web_search"' in context and 'endpoint = "search"' in context
+    assert "POST /v1/search" in context and "extra_body.limit" in context
+    assert "numResults" not in context and "/v1/web/search" not in context
+    zenrows = next(line for line in usage.splitlines() if "[[providers.zenrows.instances]]" in line)
+    assert 'endpoint = "fetch"' in zenrows and 'endpoint = "scrape"' not in zenrows
+
+
+def test_documented_agent_pools_keep_the_web_selector() -> None:
+    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    section = readme.split("## Agent search\n")[1].split("\n## ", 1)[0]
+    examples = re.findall(r"^```toml\n(.*?)^```", section, re.M | re.S)
+    assert len(examples) == 2
+    for block, strategy, commands in (
+        (examples[0], "round_robin", ["agy"]),
+        (examples[1], "fill_first", ["agy-primary", "agy-backup"]),
+    ):
+        raw = load_toml(_ROOT / "config.example.toml")
+        providers = raw["providers"]
+        assert isinstance(providers, dict)
+        providers["antigravity"] = tomllib.loads(block)["providers"]["antigravity"]
+        resolved = resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
+        agent = _configured(resolved, "antigravity")
+        assert agent.credential_strategy == strategy
+        assert [m.command for m in agent.credentials if isinstance(m, AgentCredential)] == commands
+        assert agent.instances[0].key == InstanceKey("antigravity", "web")
+        assert agent.instances[0].enabled
+        assert all(m.max_concurrency == 1 for m in agent.credentials)
+
+
 def test_documented_agent_timeout_policy_matches_config() -> None:
     raw = load_toml(_ROOT / "config.example.toml")
     resolved = resolve_instances(raw, builtin_definitions(), _stub_environment(raw))
@@ -2773,6 +2809,8 @@ def test_zenrows_decodo_usage_documents_opt_in_and_manual_migration(
         "credential_strategy",
         "use_proxy",
         "[[providers.zenrows.instances]]",
+        "`apikey`",
+        "`response_type`",
         'endpoint = "fetch"',
         "`search` and `scrape`",
         "--providers",

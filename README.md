@@ -5,7 +5,7 @@
 
 `agent-search-gateway` runs a local foreground daemon. Use `search` to combine Web retrieval, academic discovery and model-generated results. Use `fetch` to read a discovered or known HTTP(S) URL.
 
-**Current source (v0.29.0).** Native, LLM and Agent providers now use `[[providers.<provider>.instances]]`. An omitted `enabled` turns an instance on. [Migrate your configuration and Status clients together](#provider-configuration-migration) before restarting. A merge updates this guide and Pages ahead of publication.
+**Current source (v0.29.0 with [unreleased changes](CHANGELOG.md#unreleased)).** Native, LLM and Agent providers use `[[providers.<provider>.instances]]`. An omitted `enabled` turns an instance on. [Migrate your configuration and Status clients together](#provider-configuration-migration) before restarting. A merge updates this guide and Pages ahead of publication.
 
 **Version history.** The [31 historical versions](docs/designs/architectures/20261227-release-history-migration.md#11-版本对照和清理边界) end at `12.0.0 → 0.28.0`. That change only renumbers the original named-instance release. Check [GitHub Releases](https://github.com/Dingxingdi/agent-search-gateway/releases) and [PyPI](https://pypi.org/project/agent-search-gateway/#history) before using a tag, filename or pin. A version in this guide may still be awaiting publication. Already on a higher number? [Switch explicitly](#upgrade-or-uninstall).
 
@@ -44,11 +44,11 @@ The base install includes `agent-search-gateway-mcp`. You can run `agent-search-
 
 Named provider instances first appeared in v0.28.0. That version still uses Native endpoint arrays and provider-level LLM protocols. Use its [original migration guide](https://github.com/Dingxingdi/agent-search-gateway/blob/19d01878b82f01f9b7b0af30f4222c50a4719970/README.md#provider-configuration-migration). For interface tables, see the [v0.27.0 guide](https://github.com/Dingxingdi/agent-search-gateway/blob/c2816c43c52850c43a48d93569d34ab3aa38071c/README.md). For the earlier layout, see the [v0.24.0 guide](https://github.com/Dingxingdi/agent-search-gateway/blob/485c8664699a3ed80475c63848c950d56a3c4c7a/README.md). These archived guides use the original numbering.
 
-For an installed release, check `asg --version` and get `README.md` and `config.example.toml` from that exact tag. For a development checkout, use the [template](config.example.toml) at the same commit and skip the downloader. The downloader below requires a verified release with the per-instance format introduced in v0.29.0. It rejects the v0.28.0 template even when the version matches.
+For an installed release, check `asg --version` and get `README.md` and `config.example.toml` from that exact tag. For a development checkout, use the [template](config.example.toml) at the same commit and skip the downloader. The downloader below checks this revision's release layout, including the new Agent credentials and Native endpoints. It rejects the v0.28.0 template and earlier per-instance templates with Agent settings at the provider root, even when the version matches. If your installed version uses the earlier v0.29.0 layout, follow the guide from its exact tag.
 
 Upgrading to v0.23.0 changes which [provider request options](#migrating-provider-request-options) the gateway sends. For older files, also check the [v0.21.0 provider options migration](#provider-options-migration).
 
-With the installed CLI on your PATH, run this once using Python 3.11 or newer. It skips the CLI check and download if `~/.config/agent-search-gateway-cli/config.toml` already exists, including a dangling symlink. For a new file it checks the official tag's package name and version, downloads the template and verifies that its DBLP identifier matches the installed version. It also validates the required sample rows and processing references. It publishes the complete file only if the path is still free. Use `doctor` for full validation after editing.
+With the installed CLI on your PATH, run this once using Python 3.11 or newer. It skips the CLI check and download if `~/.config/agent-search-gateway-cli/config.toml` already exists, including a dangling symlink. For a new file it checks the official tag's package name and version, downloads the template and verifies that its DBLP identifier matches the installed version. It also checks the required sample rows, the single default Agent credential, the ZenRows and Context.dev operations, the Nimble origin and the processing references. It does not run the Agent or inspect local dependencies. It publishes the complete file only if the path is still free. Use `doctor` for full validation after editing.
 
 | Installed package version | Official Git tag |
 |---|---|
@@ -102,7 +102,11 @@ def check_instances(providers):
             raise ValueError("Obsolete provider interface")
         if {"protocol", "api_endpoint", "model", "extra_body"}.intersection(provider):
             raise ValueError("Obsolete provider settings")
-        arrays = {"instances", "credentials", "query_fields", "rate_limits", "pass_env"}
+        if alias == "antigravity" and provider.keys() - {
+            "credential_strategy", "credentials", "instances",
+        }:
+            raise ValueError("Move Agent launch settings and limits to credentials")
+        arrays = {"instances", "credentials", "query_fields", "rate_limits"}
         if any(isinstance(v, list) and k not in arrays for k, v in provider.items()):
             raise ValueError("Obsolete endpoint array")
         if "type" in provider and (alias in ("tavily", "antigravity") or provider["type"] != "llm"):
@@ -159,6 +163,30 @@ def check_instances(providers):
     return enabled
 
 
+def check_release_samples(providers):
+    # These are checks on the download only. Users can edit the installed file.
+    members = rows(providers.get("antigravity"), "credentials")
+    expected_agent = {
+        "command": "agy", "timeout_seconds": 300, "pass_env": [], "max_concurrency": 1,
+    }
+    if members != [expected_agent] or type(members[0]["max_concurrency"]) is not int:
+        raise ValueError("Expected the single default Agent credential")
+    for alias, expected in (
+        ("zenrows", [("web", "web", "fetch"), ("fetch", "fetch", "fetch")]),
+        ("context_dev", [("web_search", "web", "search"), ("web_scrape", "fetch", "web_scrape")]),
+    ):
+        instances = rows(providers.get(alias), "instances")
+        if [(r["name"], r["interface"], r["endpoint"]) for r in instances] != expected:
+            raise ValueError(f"Unexpected {alias} instances")
+    search = providers["context_dev"]["instances"][0]
+    options = search.get("extra_body", {})
+    if not isinstance(options, dict) or "numResults" in options:
+        raise ValueError("Expected Context.dev search options using limit")
+    for member in rows(providers.get("nimble"), "credentials"):
+        if member.get("api_url") != "https://api.nimbleway.com":
+            raise ValueError("Unexpected Nimble origin in the release template")
+
+
 def check_pool(pool, enabled):
     if not isinstance(pool, dict) or {"model", "provider", "extra_body"}.intersection(pool):
         raise ValueError("Obsolete or missing processing pool")
@@ -201,6 +229,7 @@ def template():
     if not isinstance(providers, dict):
         raise ValueError("Missing providers")
     enabled = check_instances(providers)
+    check_release_samples(providers)
     dblp = [
         row for row in rows(providers.get("dblp"), "instances")
         if row["endpoint"] == "search_publ" and row["interface"] == "academic"
@@ -295,13 +324,21 @@ Upgrade and uninstall preserve your configuration and saved results. Apply any m
 
 ### Configuration doctor
 
-`doctor` validates TOML, resolved configuration and required environment variables, then checks the socket parent, results and log directories for writability or creatability. It uses temporary filesystem probes with cleanup, so it is not strictly filesystem-read-only. Directory checks still run when configuration fails. Each enabled or referenced HTTP credential member is diagnosed separately by provider name, enabled instances and array index; a successful member cannot hide another member's configuration or health failure.
+By default, `asg doctor` prints failures and a count, or just `[ok] all checks passed`. Run `asg doctor --verbose` to include successful checks, instance names, interfaces, endpoints where applicable, `credential_strategy`, per-member limits and inactive settings. Both modes check the file on disk. Neither changes the running daemon. Use CLI or MCP `status` to see which public instances are live.
 
-It makes no network requests when `open_websearch` is absent or both Search and Fetch are disabled. With valid configuration and either capability enabled, it sends one credential-free `GET /health` per configured open-webSearch member endpoint; one failed probe gives exit code 1. Invalid configuration skips these dependency requests. A healthy response confirms open-webSearch daemon liveness only. Search engine and browser readiness, cloud API key validity, permissions, quotas and service availability, and Agent executable availability and login remain unverified. These health checks do not perform paid Search or Fetch or measure balances. Some Web provider option values, including their types, are validated when the runtime is built.
+`doctor` collects independent errors. `start` stops at the first error in the same configuration and local preflight checks. Run both from the same directory with the same environment.
 
-`doctor` does not inspect the Gateway socket. A stale or invalid Gateway socket entry alone does not fail doctor when its parent directory is valid; startup may still reject that entry. Conversely, invalid configuration still fails doctor even with a live Gateway listener. An unhealthy open-webSearch dependency can fail `doctor` while `status` succeeds.
+- Enable at least one `web`, `academic` or `fetch` instance. A `resolve` or `processing` instance alone cannot serve requests. Even a Search-only setup needs an enabled LLM `processing` instance available to each of `judge`, `safety`, `content_clean` and `focus_summary` through its own pool or the shared `fetch_llm` pool.
+- Disabled rows still need valid field names, types, unique instance names, compatible interfaces, endpoints and protocols, and valid declared options and limits. A fully disabled provider needs no local secrets or installed executable. For active providers, both commands check every credential, required environment variables, model settings and quota consistency.
+- For each active Agent credential, both commands check for a regular executable file without launching it. For enabled HTTP paths they check local TLS initialization and, where applicable, environment proxy settings. A custom CA is optional. `SSL_CERT_FILE` takes precedence over `SSL_CERT_DIR`, then the default trust store applies. These checks cannot verify logins, model access, API permissions, balances, remote certificates or proxy connectivity.
 
-Normal doctor reports go to stdout. Any `[fail]` check gives exit code 1; a report with only `[ok]` and `[info]` checks gives exit code 0. An unexpected internal exception produces `[fail] doctor internal error` on stderr and exit code 1.
+`doctor` also checks the socket parent, results and log directories for writability or creatability using temporary files and directories with cleanup. These checks run even if TOML parsing fails.
+
+It makes no network requests when `open_websearch` is absent or both Search and Fetch are disabled. With valid configuration, successful local preflight and either capability enabled, it sends one credential-free `GET /health` per configured open-webSearch member. The probe bypasses environment proxies and refuses redirects. Its timeout is two seconds and its response limit is 64 KiB. A failed probe gives exit code 1. Success confirms open-webSearch daemon liveness only. It cannot establish engine or browser readiness. `start` skips this probe. Neither command performs a paid Search or Fetch.
+
+`doctor` does not inspect the Gateway socket. A stale or invalid Gateway socket entry alone does not fail doctor when its parent directory is valid. During startup, a short-lived per-socket lock (`.daemon.sock.lock` beside the socket) coordinates the socket checks and bind. Startup can still fail on a socket conflict or during runtime initialization. Conversely, invalid configuration still fails doctor even with a live Gateway listener. An unhealthy open-webSearch dependency can fail `doctor` while `status` succeeds.
+
+Normal doctor reports go to stdout. Any `[fail]` check gives exit code 1. A report with only `[ok]` and `[info]` checks gives exit code 0. An unexpected internal exception produces `[fail] doctor internal error` on stderr and exit code 1.
 
 ### Gateway status
 
@@ -414,6 +451,8 @@ Runtime files are stored under:
 
 The results directory is created by the daemon as needed. The debug log is created only by `agent-search-gateway start --debug`; ordinary `start` does not create or append it.
 
+Select a configured operation by **provider + instance**. The `interface` tells the Gateway how to use the result. A Native `endpoint` identifies the upstream operation within that provider. The adapter supplies the request path. For an MCP-only operation the endpoint identifies the upstream tool. For a shared REST/MCP operation such as You.com `search`, the selected credential determines the transport. The Gateway's own MCP tools remain `search`, `fetch` and `status`.
+
 ### Provider configuration migration
 
 **Back up the working installation first.** Save the exact old package (including the MCP extra if used) together with a private copy of `~/.config/agent-search-gateway-cli/config.toml`. Record `asg --version` and the source or commit. Use the [guide for your installed version](#version-matched-configuration) to inventory each provider in the order the old parser actually resolved its endpoints and rows. Record the effective name, interface, enabled state, protocol, endpoint, model and options. Keep the Fetch order and all public and stage processing references and strategies. Keep credentials in their existing order and record only environment-variable names, never their values.
@@ -430,13 +469,19 @@ review_home=$(mktemp -d) &&
 
 Write each instance’s previous effective `name` and `interface` explicitly. Preserve provider order and flatten the old endpoint groups in their original processing order so both Search expansion and Fetch priority stay stable. Names must be nonblank and unique across the provider, including disabled rows. References match case exactly. Keep zones, regions, contact references and limits. Enable at most one OA resolver.
 
+Apply these changes even to disabled rows and backup credentials. Keep existing instance names, `fetch.order` and processing references when changing endpoints. There are no aliases for removed keys or automatic host fallback. Avoid global search and replace. Brave still uses `web_search`, Decodo still uses `scrape` and Exa Search still accepts `numResults`. Exa Fetch keeps `contents` and uses `POST /contents` with `urls` and `text = true`. Its `highlights` option does not select another endpoint.
+
 | Before migration | Change to make |
 |---|---|
 | Native endpoint arrays such as `[[providers.tavily.search]]`, interface tables or older `web_providers`, `academic_providers` and `oa_resolvers` | Use one `[[providers.<name>.instances]]` row per operation. Write `endpoint = "search"` for Tavily Search. Find each supported `interface` in the [endpoint and cost reference](docs/provider-rate-limits.md#native-request-options-and-costs). Move `extra_body` to that row and remove unsupported placeholders. |
 | Zhihu and Baidu Qianfan combined settings | Move each branch's options out of its wrapper. To preserve order, declare `zhihu_search` before `global_search` and `web_search` before `agentic_search`. Enable only the calls you want to pay for. |
 | alphaXiv Academic | Declare `discover_papers` before `lookup_paper`. Move `difficulty` and `prioritize` only to discovery. Use `get_paper_content` for Fetch. |
-| Valyu, Bright Data and ZenRows | Give each purpose a distinct `name` and `interface` on the shared endpoint (`search`, `request` or `fetch` respectively). Keep one credential array per provider. |
-| LLM or Agent interface tables, `llm_providers`, `agent_providers` or per-call models | Use `[[providers.<name>.instances]]` for each model and option set. Keep `type = "llm"` on custom LLM providers. Move `protocol` to each LLM row, rename `api_endpoint` to `endpoint` there and remove both provider-level fields. Move Antigravity launch settings and process limits to the first `[[providers.antigravity.credentials]]` table. |
+| ZenRows | Change `endpoint = "scrape"` to `endpoint = "fetch"` in both `[[providers.zenrows.instances]]` rows. Keep the `web` and `fetch` names and interfaces. Remove [reserved query parameters](#zenrows-and-decodo) from credential URLs. |
+| Context.dev Search | Change `endpoint = "web_search"` to `endpoint = "search"`. Keep `name = "web_search"`. Change `extra_body.numResults` to `extra_body.limit` in instance defaults and CLI/MCP request overrides. Use an integer from 1 to 100 or omit it for 10. Leave `web_scrape` unchanged. |
+| Nimble | In each `[[providers.nimble.credentials]]` using the official `sdk.nimbleway.com` host, set the base to `https://api.nimbleway.com`. Keep custom gateways, path prefixes and the `search` and `extract` keys. |
+| Antigravity | Move `command`, `timeout_seconds`, `pass_env`, `max_concurrency`, `min_interval_seconds` and `rate_limits` unchanged into the first `[[providers.antigravity.credentials]]`. Delete the old root fields. Keep `credential_strategy` on the provider and `model` on each instance. See [single and multiple credentials](#agent-search). |
+| Valyu and Bright Data | Give each purpose a distinct `name` and `interface` on the shared endpoint (`search` and `request` respectively). Keep one credential array per provider. |
+| LLM or Agent interface tables, `llm_providers`, `agent_providers` or per-call models | Use `[[providers.<name>.instances]]` for each model and option set. Keep `type = "llm"` on custom LLM providers. Move `protocol` to each LLM row, rename `api_endpoint` to `endpoint` there and remove both provider-level fields. |
 | `web_providers.fetch_order` or string entries in `fetch.order` | Use objects with `provider` and optional `instance`. A provider alone expands to all its Fetch instances. |
 | Flat Fetch options | Move fields into `options.<provider>.extra_body` or `options.<provider>.instances.<name>.extra_body`. |
 | `fetch_llm` pool models and parameters | Move them to enabled `processing` instances. Reference each by provider and instance. See [both migrations](#fetch-llm-configuration-migration). |
@@ -759,15 +804,15 @@ The template leaves both Decodo options commented out. To opt in, uncomment the 
 
 On 2026-12-23 the tested account returned eight `organic` rows and one 156-character Markdown Fetch, both HTTP 200. Only offline fixtures covered updated Search. The template shares 10 requests/s per key across both operations. Check [rates reviewed on 2026-12-23](docs/provider-rate-limits.md#native-request-options-and-costs) against your account.
 
-ZenRows Search uses `extract=auto` for parsing and Fetch requests Markdown. Neither output choice enables adaptive access. Set `mode=auto` separately to allow escalation, which can increase credit use. Do not combine it with `js_render` or `premium_proxy`, including endpoint query flags. Decodo uses the service’s proxy and rendering settings unless overridden. See [costs, time budgets and provider limits](docs/provider-rate-limits.md#zenrows-and-decodo-costs-and-time-budgets) and the [public interface](docs/public-interface.md#zenrows-and-decodo).
+ZenRows uses `GET /v1/` for both interfaces. Keep `apikey`, `url`, `extract` and `response_type` out of every credential URL query. The adapter supplies the key and the Google search URL with `extract=auto` for Web, or the target URL with `response_type=markdown` for Fetch. Neither output choice enables adaptive access. Set `mode=auto` separately to allow escalation, which can increase credit use. Do not combine it with `js_render` or `premium_proxy`, including endpoint query flags. Decodo uses the service’s proxy and rendering settings unless overridden. See [costs, time budgets and provider limits](docs/provider-rate-limits.md#zenrows-and-decodo-costs-and-time-budgets) and the [public interface](docs/public-interface.md#zenrows-and-decodo).
 
 #### Enabling Nimble, Context.dev and Valyu
 
-The examples start disabled. Set `enabled = true` independently on Nimble `search` and `extract`, Context.dev `web_search` and `web_scrape`, or Valyu `search` and `contents`. Valyu has two `search` rows named `web` and `academic`. Set the matching environment variables and restart the daemon.
+The examples start disabled. Set `enabled = true` on the desired instances. Nimble names them `search` and `extract`, Context.dev uses `web_search` and `web_scrape`, and Valyu exposes the `search` and `contents` endpoints. Valyu has two `search` rows named `web` and `academic`. Set the matching environment variables and restart the daemon.
 
 Web Search returns metadata. To retrieve a page body, call `fetch` explicitly. The daemon tries enabled Fetch providers according to `fetch.order`, followed by unlisted enabled providers in declaration order. To use a single Fetch provider, enable Fetch only for that provider. The `--providers` selector applies to Search.
 
-Nimble Search leaves `search_depth` to the service unless you supply it. Its current `standard` depth costs more per successful paid search than v0.22.0’s `lite`, even though the gateway returns metadata only.
+Nimble uses `https://api.nimbleway.com` for `POST /v2/search` and `POST /v2/extract`. Nimble Search leaves `search_depth` to the service unless you supply it. Its current `standard` depth costs more per successful paid search than v0.22.0’s `lite`, even though the gateway returns metadata only.
 
 Valyu's standard Search may retrieve and charge for upstream content even when the gateway discards it. Explicit `response_length` and `max_num_results` settings bound individual requests. Web, Academic and Fetch share one local credential pool. The gateway limits attempts per key. The upstream account can still incur charges across keys.
 
@@ -898,6 +943,11 @@ alternative; do not append a duplicate table:
 
 ```toml
 [providers.youcom]
+
+[[providers.youcom.credentials]]
+api_url = "https://api.you.com/mcp/free"
+# No static limits configured. Anonymous members share the service's 429 cooldown.
+
 [[providers.youcom.instances]]
 name = "search"
 interface = "web"
@@ -909,9 +959,6 @@ name = "contents"
 interface = "fetch"
 endpoint = "contents"
 enabled = true
-
-[[providers.youcom.credentials]]
-api_url = "https://api.you.com/mcp/free"
 ```
 
 Omit `api_key_env` from the free MCP member. An existing `YDC_API_KEY` environment variable may
@@ -1784,7 +1831,7 @@ Remove the `global_default_llm` table itself, including an empty table. Its pres
 ## Agent search
 
 Agent search uses the installed and authenticated Antigravity CLI (`agy`).
-Add this configuration alongside the required `fetch_llm` configuration:
+Use this single-credential block in place of the template’s Antigravity section. Keep the required `fetch_llm` configuration.
 
 ```toml
 [providers.antigravity]
@@ -1816,6 +1863,28 @@ The provider name is fixed at `antigravity`. Keep `credential_strategy` on the p
 
 If any instance is enabled, declare at least one `[[providers.antigravity.credentials]]` table. An empty table uses the defaults below. To migrate, move `command`, `timeout_seconds`, `pass_env`, `max_concurrency`, `rate_limits` and `min_interval_seconds` from the provider into the first credential, preserving their values. Remove the old fields even for disabled instances. Each credential has independent limits, even if two entries point to the same command or account. Repeating an account can exceed its actual quota.
 
+To use two accounts, replace the entire single-member block above with this example. Install two trusted launchers named `agy-primary` and `agy-backup` on the daemon's PATH. Each must forward the CLI arguments and use its own authenticated profile. You are responsible for isolating the accounts and their credential stores. Separate commands and private working directories alone do not isolate logins.
+
+```toml
+[providers.antigravity]
+credential_strategy = "fill_first"
+
+[[providers.antigravity.credentials]]
+command = "agy-primary"
+max_concurrency = 1
+
+[[providers.antigravity.credentials]]
+command = "agy-backup"
+max_concurrency = 1
+
+[[providers.antigravity.instances]]
+name = "web"
+interface = "web"
+enabled = true
+```
+
+Both examples use the same `antigravity` / `web` selector. The second configuration permits two concurrent calls, one per credential. A busy or rate-limited primary can send work to the backup even if no call has failed. Configure only a single executable name or path in `command`. Put fixed startup arguments in a trusted launcher. Shell syntax, inline assignments, embedded flags and command substitution are rejected. Never put login secrets in the launcher arguments or TOML.
+
 | Setting | Type and default | Constraint |
 |---|---|---|
 | `command` | String, `"agy"` | One executable name or path; relative paths are anchored to the daemon's startup cwd, bare names use PATH; no shell command, embedded flags, or expansion |
@@ -1834,8 +1903,7 @@ An Agent-only search setup still needs valid Fetch LLM configuration.
 
 Install, authenticate, and choose a saved default model in Antigravity before use.
 The gateway does not install it, log in, or discover models. An Agent invocation
-with an omitted model uses the Harness default. `doctor` validates Agent configuration locally without
-checking executable availability, authentication, or model access.
+with an omitted model uses the Harness default. Run `asg doctor` from the same directory and environment as `asg start`. Both check that each active entry points to an executable file. Neither runs the command or checks authentication or model access.
 
 To pin a model, obtain its exact slug from `agy models`. Add another `[[providers.antigravity.instances]]` row with `name = "pinned"`, `interface = "web"`, `enabled = true` and `model` set to that slug. Restart the daemon, confirm the instance in `asg status` and select it by name.
 
@@ -1887,8 +1955,11 @@ cleanup also cannot guarantee termination of descendants that escape the group.
 
 The gateway tries each credential at most once per instance call. After a process
 failure it can switch to another available credential. Waiting for capacity and
-rate limits shares one `retry.request_timeout_seconds` budget. HTTP retry counts
-and backoff do not apply. Success requires exit code zero and one valid JSON terminal object with
+rate limits shares one `retry.request_timeout_seconds` budget per instance call.
+Only waiting consumes it. Execution and cleanup take additional time. Input
+rejection, cancellation or failed process cleanup stops the call. An accepted
+CLI response goes to the normal parser and content checks. A later rejection
+does not cause an account switch. HTTP retry counts and backoff do not apply. Success requires exit code zero and one valid JSON terminal object with
 `status = "SUCCESS"` and a nonempty response, followed by normal Markdown parsing.
 A soft denial, successful status, or well-formed result does not prove that the
 Agent used tools or accessed the cited sources.

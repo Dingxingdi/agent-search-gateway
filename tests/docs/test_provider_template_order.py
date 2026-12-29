@@ -135,7 +135,13 @@ def test_free_fragment_uses_the_same_provider_layout() -> None:
     source = (_ROOT / "config.youcom-free.fragment.toml").read_text(encoding="utf-8")
     guide = (_ROOT / "docs/youcom-free-mcp.md").read_text(encoding="utf-8")
     _, example, _ = guide.split("```", 2)
-    for block in (source, example):
+    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    (quickstart,) = [
+        block
+        for block in re.findall(r"^```toml\n(.*?)^```", readme, re.M | re.S)
+        if "[providers.youcom]" in block and "https://api.you.com/mcp/free" in block
+    ]
+    for block in (source, example, quickstart):
         assert re.findall(r"^\[.*$", block, re.MULTILINE) == _provider("youcom", 2)
 
 

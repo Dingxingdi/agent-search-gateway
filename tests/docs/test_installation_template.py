@@ -100,6 +100,30 @@ def test_installs_matching_candidate_template(
     assert_fresh_template(destination)
 
 
+@pytest.mark.parametrize(
+    "setting",
+    [
+        'command = "agy"',
+        "timeout_seconds = 300",
+        "pass_env = []",
+        "max_concurrency = 1",
+        "min_interval_seconds = 2",
+        "rate_limits = [{ requests = 2, period_seconds = 60 }]",
+    ],
+)
+def test_installer_rejects_agent_root_settings_before_creating_config(
+    destination: Path, download: Mock, setting: str
+) -> None:
+    header = b"[providers.antigravity]"
+    candidate = _TEMPLATE.replace(header, header + b"\n" + setting.encode(), 1)
+    assert candidate != _TEMPLATE and b"[[providers.antigravity.credentials]]" in candidate
+    download.side_effect = [_project(), _Response(candidate)]
+    with pytest.raises(ValueError, match="Agent"):
+        _run()
+    assert download.call_count == 2
+    assert not os.path.lexists(destination)
+
+
 def test_installer_rejects_wrong_dblp_release(destination: Path, download: Mock) -> None:
     stale = _TEMPLATE.replace(
         f"agent-search-gateway_{_VERSION}".encode(), b"agent-search-gateway_0.28.0"
@@ -298,6 +322,22 @@ def test_rejects_wrong_package_before_template_download(
 @pytest.mark.parametrize(
     ("source", "replacement"),
     [
+        (b"[[providers.antigravity.credentials]]", b"[[other.credentials]]"),
+        (b'command = "agy"', b'command = "agy --flag"'),
+        (b"pass_env = []", b'pass_env = ["PRIVATE"]'),
+        (
+            b'[[providers.zenrows.instances]]\nendpoint = "fetch"',
+            b'[[providers.zenrows.instances]]\nendpoint = "scrape"',
+        ),
+        (
+            b'name = "web_search"\ninterface = "web"\nendpoint = "search"',
+            b'name = "web_search"\ninterface = "web"\nendpoint = "web_search"',
+        ),
+        (
+            b"# extra_body.limit = 10\n\n[[providers.context_dev.instances]]",
+            b"extra_body.numResults = 10\n\n[[providers.context_dev.instances]]",
+        ),
+        (b"https://api.nimbleway.com", b"https://sdk.nimbleway.com"),
         (b"[[providers.tavily.instances]]", b"[[other.instances]]"),
         (b"[[providers.tavily.instances]]", b"[[providers.tavily.search]]"),
         (b'name = "search"', b'name = "different"'),
