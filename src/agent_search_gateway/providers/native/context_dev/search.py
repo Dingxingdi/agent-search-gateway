@@ -5,6 +5,7 @@ from collections.abc import Mapping
 
 from ....contracts.options import (
     OperationPolicy,
+    OptionError,
     PreparedOptions,
     compose_parameters,
     prepare_options,
@@ -22,6 +23,17 @@ from ..web_common import (
     require_object,
 )
 from .common import ContextDevClient, _error_fields
+
+
+def valid_search_limit(value: object) -> bool:
+    return type(value) is int and 1 <= value <= 100
+
+
+def _validate_search_layer(fields: Mapping[str, object]) -> None:
+    if "numResults" in fields:
+        raise OptionError("Use limit instead of numResults")
+    if "limit" in fields and not valid_search_limit(fields["limit"]):
+        raise OptionError("limit must be an integer between 1 and 100")
 
 
 def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[str, object]:
@@ -42,6 +54,7 @@ def _search_response_diagnostics(response: ResponseContext[object]) -> Mapping[s
 class ContextDevWebSearch(ContextDevClient):
     search_policy = OperationPolicy(
         protected=(("query",), ("queries",), *OUT_OF_BAND_ACTIONS),
+        validate_layer=_validate_search_layer,
     )
 
     async def search(

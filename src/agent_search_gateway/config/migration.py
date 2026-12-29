@@ -226,6 +226,10 @@ def _removed_native_option(key: str, label: str, definition: ProviderDefinition)
     return None
 
 
+def is_context_search(provider: str, row: Mapping[str, object]) -> bool:
+    return provider == "context_dev" and row.get("endpoint") in ("web_search", "search")
+
+
 def _check_removed_native_body(
     row: Mapping[str, object],
     path: str,
@@ -237,7 +241,9 @@ def _check_removed_native_body(
     if not isinstance(body, dict):
         return
     for key, value in body.items():
-        if key == "search" and isinstance(value, dict):
+        if key == "numResults" and is_context_search(definition.name, row):
+            reason = f"{path}.extra_body.numResults was removed. Use extra_body.limit instead."
+        elif key == "search" and isinstance(value, dict):
             reason = f"{path}.extra_body.search was removed. Use extra_body directly."
         elif (
             definition.name in {"zhihu", "baiduqianfan", "alphaxiv"} and key in definition.endpoints

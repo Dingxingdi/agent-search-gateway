@@ -24,6 +24,7 @@ from ..contracts.options import (
 from ..credentials.rate_limit import ResolvedRatePolicy
 from ..providers.agent.options import is_safe_agent_command, is_safe_agent_model
 from ..providers.llm.options import LLM_PROTOCOL_PAIRS, llm_policy, search_llm_option_error
+from ..providers.native.context_dev.search import valid_search_limit
 from .diagnostics import ConfigIssue, Validation
 from .migration import (
     check_generated_table,
@@ -31,6 +32,7 @@ from .migration import (
     check_removed_roots,
     check_setting_locations,
     check_unknown_roots,
+    is_context_search,
 )
 from .validation import (
     _CONNECTION_FIELDS,
@@ -493,7 +495,19 @@ def _validate_row(
         if binding is not None and policy is None:
             validation.add(ConfigIssue(body, "unsupported", f"{body} is not supported"))
         else:
-            defaults = _defaults(fields["extra_body"], body, policy, pair, validation)
+            raw = fields["extra_body"]
+            if (
+                provider.kind == "native"
+                and is_context_search(provider.name, fields)
+                and isinstance(raw, dict)
+                and "limit" in raw
+                and not valid_search_limit(raw["limit"])
+            ):
+                limit = f"{body}.limit"
+                reason = f"{limit} must be an integer between 1 and 100"
+                validation.add(ConfigIssue(limit, "options", reason))
+                validation.explained.setdefault(body, set()).add("limit")
+            defaults = _defaults(raw, body, policy, pair, validation)
     # Migration diagnostics were recorded before this row's local checks.
     if path in validation.explained or body in validation.explained:
         return

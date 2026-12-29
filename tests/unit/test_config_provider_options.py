@@ -35,6 +35,38 @@ from tests.support.native_config import resolve_with_postprocessor
 from tests.support.response_decoding import wire_decode_counts
 
 
+@pytest.mark.parametrize("limit", [0, 101, -1, True, False, 1.0, "10", None, [], {}])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_context_search_limit_has_an_indexed_config_error(limit: object, enabled: bool) -> None:
+    with pytest.raises(ConfigFailure) as caught:
+        native(
+            "context_dev",
+            "search",
+            name="web_search",
+            interface="web",
+            enabled=enabled,
+            extra_body={"limit": limit},
+        )
+    assert "providers.context_dev.instances[0].extra_body.limit" in caught.value.message
+    assert "1" in caught.value.message and "100" in caught.value.message
+
+
+def test_context_search_option_migration_is_scoped_to_the_operation_and_root() -> None:
+    options = {"limit": False, "numResults": 7}
+    for provider, endpoint, interface, extra in (
+        ("context_dev", "web_scrape", "fetch", options),
+        ("context_dev", "search", "web", {"filters": options}),
+        ("exa", "search", "web", {"numResults": 7}),
+    ):
+        declaration = native(
+            provider, endpoint, name="web_search", interface=interface, extra_body=extra
+        )
+        assert declaration.instances[0].defaults == extra
+
+    with pytest.raises(ConfigFailure, match="endpoint"):
+        native("exa", "highlights", name="web", interface="web")
+
+
 def test_native_declaration_owns_each_default_tree() -> None:
     source = {"settings": {"tags": ["first"]}}
     (instance,) = native(

@@ -1,17 +1,110 @@
 """Endpoint migrations through config validation and real native bindings."""
 
+import tomllib
+from pathlib import Path
+
 import httpx
 import pytest
 
 from agent_search_gateway.config.resolve import collect_config, resolve_config
 from agent_search_gateway.contracts.instances import InstanceKey
 from agent_search_gateway.contracts.results import KeywordSearchHit, URLFetchCandidate
+from agent_search_gateway.doctor import run_doctor
 from agent_search_gateway.errors import ConfigFailure
 from agent_search_gateway.providers.native.pooled import PooledWebProvider
 from agent_search_gateway.providers.native.registry import builtin_definitions
 from agent_search_gateway.runtime.bindings import build_bindings
+from agent_search_gateway.storage.paths import RuntimePaths
 from agent_search_gateway.url_normalization import normalize_url
-from tests.support.instance_config import runtime_config, runtime_environment
+from tests.support.instance_config import (
+    PROCESSOR_TOML,
+    PUBLIC_POOL_TOML,
+    runtime_config,
+    runtime_environment,
+)
+
+
+async def test_context_search_reports_both_removed_fields_on_one_disabled_row(
+    tmp_path: Path,
+) -> None:
+    catalog = builtin_definitions()
+    env = {"POST_KEY": "synthetic"}
+    source = (
+        PROCESSOR_TOML
+        + PUBLIC_POOL_TOML
+        + """
+        [providers.context_dev]
+        credentials = [{api_url = "https://context.test", api_key_env = "POST_KEY"}]
+
+        [[providers.context_dev.instances]]
+        name = "read"
+        interface = "fetch"
+        endpoint = "web_scrape"
+
+        [[providers.context_dev.instances]]
+        name = "web_search"
+        interface = "web"
+        endpoint = "web_search"
+        enabled = false
+        extra_body = {numResults = 7, limit = 10}
+    """
+    )
+    data = tomllib.loads(source)
+    path = "providers.context_dev.instances[1]"
+    result = collect_config(data, catalog, env)
+    assert result.config is None
+    assert [issue.path for issue in result.issues] == [
+        f"{path}.endpoint",
+        f"{path}.extra_body.numResults",
+    ]
+    assert 'from "web_search" to "search"' in result.issues[0].message
+    assert "limit" in result.issues[1].message
+    paths = RuntimePaths.from_home(tmp_path)
+    paths.config_file.parent.mkdir(parents=True, exist_ok=True)
+    paths.config_file.write_text(source)
+    report = await run_doctor(paths, environ=env)
+    assert report.exit_code == 1
+    assert all(
+        issue.message in check.message
+        for issue, check in zip(result.issues, report.checks[:2], strict=True)
+    )
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_config(data, catalog, env)
+    assert caught.value.message == result.issues[0].message
+
+    row = data["providers"]["context_dev"]["instances"][1]
+    row.update(endpoint="search", extra_body={"numResults": 7})
+    [issue] = collect_config(data, catalog, env).issues
+    assert issue.path == f"{path}.extra_body.numResults" and "limit" in issue.message
+    with pytest.raises(ConfigFailure) as caught:
+        resolve_config(data, catalog, env)
+    assert caught.value.message == issue.message
+
+
+@pytest.mark.parametrize("endpoint", ["search", "web_search"])
+def test_context_search_reports_independent_limit_and_migration_errors(endpoint: str) -> None:
+    row = {
+        "name": "web_search",
+        "interface": "web",
+        "endpoint": endpoint,
+        "extra_body": {"limit": False, "numResults": 10},
+    }
+    data = runtime_config(
+        {
+            "context_dev": {
+                "instances": [row],
+                "credentials": [{"api_url": "https://context.test", "api_key_env": "ENV_A"}],
+            }
+        }
+    )
+    path = "providers.context_dev.instances[0]"
+    result = collect_config(data, builtin_definitions(), runtime_environment())
+    expected = [f"{path}.endpoint"] if endpoint == "web_search" else []
+    assert [issue.path for issue in result.issues] == [
+        *expected,
+        f"{path}.extra_body.numResults",
+        f"{path}.extra_body.limit",
+    ]
 
 
 def test_disabled_context_dev_search_migration_preserves_name() -> None:

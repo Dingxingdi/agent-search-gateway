@@ -101,6 +101,17 @@ def _interfaces(name: str) -> set[NativeInterface]:
     }
 
 
+@pytest.mark.parametrize(
+    "body", [{"numResults": 7}, {"numResults": None, "limit": 2}, {"limit": 0}]
+)
+def test_context_search_checks_each_layer_before_merging(body: dict[str, object]) -> None:
+    policy = _policy(("context_dev", "search", "web"))
+    valid = {"limit": 10}
+    for configured, override in ((body, valid), (valid, body)):
+        with pytest.raises(provider_options.OptionError):
+            provider_options.prepare_options(policy, configured, override)
+
+
 @pytest.mark.parametrize("operation", ["search", "fetch"])
 def test_youcom_validate_declared_options_and_free_transport_controls(operation: str) -> None:
     case_key = _web_key("youcom", operation)
@@ -2180,7 +2191,9 @@ def test_firecrawl_protects_targets_and_metadata_only_search(
                 provider_options.prepare_options(policy, configured, override)
 
 
-@pytest.mark.parametrize("provider", ["tavily", "parallel", "firecrawl", "open_websearch"])
+@pytest.mark.parametrize(
+    "provider", ["tavily", "parallel", "firecrawl", "open_websearch", "context_dev"]
+)
 @pytest.mark.parametrize("operation", ["search", "fetch"])
 @pytest.mark.parametrize("field", _OUT_OF_BAND_FIELDS)
 def test_rejects_out_of_band_actions(provider: str, operation: str, field: str) -> None:
