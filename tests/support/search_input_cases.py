@@ -235,23 +235,34 @@ def assert_request(
     *,
     origin: str = "https://api.example.test",
 ) -> None:
-    assert request.method == case.method
-    assert request.url.copy_with(query=None) == origin + case.path
+    assert request.method == case.method, f"expected method {case.method}, got {request.method}"
+    url = request.url.copy_with(query=None)
+    assert url.copy_with(path="/") == httpx.URL(origin + "/"), f"expected origin {origin}"
+    # HTTP sends "/" for both an empty base path and an explicit root.
+    path = case.path or "/"
+    assert url.raw_path == path.encode("ascii"), f"expected path {path}, got {url.raw_path!r}"
     for name, value in case.headers.items():
-        assert request.headers.get_list(name) == [value]
-    if not case.headers or "X-No-Cache" in case.headers:
-        assert "authorization" not in request.headers
-        assert "x-api-key" not in request.headers
+        assert request.headers.get_list(name) == [value], f"incorrect or repeated header {name}"
+    auth_names = {"authorization", "x-api-key", "x-subscription-token", "sgai-apikey"}
+    expected_auth = auth_names.intersection(name.lower() for name in case.headers)
+    actual_auth = {
+        name
+        for name, value in request.headers.multi_items()
+        if name in auth_names or "PRIVATE_AUTH" in value
+    }
+    assert actual_auth == expected_auth, f"unexpected authentication headers: {actual_auth}"
     if case.method == "GET":
-        assert request.content == b""
-        assert request.url.params.multi_items() == list(expected.items())
-        assert request.url.query == urlencode(expected).encode("ascii")
+        assert request.content == b"", "unexpected GET body"
+        assert request.url.params.multi_items() == list(expected.items()), "wrong query items"
+        assert request.url.query == urlencode(expected).encode("ascii"), "wrong query encoding"
         return
-    assert not request.url.query
-    assert request.headers["content-type"] == "application/json"
+    assert not request.url.query, "unexpected POST query"
+    assert request.headers.get_list("content-type") == ["application/json"], "wrong body type"
     actual = json.loads(request.content, object_pairs_hook=unique_fields)
     # Python equality alone cannot tell false from zero or an integer from a float.
-    assert json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
+    assert json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True), (
+        f"wrong JSON values or types for {case.method} {path}"
+    )
 
 
 def assert_youcom_rpc(request: httpx.Request, tool: str, arguments: dict[str, object]) -> str:
