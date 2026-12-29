@@ -6,10 +6,9 @@ from dataclasses import dataclass
 from ..contracts.instances import InstanceKey, ProviderDefinition
 from ..credentials.retry import RetryPolicy
 from .connections import ResolvedProvider, validate_connections
-from .declarations import validate_declarations, validate_public_capability
+from .declarations import check_migrations, validate_provider_tables, validate_public_capability
 from .diagnostics import ConfigIssue, Validation
 from .loader import ResolvedInputLimits, validate_globals
-from .migration import check_roots
 from .references import ResolvedFetchLLM, validate_fetch_order, validate_processing_pools
 
 
@@ -61,15 +60,22 @@ def _validate(
     environ: Mapping[str, str],
     validation: Validation,
 ) -> ValidationResult:
-    check_roots(data, validation)
+    kinds = check_migrations(data, catalog, validation)
     retry, limits = validate_globals(data, validation)
-    facts = validate_declarations(data, catalog, validation)
+    facts = validate_provider_tables(data, catalog, validation, kinds)
     validate_public_capability(facts, validation)
     order = validate_fetch_order(data, facts, catalog, validation)
     pools = validate_processing_pools(data, facts, validation)
     if not facts.providers_readable:
         return ValidationResult(validation.issues, None)
-    providers, modes = validate_connections(data, facts.providers, catalog, environ, validation)
+    providers, modes = validate_connections(
+        data,
+        facts.providers,
+        catalog,
+        environ,
+        validation,
+        enabled_providers=facts.enabled_providers,
+    )
     targets = DependencyTargets(http_modes=modes)
     if validation.issues:
         return ValidationResult(validation.issues, None, targets)

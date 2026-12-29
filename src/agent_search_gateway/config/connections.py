@@ -285,7 +285,8 @@ def _member_transport(
 
 
 def _credential_members(
-    declaration: ProviderDeclaration,
+    name: str,
+    active: bool,
     table: Mapping[str, object],
     options: Mapping[str, object],
     definition: ProviderDefinition | None,
@@ -293,8 +294,6 @@ def _credential_members(
     quotas: QuotaIndex,
     validation: Validation,
 ) -> list[tuple[str, ResolvedCredential]]:
-    name = declaration.name
-    active = declaration.active
     label = f"providers.{name}.credentials"
     members = validation.table_array(table.get("credentials", []), label)
     if members is None:
@@ -329,7 +328,7 @@ def _credential_members(
             for key in sorted(required - member.keys()):
                 validation.check(f"{path}.{key}", "required", _required_string, member, key, path)
             for key in missing_refs:
-                if key not in member:
+                if key not in member and key not in validation.explained.get(path, set()):
                     reason = f"{path} requires {key}"
                     validation.add(ConfigIssue(f"{path}.{key}", "required", reason))
             secrets = _resolve_references(fields.references, path, environ, validation)
@@ -436,6 +435,8 @@ def _bind_provider(
     quotas: QuotaIndex,
     validation: Validation,
     modes: dict[bool, None],
+    *,
+    active: bool,
 ) -> ResolvedProvider | None:
     if declaration.kind == "agent":
         return ResolvedProvider(
@@ -445,10 +446,10 @@ def _bind_provider(
     use_proxy, strategy, options = _provider_settings(
         declaration.name, table, definition, validation
     )
-    if declaration.active and use_proxy is not None:
+    if active and use_proxy is not None:
         modes[use_proxy] = None
     members = _credential_members(
-        declaration, table, options, definition, environ, quotas, validation
+        declaration.name, active, table, options, definition, environ, quotas, validation
     )
     instances = declaration.instances
     if definition is not None:
@@ -473,6 +474,8 @@ def validate_connections(
     catalog: Mapping[str, ProviderDefinition],
     environ: Mapping[str, str],
     validation: Validation,
+    *,
+    enabled_providers: set[str] | None = None,
 ) -> tuple[tuple[ResolvedProvider, ...], tuple[bool, ...]]:
     """Bind a single snapshot. No adapters or network clients are constructed."""
     providers = _require_mapping(data.get("providers", {}), "providers")
@@ -488,6 +491,11 @@ def validate_connections(
                 quotas,
                 validation,
                 modes,
+                active=(
+                    declaration.name in enabled_providers
+                    if enabled_providers is not None
+                    else declaration.active
+                ),
             )
             if provider is not None:
                 resolved.append(provider)

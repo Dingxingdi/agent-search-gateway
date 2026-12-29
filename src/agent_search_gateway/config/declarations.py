@@ -28,8 +28,9 @@ from .diagnostics import ConfigIssue, Validation
 from .migration import (
     check_generated_table,
     check_native_migration,
-    check_roots,
+    check_removed_roots,
     check_setting_locations,
+    check_unknown_roots,
 )
 from .validation import (
     _CONNECTION_FIELDS,
@@ -146,12 +147,14 @@ def _agent_provider(name: str, table: Mapping[str, object], label: str) -> Agent
     )
 
 
-def _provider_settings(kind: ProviderKind) -> set[str]:
+def _provider_settings(kind: ProviderKind, definition: ProviderDefinition | None) -> set[str]:
     if kind == "agent":
         return {"command", "timeout_seconds", "pass_env"} | _LIMIT_FIELDS
     allowed = _CONNECTION_FIELDS.copy()
     if kind == "llm":
         allowed.add("type")
+    elif definition is not None:
+        allowed.update(definition.allowed_config_keys)
     return allowed
 
 
@@ -173,9 +176,57 @@ class DeclarationFacts:
 
     providers: tuple[ProviderDeclaration, ...] = ()
     rows: list[InstanceFact] = field(default_factory=list)
+    # An enabled row can still require credentials even if its options prevent binding.
+    enabled_providers: set[str] = field(default_factory=set)
     by_key: dict[InstanceKey, InstanceFact] = field(default_factory=dict)
     unreadable_providers: set[str] = field(default_factory=set, repr=False)
     providers_readable: bool = True
+
+
+def _provider_kind(
+    name: str, table: object, catalog: Mapping[str, ProviderDefinition]
+) -> ProviderKind | None:
+    if name == ANTIGRAVITY:
+        return "agent"
+    if name in catalog:
+        return "native"
+    if isinstance(table, dict) and table.get("type") == "llm" and name.strip() and ":" not in name:
+        return "llm"
+    return None
+
+
+def check_migrations(
+    data: Mapping[str, object],
+    catalog: Mapping[str, ProviderDefinition],
+    validation: Validation,
+) -> dict[str, ProviderKind]:
+    """Identify providers and diagnose migrations before ordinary configuration checks."""
+    check_removed_roots(data, validation)
+    providers = data.get("providers")
+    kinds: dict[str, ProviderKind] = {}
+    if isinstance(providers, dict):
+        for name, raw in providers.items():
+            kind = _provider_kind(name, raw, catalog)
+            if kind is None:
+                continue
+            kinds[name] = kind
+            if kind != "llm" and isinstance(raw, dict) and "type" in raw:
+                label = f"providers.{name}"
+                validation.explain(label, "type", f"{label} is reserved for a built-in provider")
+
+        for name, kind in kinds.items():
+            table = providers[name]
+            if not isinstance(table, dict):
+                continue
+            label = f"providers.{name}"
+            if kind == "native":
+                check_native_migration(table, label, catalog[name], validation)
+            else:
+                check_generated_table(table, label, validation, llm=kind == "llm")
+            settings = _provider_settings(kind, catalog.get(name))
+            check_setting_locations(table, label, settings, validation, agent=kind == "agent")
+    check_unknown_roots(data, validation)
+    return kinds
 
 
 def _provider_tables(
@@ -183,6 +234,7 @@ def _provider_tables(
     catalog: Mapping[str, ProviderDefinition],
     validation: Validation,
     facts: DeclarationFacts,
+    kinds: Mapping[str, ProviderKind],
 ) -> Iterator[tuple[str, Mapping[str, object], ProviderKind]]:
     providers = validation.check(
         "providers", "table", _require_mapping, data.get("providers", {}), "providers"
@@ -194,33 +246,30 @@ def _provider_tables(
         if name == "default_max_concurrency" and not isinstance(raw, dict):
             continue  # Already diagnosed during root migration.
         label = f"providers.{name}"
-        if name in catalog or name == ANTIGRAVITY:
-            table = validation.check(label, "table", _require_mapping, raw, label)
-            if table is None:
-                facts.unreadable_providers.add(name)
-                continue
-            if "type" in table:
-                validation.explain(label, "type", f"{label} is reserved for a built-in provider")
-            yield name, table, "agent" if name == ANTIGRAVITY else "native"
-        elif not isinstance(raw, dict) or raw.get("type") != "llm":
+        kind = kinds.get(name)
+        if kind is None:
             path = f"providers[{index}]"
-            reason = f'{path} must be a known provider or type "llm"'
-            validation.add(ConfigIssue(path, "provider", reason))
+            if isinstance(raw, dict) and raw.get("type") == "llm":
+                reason = "Custom provider name must be non-empty and contain no colon"
+                validation.add(ConfigIssue(path, "provider_name", reason))
+            else:
+                reason = f'{path} must be a known provider or type "llm"'
+                validation.add(ConfigIssue(path, "provider", reason))
             facts.unreadable_providers.add(name)
-        elif not name.strip() or ":" in name:
-            reason = "Custom provider name must be non-empty and contain no colon"
-            validation.add(ConfigIssue(f"providers[{index}]", "provider_name", reason))
+            continue
+        table = validation.check(label, "table", _require_mapping, raw, label)
+        if table is None:
             facts.unreadable_providers.add(name)
-        else:
-            yield name, raw, "llm"
+            continue
+        settings = _provider_settings(kind, catalog.get(name))
+        _check_keys(table, settings | {"instances"}, label, validation=validation)
+        yield name, table, kind
 
 
 def parse_declarations(
     data: Mapping[str, object], catalog: Mapping[str, ProviderDefinition]
 ) -> tuple[ProviderDeclaration, ...]:
-    validation = Validation("first")
-    check_roots(data, validation)
-    return validate_declarations(data, catalog, validation).providers
+    return validate_declarations(data, catalog, Validation("first")).providers
 
 
 def validate_declarations(
@@ -228,26 +277,20 @@ def validate_declarations(
     catalog: Mapping[str, ProviderDefinition],
     validation: Validation,
 ) -> DeclarationFacts:
-    """Validate every explicit declaration after the shared root checks."""
+    kinds = check_migrations(data, catalog, validation)
+    return validate_provider_tables(data, catalog, validation, kinds)
+
+
+def validate_provider_tables(
+    data: Mapping[str, object],
+    catalog: Mapping[str, ProviderDefinition],
+    validation: Validation,
+    kinds: Mapping[str, ProviderKind],
+) -> DeclarationFacts:
+    """Validate explicit declarations after the migration scan."""
     facts = DeclarationFacts()
-    tables = tuple(_provider_tables(data, catalog, validation, facts))
-    for name, table, kind in tables:
-        label = f"providers.{name}"
-        if kind == "native":
-            check_native_migration(table, label, catalog[name], validation)
-        else:
-            check_generated_table(table, label, validation, llm=kind == "llm")
-
-    for name, table, kind in tables:
-        settings = _provider_settings(kind)
-        if kind == "native":
-            settings.update(catalog[name].allowed_config_keys)
-        check_setting_locations(
-            table, f"providers.{name}", settings, validation, agent=kind == "agent"
-        )
-
     providers = []
-    for name, table, kind in tables:
+    for name, table, kind in _provider_tables(data, catalog, validation, facts, kinds):
         label = f"providers.{name}"
         agent = None
         if kind == "agent":
@@ -267,6 +310,8 @@ def validate_declarations(
             fields = validation.check(path, "table", _require_mapping, raw, path)
             if fields is not None:
                 _validate_row(row, fields, provider, catalog.get(name), facts, validation)
+                if row.enabled:
+                    facts.enabled_providers.add(name)
 
     valid = _validate_activation(facts.rows, validation)
     facts.providers = tuple(

@@ -77,6 +77,34 @@ async def test_removed_roots_precede_unknowns_without_duplicate_reports(tmp_path
     assert "PRIVATE" not in repr(failures)
 
 
+async def test_provider_migrations_precede_root_and_global_errors(tmp_path: Path) -> None:
+    failures = await _failures(
+        tmp_path,
+        EXAMPLE_TOML
+        + """
+        [retry]
+        request_timout_seconds = 1
+        [PRIVATE_ROOT]
+        [providers.legacy]
+        type = "llm"
+        protocol = "openai"
+        PRIVATE_KEY = 2
+        [providers.deepseek]
+        api_key = "PRIVATE"
+        [providers.linkup.web]
+        """,
+    )
+    assert [message.split()[0] for message in failures] == [
+        "providers.legacy.protocol",
+        "providers.deepseek.api_key",
+        "providers.linkup.web",
+        "root",
+        "retry",
+        "providers.legacy",
+    ]
+    assert "PRIVATE" not in repr(failures)
+
+
 async def test_invalid_table_skips_only_its_own_children(tmp_path: Path) -> None:
     failures = await _failures(tmp_path, "retry = false\ninput_limits = []\n" + EXAMPLE_TOML)
     assert failures == ["retry must be a table", "input_limits must be a table"]
@@ -341,6 +369,34 @@ def test_only_active_members_need_credentials_and_explicit_references() -> None:
     assert all(not provider.credentials for provider in resolved.providers[-4:])
 
 
+@pytest.mark.parametrize("enabled", [True, False, "invalid"])
+def test_invalid_row_keeps_independently_known_http_requirements(enabled: bool | str) -> None:
+    data = tomllib.loads(EXAMPLE_TOML)
+    data["providers"]["deepseek"] = {
+        "use_proxy": False,
+        "instances": [
+            {
+                "name": "search",
+                "endpoint": "search",
+                "interface": "web",
+                "extra_body": False,
+                "enabled": enabled,
+            }
+        ],
+        "credentials": [{"api_url": "https://a", "api_key_env": "MISSING"}],
+    }
+    result = collect_config(data, builtin_definitions(), EXAMPLE_ENV)
+    assert result.config is None
+    row = "providers.deepseek.instances[0]"
+    expected = [f"{row}.extra_body"]
+    if enabled is True:
+        expected.append("providers.deepseek.credentials[0].api_key_env")
+    elif enabled == "invalid":
+        expected.insert(0, f"{row}.enabled")
+    assert [issue.path for issue in result.issues] == expected
+    assert result.targets.http_modes == ((True, False) if enabled is True else (True,))
+
+
 def test_dependency_targets_require_a_known_active_http_mode() -> None:
     data = tomllib.loads(EXAMPLE_TOML)
     providers = data["providers"]
@@ -382,25 +438,66 @@ async def test_invalid_member_locations_are_explained_once(tmp_path: Path) -> No
     ]
 
 
-async def test_misplaced_references_do_not_create_missing_member_errors(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("key", "email"),
+    [
+        ("api_key_env", "contact_email_env"),
+        ("api_key", "contact_email"),
+        ("secret", "contact_email"),
+    ],
+)
+async def test_misplaced_references_do_not_create_missing_member_errors(
+    tmp_path: Path, key: str, email: str
+) -> None:
+    failures = await _failures(
+        tmp_path,
+        EXAMPLE_TOML
+        + f"""
+        [providers.openalex]
+        instances = [{{name="a", endpoint="works", interface="academic"}}]
+        {key} = "PRIVATE"
+        credentials = [{{}}, {{contact_email_env="MISSING"}}]
+
+        [providers.unpaywall]
+        instances = [{{name="b", endpoint="doi", interface="resolve"}}]
+        {email} = "PRIVATE"
+        credentials = [{{}}]
+        """,
+    )
+    assert [message.split()[0] for message in failures] == [
+        f"providers.openalex.{key}",
+        f"providers.unpaywall.{email}",
+        "providers.openalex.credentials[1].contact_email_env:",
+    ]
+    assert "PRIVATE" not in repr(failures)
+
+
+async def test_legacy_member_references_only_explain_their_own_missing_values(
+    tmp_path: Path,
+) -> None:
     failures = await _failures(
         tmp_path,
         EXAMPLE_TOML
         + """
         [providers.openalex]
         instances = [{name="a", endpoint="works", interface="academic"}]
-        api_key_env = "PRIVATE"
-        credentials = [{}, {contact_email_env="MISSING"}]
+        credentials = [{api_key="PRIVATE"}, {secret="PRIVATE", api_key_env="MISSING"}, {}]
 
         [providers.unpaywall]
         instances = [{name="b", endpoint="doi", interface="resolve"}]
-        contact_email_env = "PRIVATE"
-        credentials = [{}]
+        credentials = [{contact_email="PRIVATE"}, {}]
         """,
     )
+    keys = "providers.openalex.credentials"
+    contacts = "providers.unpaywall.credentials"
     assert [message.split()[0] for message in failures] == [
-        "providers.openalex.api_key_env",
-        "providers.unpaywall.contact_email_env",
-        "providers.openalex.credentials[1].contact_email_env:",
+        f"{keys}[0].api_key",
+        f"{keys}[1].secret",
+        f"{contacts}[0].contact_email",
+        f"{keys}[1].api_key_env:",
+        f"{keys}[2]",
+        f"{contacts}[1]",
     ]
+    assert "api_key_env" in failures[0] and "api_key_env" in failures[1]
+    assert "contact_email_env" in failures[2]
     assert "PRIVATE" not in repr(failures)

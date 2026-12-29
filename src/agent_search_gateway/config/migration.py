@@ -8,7 +8,6 @@ from .validation import (
     _CONNECTION_FIELDS,
     _CREDENTIAL_FIELDS,
     _NATIVE_INSTANCE_FIELDS,
-    _check_keys,
     _config_error,
     _reject_removed_default_limit,
 )
@@ -55,9 +54,7 @@ def check_processing_fields(
             )
 
 
-def check_roots(data: Mapping[str, object], validation: Validation | None = None) -> None:
-    if validation is None:
-        validation = Validation("first")
+def check_removed_roots(data: Mapping[str, object], validation: Validation) -> None:
     # Keep the combined migration guide so even first-error callers see all replacements.
     errors = [f"{key} was removed. Migrate to {_ROOTS[key]}." for key in data if key in _ROOTS]
     if errors:
@@ -74,18 +71,34 @@ def check_roots(data: Mapping[str, object], validation: Validation | None = None
                 hint="Configure credentials individually.",
             )
         )
+
+
+def check_roots(data: Mapping[str, object], validation: Validation | None = None) -> None:
+    """Check roots in isolation when a provider catalog is unavailable."""
+    if validation is None:
+        validation = Validation("first")
+    check_removed_roots(data, validation)
+    check_unknown_roots(data, validation)
+
+
+def check_unknown_roots(data: Mapping[str, object], validation: Validation) -> None:
     for index, key in enumerate(data):
         if key not in _ALLOWED_ROOTS and key not in _ROOTS:
             validation.unknown("root", index, _ALLOWED_ROOTS)
 
 
+_REFERENCE_ALIASES = {
+    "api_key": "api_key_env",
+    "secret": "api_key_env",
+    "contact_email": "contact_email_env",
+}
+
+
 def _check_credential_field(key: str, path: str, label: str, validation: Validation) -> None:
-    target = {
-        "api_key": "api_key_env",
-        "secret": "api_key_env",
-        "contact_email": "contact_email_env",
-        "default_max_concurrency": "max_concurrency",
-    }.get(key, key)
+    target = _REFERENCE_ALIASES.get(key, key)
+    if key == "default_max_concurrency":
+        target = "max_concurrency"
+    validation.explained.setdefault(label, set()).add(target)
     validation.explain(
         path, key, f"{path}.{key} is not allowed. Configure {label}.credentials[].{target} instead."
     )
@@ -118,6 +131,12 @@ def check_setting_locations(
             for key in member:
                 if key in _CONNECTION_FIELDS:
                     validation.explain(path, key, f"{path}.{key} belongs in {label}.")
+                elif key in _REFERENCE_ALIASES:
+                    target = _REFERENCE_ALIASES[key]
+                    reason = f"{path}.{key} is not allowed. Configure {path}.{target} instead."
+                    validation.explain(path, key, reason)
+                    if target not in member:
+                        validation.explained[path].add(target)
     for path, row in _table_rows(table, label, "instances"):
         for key in row:
             if not agent and key in _CREDENTIAL_FIELDS:
@@ -125,7 +144,6 @@ def check_setting_locations(
             # Injected providers may also register a connection option named "name".
             elif key in settings and key not in _NATIVE_INSTANCE_FIELDS:
                 validation.explain(path, key, f"{path}.{key} belongs in {label}.")
-    _check_keys(table, settings | {"instances"}, label, validation=validation)
 
 
 def check_generated_table(

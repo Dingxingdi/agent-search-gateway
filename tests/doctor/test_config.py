@@ -199,6 +199,8 @@ async def test_doctor_rejects_mixed_search_defaults_before_runtime(
         ),
         (
             '[providers.messages]\ntype = "llm"\n'
+            'credentials = [{api_url="https://messages.test", '
+            f'api_key_env="{environment_name()}"}}]\n'
             '[[providers.messages.instances]]\nname = "web"\n'
             'interface = "web"\nprotocol = "anthropic"\n'
             'endpoint = "messages"\nenabled = true\nmodel = "ok"',
