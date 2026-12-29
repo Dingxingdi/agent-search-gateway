@@ -62,21 +62,10 @@ def _credential_limits_summary(credential: ResolvedCredential | AgentProviderCon
 
 def _configuration_checks(config_file: Path, environ: Mapping[str, str]) -> _DoctorConfiguration:
     try:
-        exists = config_file.exists()
-    except OSError:
-        return _DoctorConfiguration(
-            (DoctorCheck(DoctorStatus.FAIL, "unable to inspect config file"),)
-        )
-    if not exists:
-        return _DoctorConfiguration(
-            (DoctorCheck(DoctorStatus.FAIL, f"config file not found: {config_file}"),)
-        )
-    try:
         data = load_toml(config_file)
     except ConfigFailure as exc:
-        return _DoctorConfiguration(
-            (DoctorCheck(DoctorStatus.FAIL, f"config parse failed: {exc.message}"),)
-        )
+        prefix = "config parse failed: " if exc.reason == "toml_parse" else ""
+        return _DoctorConfiguration((DoctorCheck(DoctorStatus.FAIL, prefix + exc.message),))
     try:
         providers = resolve_config(data, builtin_definitions(), environ).providers
     except ConfigFailure as exc:

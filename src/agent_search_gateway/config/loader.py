@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..credentials.retry import RetryPolicy
+from ..errors import ConfigFailure, ErrorCode
 from .validation import _config_error, _positive_float, _positive_int, _require_mapping
 
 
@@ -54,7 +55,30 @@ def load_toml(path: Path) -> dict[str, object]:
     try:
         with path.open("rb") as handle:
             return tomllib.load(handle)
-    except (OSError, ValueError, RecursionError):
-        # Parser exceptions may include raw TOML or invalid UTF-8 bytes.
-        pass
-    raise _config_error("failed to load config")
+    except FileNotFoundError:
+        error = _config_error(f"config file not found: {path}")
+    except OSError:
+        error = _config_error(f"unable to read config file: {path}")
+    except UnicodeDecodeError:
+        error = _parse_error("invalid UTF-8")
+    except RecursionError:
+        error = _parse_error("TOML nested too deeply")
+    except tomllib.TOMLDecodeError as exc:
+        # Older interpreters only supply a message, which may contain raw TOML.
+        line = getattr(exc, "lineno", None)
+        column = getattr(exc, "colno", None)
+        detail = "invalid TOML"
+        if type(line) is int and type(column) is int and line > 0 and column > 0:
+            detail += f" at line {line}, column {column}"
+        error = _parse_error(detail)
+    except ValueError:
+        # For example, integers exceeding the interpreter's digit limit.
+        error = _parse_error("invalid TOML")
+    # Leave the handler before raising so private data cannot leak through __context__.
+    raise error
+
+
+def _parse_error(detail: str) -> ConfigFailure:
+    return ConfigFailure(
+        ErrorCode.CONFIG_ERROR, f"failed to load config: {detail}", reason="toml_parse"
+    )

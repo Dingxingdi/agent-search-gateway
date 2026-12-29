@@ -1,7 +1,9 @@
+import re
+import tomllib
 from hashlib import sha256
 from io import StringIO
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
@@ -273,6 +275,48 @@ async def test_doctor_reports_removed_provider_option(
     assert migration.original not in failures[0]
     assert migration.conflict not in failures[0]
     assert paths.config_file.read_bytes() == original
+
+
+async def test_missing_file_has_the_same_safe_reason_at_both_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = RuntimePaths.from_home(tmp_path)
+    await _assert_file_failure(paths, monkeypatch, f"config file not found: {paths.config_file}")
+
+
+async def _assert_file_failure(
+    paths: RuntimePaths, monkeypatch: pytest.MonkeyPatch, reason: str, *, prefix: str = ""
+) -> None:
+    forbidden = Mock(side_effect=AssertionError("unexpected activity after a file error"))
+    monkeypatch.setattr(httpx, "AsyncClient", forbidden)
+    monkeypatch.setattr(doctor, "_probe_open_websearch_health", forbidden)
+    monkeypatch.setattr("asyncio.create_subprocess_exec", forbidden)
+    monkeypatch.setattr("agent_search_gateway.daemon.server.Runtime.build", forbidden)
+    monkeypatch.setattr(ForegroundDaemon, "_bind_socket", forbidden)
+
+    daemon = ForegroundDaemon(paths, environ={})
+    with patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
+        report = await run_doctor(paths, environ={})
+        opened.assert_called_once_with(paths.config_file, "rb")
+        opened.reset_mock()
+        with pytest.raises(ConfigFailure) as caught:
+            await daemon.start()
+        opened.assert_called_once_with(paths.config_file, "rb")
+
+    assert caught.value.code is ErrorCode.CONFIG_ERROR
+    location = r"(?: at line [1-9]\d*, column [1-9]\d*)?"
+    assert re.fullmatch(re.escape(reason) + location, caught.value.message)
+    assert caught.value.__context__ is caught.value.__cause__ is None
+    assert report.exit_code == 1
+    assert report.checks[0] == DoctorCheck(DoctorStatus.FAIL, prefix + caught.value.message)
+    assert report.checks[1:] == tuple(
+        DoctorCheck(DoctorStatus.OK, f"directory is creatable: {path}")
+        for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
+    )
+    assert "private-marker" not in repr(report)
+    assert not daemon.ready.is_set() and daemon._runtime is None
+    assert not paths.socket_file.exists()
+    forbidden.assert_not_called()
 
 
 async def test_doctor_reports_missing_and_invalid_config_without_stopping_other_checks(
@@ -772,21 +816,49 @@ async def test_doctor_renders_member_checks_without_authentication_values(
 
 
 @pytest.mark.parametrize(
-    "invalid", [b"private-marker = \xff", b"[private-marker]\n[private-marker]\n"]
+    ("invalid", "detail"),
+    [
+        pytest.param(b"private-marker = 1\nprivate-marker = 2", "invalid TOML", id="duplicate"),
+        pytest.param(b"[private-marker]\n[private-marker]\n", "invalid TOML", id="table"),
+        pytest.param(b"private-marker = [", "invalid TOML", id="truncated"),
+        pytest.param(b"private-marker = \xff", "invalid UTF-8", id="encoding"),
+        pytest.param(
+            b"private-marker = " + b"[" * 4000 + b"]" * 4000,
+            "TOML nested too deeply",
+            id="nested",
+        ),
+    ],
 )
-async def test_doctor_and_start_mask_unreadable_toml(tmp_path: Path, invalid: bytes) -> None:
+async def test_doctor_and_start_mask_unreadable_toml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: bytes, detail: str
+) -> None:
     paths = RuntimePaths.from_home(tmp_path)
-    paths.config_file.parent.mkdir(parents=True, exist_ok=True)
+    paths.config_file.parent.mkdir(parents=True)
     paths.config_file.write_bytes(invalid)
-    report = await run_doctor(paths, environ={})
-    assert report.exit_code == 1
-    assert report.checks[0].message == "config parse failed: failed to load config"
-    daemon = ForegroundDaemon(paths, environ={})
-    with pytest.raises(ConfigFailure, match="^failed to load config$") as caught:
-        await daemon.start()
-    assert caught.value.__context__ is None
+    await _assert_file_failure(
+        paths, monkeypatch, f"failed to load config: {detail}", prefix="config parse failed: "
+    )
     assert paths.config_file.read_bytes() == invalid
-    assert not paths.socket_file.exists()
+
+
+@pytest.mark.parametrize(
+    ("line", "column", "suffix"),
+    [(2, 4, " at line 2, column 4"), (2, "private-marker", ""), (False, 4, ""), (2, -1, "")],
+)
+def test_loader_only_uses_positive_integer_parser_positions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line: object, column: object, suffix: str
+) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text("[private-marker]\n[private-marker]\n")
+    with pytest.raises(tomllib.TOMLDecodeError) as parser:
+        tomllib.loads(path.read_text())
+    monkeypatch.setattr(parser.value, "lineno", line, raising=False)
+    monkeypatch.setattr(parser.value, "colno", column, raising=False)
+    monkeypatch.setattr(tomllib, "load", Mock(side_effect=parser.value))
+    with pytest.raises(ConfigFailure) as caught:
+        load_toml(path)
+    assert caught.value.message == "failed to load config: invalid TOML" + suffix
+    assert caught.value.__context__ is caught.value.__cause__ is None
 
 
 async def test_doctor_and_start_identify_conflicting_members_without_values(tmp_path: Path) -> None:
