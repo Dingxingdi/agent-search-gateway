@@ -13,7 +13,7 @@ from ...contracts.execution import ChatMessage, FetchReservation
 from ...credentials.rate_limit import SelectionBudget, make_rate_gate
 from ...errors import ErrorCode, ExecutionFailure
 from ...input_limits import PreparedInput
-from .antigravity_cli import prepare_agent_input, run_antigravity
+from .antigravity_cli import AgentCleanupError, prepare_agent_input, run_antigravity
 
 
 class _ProcessReservation:
@@ -139,16 +139,21 @@ class AntigravityRunner:
         budget: SelectionBudget,
     ) -> str:
         lease = ticket.consume()
-        async with lease if lease is not None else nullcontext():
-            return await run_antigravity(
-                model,
-                prepared,
-                provider_name=self._config.name,
-                command=self._command,
-                timeout_seconds=self._config.timeout_seconds,
-                pass_env=self._config.pass_env,
-                quota=None,
-                acquire_rate_permit=partial(
-                    self._rate.permit, timeout_seconds=self._timeout, budget=budget
-                ),
-            )
+        try:
+            async with lease if lease is not None else nullcontext():
+                return await run_antigravity(
+                    model,
+                    prepared,
+                    provider_name=self._config.name,
+                    command=self._command,
+                    timeout_seconds=self._config.timeout_seconds,
+                    pass_env=self._config.pass_env,
+                    quota=None,
+                    acquire_rate_permit=partial(
+                        self._rate.permit, timeout_seconds=self._timeout, budget=budget
+                    ),
+                )
+        except AgentCleanupError as exc:
+            failure = exc.failure
+        # Restore the safe execution failure only after leaving the reservation.
+        raise failure

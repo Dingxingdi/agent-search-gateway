@@ -82,6 +82,42 @@ def test_terminal_envelope_rejects_unsafe_outcomes(
     assert "raw-secret" not in str(caught.value)
 
 
+async def test_runner_preserves_safe_failure_when_cleanup_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typing import Any
+
+    from agent_search_gateway.config.declarations import AgentProviderConfig
+    from agent_search_gateway.providers.agent import antigravity_cli as adapter
+    from agent_search_gateway.providers.agent.runner import AntigravityRunner
+
+    command = write_fake_cli(tmp_path, "sys.exit(9)")
+    gate = CapacityGate(1)
+    runner = AntigravityRunner(
+        AgentProviderConfig("alias", "antigravity", str(command), 1, 2, ()),
+        gate,
+        request_timeout_seconds=1,
+        prompt_max_bytes=1024,
+    )
+    cleanup = adapter._cleanup_process
+    cleaned = False
+
+    async def fail_after_cleanup(*args: Any) -> None:
+        nonlocal cleaned
+        assert await cleanup(*args) is None
+        cleaned = True
+        raise RuntimeError("CLEANUP_SENTINEL")
+
+    monkeypatch.setattr(adapter, "_cleanup_process", fail_after_cleanup)
+    with pytest.raises(ExecutionFailure) as caught:
+        await runner(None, [])
+    assert cleaned and gate.in_use == 0
+    assert caught.value.reason == "nonzero_exit"
+    assert caught.value.diagnostics["exit_code"] == 9
+    assert caught.value.__context__ is caught.value.__cause__ is None
+    assert "CLEANUP_SENTINEL" not in repr(vars(caught.value))
+
+
 async def test_agent_model_is_one_argument_and_private_context_suppresses_previews(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

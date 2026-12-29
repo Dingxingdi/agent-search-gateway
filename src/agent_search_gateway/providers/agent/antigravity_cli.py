@@ -65,6 +65,14 @@ def _curated_environment(pass_env: Sequence[str]) -> dict[str, str]:
     }
 
 
+class AgentCleanupError(Exception):
+    """Leave credential selection without dispatching another process."""
+
+    def __init__(self, failure: ExecutionFailure) -> None:
+        super().__init__("Agent process cleanup could not be confirmed")
+        self.failure = failure
+
+
 def _execution_failure(reason: str) -> ExecutionFailure:
     return ExecutionFailure(
         ErrorCode.ALL_PROVIDERS_FAILED, "Agent invocation failed", reason=reason
@@ -247,28 +255,38 @@ async def _cleanup_process(
     if not drained:
         reaped = await _drain_and_reap(process, _REAP_TIMEOUT_SECONDS)
         failed = failed or not reaped
-    if failed:
-        log_event(
-            logging.getLogger(__name__),
-            logging.DEBUG,
-            "agent_cleanup_failed",
-            stage="agent_process_cleanup",
-            reason="execution_failure",
-        )
-        return "execution_failure"
-    return None
+    return "execution_failure" if failed else None
 
 
 async def _finish_cleanup(task: asyncio.Task[str | None]) -> str | None:
-    # Retain and await the shielded task even when shutdown cancels us twice.
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        while not task.done():
-            with suppress(asyncio.CancelledError):
-                await asyncio.shield(task)
-        task.result()
-        raise
+    # Observe the cleanup outcome even when cancellation arrives while we wait.
+    cancelled = None
+    while True:
+        try:
+            reason = await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            if cancelled is None:
+                cancelled = exc
+            if not task.cancelled():
+                continue
+            reason = "execution_failure"
+        except Exception:
+            # Never expose the cleanup exception or let it replace the launch failure.
+            reason = "execution_failure"
+        break
+    if reason is not None:
+        with suppress(Exception):
+            log_event(
+                logging.getLogger(__name__),
+                logging.DEBUG,
+                "agent_cleanup_failed",
+                exc_info=False,
+                stage="agent_process_cleanup",
+                reason="execution_failure",
+            )
+    if cancelled is not None:
+        raise cancelled
+    return reason
 
 
 def _system_argument_limit() -> int | None:
@@ -410,14 +428,13 @@ async def run_antigravity(
             spawn_attempted = False
             stdout_capture = bytearray()
             tasks: list[asyncio.Task[None] | asyncio.Task[int]] = []
-            succeeded = False
+            response: str | None = None
             process: asyncio.subprocess.Process | None = None
             stdout_count, stderr_count = _ByteCount(), _ByteCount()
             diagnostics: dict[str, object] = {}
             env_redactor = SecretRedactor()
             failure: ExecutionFailure | None = None
             cancelled = False
-            cleanup_failed = False
 
             def record_diagnostic() -> dict[str, object]:
                 # Cleanup may acquire the handle after cancellation during shielded spawn.
@@ -430,17 +447,15 @@ async def run_antigravity(
                     and spawn.exception() is None
                 ):
                     known_process = spawn.result()
-                reason: str | None = "success" if succeeded else "execution_failure"
+                reason: str | None = "execution_failure" if response is None else "success"
                 if failure is not None:
                     reason = failure.reason
                 category = diagnostics.get(
                     "category", failure.reason if failure is not None else "unknown"
                 )
-                if cleanup_failed:
-                    reason, category = "execution_failure", "unknown"
                 if cancelled:
                     reason, category = "cancelled", "cancelled"
-                failed = not succeeded or failure is not None or cancelled or cleanup_failed
+                failed = response is None or failure is not None or cancelled
                 fields = safe_diagnostic_fields(
                     {
                         **diagnostics,
@@ -533,8 +548,6 @@ async def run_antigravity(
                     response = _decode_terminal_response(
                         stdout_capture, wait.result(), diagnostics=diagnostics
                     )
-                    succeeded = True
-                    return response
             except TimeoutError:
                 failure = _execution_failure("timeout")
             except OSError as exc:
@@ -546,23 +559,20 @@ async def run_antigravity(
                 raise
             except ExecutionFailure as exc:
                 failure = exc
-                raise
             finally:
                 # Cleanup can force EOF on a pipe that was still open at interruption.
                 stdout_incomplete = not stdout_count.eof
                 cleanup = asyncio.create_task(_cleanup_process(spawn, tasks))
                 try:
                     cleanup_reason = await _finish_cleanup(cleanup)
-                    if succeeded and cleanup_reason is not None:
+                    if cleanup_reason is not None and failure is None:
                         diagnostics["category"] = "unknown"
-                        failure = _execution_failure(cleanup_reason)
-                        raise failure
+                        failure = _execution_failure("execution_failure")
                 except asyncio.CancelledError:
-                    cancelled = True
-                    raise
-                except Exception:
-                    cleanup_failed = True
-                    raise
+                    # When cancellation started cleanup, preserve that first exception.
+                    if not cancelled:
+                        cancelled = True
+                        raise
                 finally:
                     if spawn_attempted:
                         best_effort_diagnostics(record_diagnostic)
@@ -583,6 +593,10 @@ async def run_antigravity(
                                 response_incomplete=stdout_incomplete,
                                 extra_redactor=env_redactor,
                             )
-            # Raise outside the handler so a spawn error cannot expose argv via __context__.
-            assert failure is not None
-            raise failure
+            # Raise outside handlers so errors cannot expose argv or OS details via context.
+            if failure is not None:
+                if cleanup_reason is not None:
+                    raise AgentCleanupError(failure)
+                raise failure
+            assert response is not None
+            return response

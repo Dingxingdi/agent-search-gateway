@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from agent_search_gateway.concurrency import CapacityGate
+from agent_search_gateway.credentials.pool import CredentialMember, CredentialPool
 from agent_search_gateway.credentials.rate_limit import (
     RateGate,
     ResolvedRatePolicy,
@@ -370,6 +371,48 @@ def assert_pipes_drained(processes: list[asyncio.subprocess.Process]) -> None:
     assert process.returncode is not None
     assert process.stdout is not None and process.stdout.at_eof()
     assert process.stderr is not None and process.stderr.at_eof()
+
+
+async def test_uncertain_cleanup_stops_fallback_after_terminal_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = write_fake_cli(tmp_path, "sys.exit(7)", name="first")
+    second = write_fake_cli(tmp_path, "sys.exit(8)", name="second")
+    gate = CapacityGate(1)
+    pool = CredentialPool(
+        "agent", "agy", [CredentialMember(first, gate), CredentialMember(second, gate)]
+    )
+    processes = track_processes(monkeypatch)
+    cleanup = adapter._cleanup_process
+    confirmed = False
+
+    async def uncertain_cleanup(*args: Any) -> str:
+        nonlocal confirmed
+        confirmed = await cleanup(*args) is None
+        return "execution_failure"
+
+    monkeypatch.setattr(adapter, "_cleanup_process", uncertain_cleanup)
+
+    async def launch(command: Path) -> str:
+        return await adapter.run_antigravity(
+            None,
+            [],
+            provider_name="agy",
+            command=str(command),
+            timeout_seconds=2,
+            pass_env=(),
+            quota=None,
+        )
+
+    with pytest.raises(adapter.AgentCleanupError) as caught:
+        await pool.invoke(launch)
+    assert [process.returncode for process in processes] == [7]
+    assert confirmed
+    assert_pipes_drained(processes)
+    assert gate.in_use == 0
+    assert not isinstance(caught.value, ExecutionFailure)
+    assert caught.value.failure.reason == "nonzero_exit"
+    assert caught.value.failure.diagnostics["exit_code"] == 7
 
 
 def hanging_cli(
@@ -733,14 +776,28 @@ async def test_cancellation_previews_captured_stdout_once(
         session.close()
 
 
+@pytest.mark.parametrize("cleanup_raises", [False, True])
 async def test_cancellation_and_second_cancel_wait_for_cleanup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    cleanup_raises: bool,
 ) -> None:
     monkeypatch.setattr(adapter, "_TERMINATE_GRACE_SECONDS", 0.1, raising=False)
     caplog.set_level(logging.DEBUG, logger=adapter.__name__)
     command, ready = hanging_cli(tmp_path, ignore_term=True)
+    cleanup = adapter._cleanup_process
+    cleaning = asyncio.Event()
+    cleaned = False
+
+    async def finish(*args: Any) -> None:
+        nonlocal cleaned
+        cleaning.set()
+        cleaned = await cleanup(*args) is None
+        if cleanup_raises:
+            raise RuntimeError("CLEANUP_SENTINEL")
+
+    monkeypatch.setattr(adapter, "_cleanup_process", finish)
     gate = CapacityGate(1)
     task = asyncio.create_task(
         adapter.run_antigravity(
@@ -755,16 +812,23 @@ async def test_cancellation_and_second_cancel_wait_for_cleanup(
     )
     state = await wait_for_json(ready)
     try:
-        task.cancel()
-        await asyncio.sleep(0.02)
+        task.cancel("first")
+        await asyncio.wait_for(cleaning.wait(), 1)
+        assert gate.in_use == 1
         assert not any(
             getattr(record, "gateway_event", None) == "agent_process_diagnostic"
             for record in caplog.records
         )
-        task.cancel()
+        task.cancel("second")
         with pytest.raises(asyncio.CancelledError) as caught:
             await asyncio.wait_for(task, 2)
+        assert caught.value.args == ("first",)
+        assert cleaned
         assert_clean(state, gate)
+        assert sum(
+            getattr(record, "gateway_event", None) == "agent_cleanup_failed"
+            for record in caplog.records
+        ) == int(cleanup_raises)
         events = [
             record
             for record in caplog.records
@@ -1199,9 +1263,9 @@ async def test_detached_descendant_cannot_hold_cleanup_open(
             with pytest.raises(asyncio.CancelledError):
                 await task
         else:
-            with pytest.raises(ExecutionFailure) as caught:
+            with pytest.raises(adapter.AgentCleanupError) as caught:
                 await task
-            assert caught.value.reason == "timeout"
+            assert caught.value.failure.reason == "timeout"
         assert not process_is_alive(pid)
         with pytest.raises(ChildProcessError):
             os.waitpid(pid, os.WNOHANG)
@@ -1314,14 +1378,14 @@ async def test_signal_errors_keep_cleanup_bounded_and_preserve_outcome(
             with pytest.raises(asyncio.CancelledError):
                 await task
         else:
-            with pytest.raises(ExecutionFailure) as caught:
+            with pytest.raises(adapter.AgentCleanupError) as caught:
                 await task
             expected = {
                 "timeout": "timeout",
                 "success": "execution_failure",
                 "failure": "terminal_status_failure",
             }[outcome]
-            assert caught.value.reason == expected
+            assert caught.value.failure.reason == expected
             assert "private" not in str(caught.value)
         assert {0, signal.SIGTERM, signal.SIGKILL} <= set(signals)
         assert len(readers_finished) == 2
