@@ -5,7 +5,7 @@
 
 `agent-search-gateway` runs a local foreground daemon. Use `search` to combine Web retrieval, academic discovery and model-generated results. Use `fetch` to read a discovered or known HTTP(S) URL.
 
-**Current source (v0.29.0 with [unreleased changes](CHANGELOG.md#unreleased)).** Native, LLM and Agent providers use `[[providers.<provider>.instances]]`. An omitted `enabled` turns an instance on. [Migrate your configuration and Status clients together](#provider-configuration-migration) before restarting. A merge updates this guide and Pages ahead of publication.
+**Current source ([v0.30.0](CHANGELOG.md#0300)).** This release changes the ZenRows and Context.dev endpoints, the Nimble origin and the Antigravity credential layout. An omitted `enabled` turns an instance on. [Migrate your configuration and Status clients together](#provider-configuration-migration) before restarting. A merge updates this guide and Pages ahead of publication.
 
 **Version history.** The [31 historical versions](docs/designs/architectures/20261227-release-history-migration.md#11-版本对照和清理边界) end at `12.0.0 → 0.28.0`. That change only renumbers the original named-instance release. Check [GitHub Releases](https://github.com/Dingxingdi/agent-search-gateway/releases) and [PyPI](https://pypi.org/project/agent-search-gateway/#history) before using a tag, filename or pin. A version in this guide may still be awaiting publication. Already on a higher number? [Switch explicitly](#upgrade-or-uninstall).
 
@@ -21,14 +21,14 @@ Use Python 3.11 or newer on a Unix-like system with [uv](https://docs.astral.sh/
 
 ### Choose a source
 
-Use the checkout row to try the current source. Use the `v0.29.0` tag and file examples **only after verified publication**. For another release, substitute its verified tag and filenames. Run `asg --version` after installing and use the guide and template for that version. An unpinned install can still select an older release.
+Use the checkout row to try the current source. Use the `v0.30.0` tag and file examples **only after verified publication**. For another release, substitute its verified tag and filenames. Run `asg --version` after installing and use the guide and template for that version. An unpinned install can still select an older release.
 
 | Source | CLI | CLI with MCP |
 |---|---|---|
-| Official Git tag | `uv tool install 'agent-search-gateway @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v0.29.0'` | `uv tool install 'agent-search-gateway[mcp] @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v0.29.0'` |
+| Official Git tag | `uv tool install 'agent-search-gateway @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v0.30.0'` | `uv tool install 'agent-search-gateway[mcp] @ git+https://github.com/Dingxingdi/agent-search-gateway.git@v0.30.0'` |
 | Existing checkout, from its root | `uv tool install .` | `uv tool install '.[mcp]'` |
-| GitHub Release wheel | `uv tool install ./agent_search_gateway-0.29.0-py3-none-any.whl` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-0.29.0-py3-none-any.whl"` |
-| GitHub Release source distribution | `uv tool install ./agent_search_gateway-0.29.0.tar.gz` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-0.29.0.tar.gz"` |
+| GitHub Release wheel | `uv tool install ./agent_search_gateway-0.30.0-py3-none-any.whl` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-0.30.0-py3-none-any.whl"` |
+| GitHub Release source distribution | `uv tool install ./agent_search_gateway-0.30.0.tar.gz` | `uv tool install "agent-search-gateway[mcp] @ file://$PWD/agent_search_gateway-0.30.0.tar.gz"` |
 | PyPI latest stable, once published | `uv tool install agent-search-gateway` | `uv tool install 'agent-search-gateway[mcp]'` |
 | PyPI exact published version | `uv tool install 'agent-search-gateway==<published PEP 440 version>'` | `uv tool install 'agent-search-gateway[mcp]==<published PEP 440 version>'` |
 
@@ -2070,7 +2070,7 @@ name = "search_publ"
 interface = "academic"
 endpoint = "search_publ"
 enabled = true
-extra_body.app = "agent-search-gateway_0.29.0"
+extra_body.app = "agent-search-gateway_0.30.0"
 # extra_body.h = 10
 
 [[providers.dblp.credentials]]

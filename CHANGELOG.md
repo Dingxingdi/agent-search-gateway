@@ -8,10 +8,15 @@ The first public release is `v0.1.0`. The [historical mapping](docs/designs/arch
 
 ## [Unreleased]
 
+## [0.30.0]
+
+See [GitHub Releases](https://github.com/Dingxingdi/agent-search-gateway/releases/tag/v0.30.0) for the publication date.
+
 ### Changed
 
 - **Breaking configuration change.** [Migrate a copy manually](README.md#provider-configuration-migration), including disabled rows. Use ZenRows `fetch` for both interfaces, Context.dev `search` with `limit` for Web and the Nimble origin `https://api.nimbleway.com`. Keep existing instance names and selectors. Move Antigravity launch settings and quotas into `[[providers.antigravity.credentials]]`. Multiple entries share a pool across instances.
-- `doctor` and `start` now check active Agent executables and local HTTP settings. Default doctor output shows only failures and a summary. Use `asg doctor --verbose` for the full report. After restarting, use CLI and MCP `status` to verify the running inventory.
+- `doctor` and `start` now check active Agent executables and local HTTP settings. Default doctor output shows only failures and a summary. Use `asg doctor --verbose` for the full report.
+- **Upgrade and rollback.** Keep `enabled = false` on inactive rows. Back up the package and configuration together. After restarting, check the CLI and MCP Status results against your enabled instances. To roll back, restore both backups and restart the matching services.
 
 ## [0.29.0]
 
