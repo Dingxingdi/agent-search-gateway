@@ -954,8 +954,8 @@ async def test_invalid_instances_match_startup_without_network(
         )
     before = paths.config_file.read_bytes()
     env = {environment_name(): "private-marker", "CONTACT": "reader@example.org"}
-    client = Mock(side_effect=AssertionError("unexpected health request"))
-    monkeypatch.setattr(httpx, "AsyncClient", client)
+    send = Mock(side_effect=AssertionError("unexpected health request"))
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
     with pytest.raises(ConfigFailure) as caught:
         resolve_config(load_toml(paths.config_file), builtin_definitions(), env)
     report = await run_doctor(paths, environ=env)
@@ -970,4 +970,4 @@ async def test_invalid_instances_match_startup_without_network(
         for path in (paths.socket_file.parent, paths.results_dir, paths.logs_dir)
     )
     assert paths.config_file.read_bytes() == before
-    client.assert_not_called()
+    send.assert_not_called()

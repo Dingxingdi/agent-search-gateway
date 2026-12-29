@@ -1,4 +1,5 @@
 import asyncio
+import socket
 from pathlib import Path
 
 import httpx
@@ -13,11 +14,16 @@ from tests.doctor._support import environment_name, write_instance_config
 
 
 @pytest.fixture(autouse=True)
-async def forbid_gateway_connections(monkeypatch: pytest.MonkeyPatch) -> None:
+async def forbid_network_connections(monkeypatch: pytest.MonkeyPatch) -> None:
     def forbidden(*args: object, **kwargs: object) -> None:
-        raise AssertionError("doctor must not open a Gateway Unix socket connection")
+        raise AssertionError("doctor must not send requests or open network connections")
 
-    monkeypatch.setattr(asyncio.get_running_loop(), "create_unix_connection", forbidden)
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "create_unix_connection", forbidden)
+    monkeypatch.setattr(loop, "create_connection", forbidden)
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(httpx.AsyncClient, "send", forbidden)
+    monkeypatch.setattr(doctor, "_probe_open_websearch_health", forbidden)
 
 
 @pytest.mark.parametrize(
@@ -25,7 +31,7 @@ async def forbid_gateway_connections(monkeypatch: pytest.MonkeyPatch) -> None:
     [None, "open_websearch", "langsearch"],
     ids=["unconfigured", "disabled", "langsearch"],
 )
-async def test_doctor_without_enabled_open_websearch_skips_runtime_and_http_client(
+async def test_doctor_without_enabled_open_websearch_skips_runtime_and_http_requests(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     web_provider: str | None,
@@ -54,12 +60,7 @@ async def test_doctor_without_enabled_open_websearch_skips_runtime_and_http_clie
     def forbidden_runtime_build(*args: object, **kwargs: object) -> Runtime:
         raise AssertionError("doctor must not build Runtime")
 
-    class ForbiddenClient:
-        def __init__(self, *args: object, **kwargs: object) -> None:
-            raise AssertionError("doctor must not construct HTTP clients")
-
     monkeypatch.setattr(Runtime, "build", forbidden_runtime_build)
-    monkeypatch.setattr(httpx, "AsyncClient", ForbiddenClient)
 
     langsearch_value = "synthetic-doctor-member-value"
     report = await run_doctor(
@@ -99,7 +100,6 @@ async def test_doctor_agent_default_model_and_missing_command_stay_local(
         raise AssertionError("doctor must not probe Agent, HTTP, or Runtime")
 
     monkeypatch.setattr(Runtime, "build", forbidden)
-    monkeypatch.setattr(httpx, "AsyncClient", forbidden)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden)
     monkeypatch.setattr(asyncio, "create_subprocess_shell", forbidden)
     monkeypatch.setattr(subprocess, "Popen", forbidden)
@@ -150,11 +150,9 @@ async def test_doctor_validates_fetch_only_pools_without_any_llm_http(
                 )
 
     def forbidden(*args: object, **kwargs: object) -> None:
-        raise AssertionError("Doctor must not build Runtime or create HTTP/probe clients")
+        raise AssertionError("Doctor must not build Runtime or send HTTP requests")
 
     monkeypatch.setattr(Runtime, "build", forbidden)
-    monkeypatch.setattr(httpx, "AsyncClient", forbidden)
-    monkeypatch.setattr(doctor, "_probe_open_websearch_health", forbidden)
     environ = {
         environment_name(): "synthetic-primary",
         **{
@@ -244,7 +242,6 @@ async def test_doctor_disabled_and_unreferenced_credentials_stay_local(
         raise AssertionError("doctor must not build Runtime or probe dormant credentials")
 
     monkeypatch.setattr(Runtime, "build", forbidden)
-    monkeypatch.setattr(httpx, "AsyncClient", forbidden)
     report = await run_doctor(paths, environ={environment_name(): "[REDACTED_SECRET]"})
     assert report.exit_code == 0
     assert "MISSING_ENV" not in repr(report)

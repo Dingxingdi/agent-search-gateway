@@ -169,8 +169,11 @@ async def build_bindings(
     """Own all transport state for one assembly, including a fresh quota index."""
     resources = RuntimeResources()
     active = tuple(p for p in config.providers if p.active)
-    needs_tls = any(not p.use_proxy for p in active if p.kind != "agent")
-    direct = _prepare_direct_ssl_context() if needs_tls else None
+    if prepared is not None:
+        direct = prepared.direct_ssl_context
+    else:
+        needs_tls = any(not p.use_proxy for p in active if p.kind != "agent")
+        direct = _prepare_direct_ssl_context() if needs_tls else None
     builder = HTTPPoolBuilder(resources, http_client_factory, direct, config.retry)
     async with resources.close_on_error():
         directory: dict[InstanceKey, BoundInstance] = {}

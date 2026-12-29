@@ -1,5 +1,7 @@
 """Runtime-local HTTP clients, Agent runners and shared quota gates."""
 
+from __future__ import annotations
+
 import asyncio
 import logging
 import os
@@ -8,7 +10,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 import httpx
 
@@ -32,7 +34,9 @@ from ..providers.llm.gemini_interactions import GeminiInteractionsClient
 from ..providers.llm.openai_chat import OpenAIChatCompletionsClient
 from ..providers.llm.openai_responses import OpenAIResponsesClient
 from ..providers.llm.pooled import PooledLLMClient
-from .preflight import PreparedDependencies
+
+if TYPE_CHECKING:
+    from .preflight import PreparedDependencies
 
 HttpClientFactory = Callable[..., httpx.AsyncClient]
 
@@ -361,7 +365,7 @@ class ProviderResources:
         builder: HTTPPoolBuilder,
         limits: ResolvedInputLimits,
         prepared: PreparedDependencies | None = None,
-    ) -> "ProviderResources":
+    ) -> ProviderResources:
         if provider.kind == "llm":
             return cls(await builder.build_llm(provider, limits.llm_request_body_bytes))
         if provider.kind == "agent":

@@ -172,7 +172,7 @@ async def test_doctor_checks_rest_credentials_without_network(
         pytest.fail("doctor attempted runtime construction or network access")
 
     monkeypatch.setattr(Runtime, "build", forbidden)
-    monkeypatch.setattr(httpx, "AsyncClient", forbidden)
+    monkeypatch.setattr(httpx.AsyncClient, "send", forbidden)
     env = {environment_name(): "example"}
     value = "synthetic-member-value"
     if available:

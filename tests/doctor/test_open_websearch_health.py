@@ -1,7 +1,7 @@
 import asyncio
 import gzip
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from functools import partial
 from io import StringIO
 from pathlib import Path
@@ -17,6 +17,21 @@ from agent_search_gateway.doctor import checks as doctor
 from agent_search_gateway.doctor.health import _probe_open_websearch_health
 from agent_search_gateway.storage.paths import RuntimePaths
 from tests.doctor._support import environment_name, write_instance_config
+
+
+def _record_clients(
+    monkeypatch: pytest.MonkeyPatch, handler: Callable[[httpx.Request], httpx.Response]
+) -> list[httpx.AsyncClient]:
+    make_client = partial(httpx.AsyncClient, transport=httpx.MockTransport(handler))
+    clients: list[httpx.AsyncClient] = []
+
+    def create_client(**kwargs: Any) -> httpx.AsyncClient:
+        client = make_client(**kwargs)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(httpx, "AsyncClient", create_client)
+    return clients
 
 
 async def test_multiple_instances_probe_each_member_once(
@@ -214,15 +229,7 @@ async def test_doctor_reports_malformed_health_response_and_finishes(
 
     response = httpx.Response(code, headers=headers, stream=httpx.ByteStream(body))
     handler = Mock(return_value=response)
-    make_client = partial(httpx.AsyncClient, transport=httpx.MockTransport(handler))
-    clients: list[httpx.AsyncClient] = []
-
-    def create_client(**kwargs: Any) -> httpx.AsyncClient:
-        client = make_client(**kwargs)
-        clients.append(client)
-        return client
-
-    monkeypatch.setattr(httpx, "AsyncClient", create_client)
+    clients = _record_clients(monkeypatch, handler)
     report = await doctor.run_doctor(paths, environ={environment_name(): "present"})
 
     assert report.checks[-1] == _member_health(
@@ -234,9 +241,10 @@ async def test_doctor_reports_malformed_health_response_and_finishes(
         "GET",
         "http://127.0.0.1:3210/health",
     )
-    (client,) = clients
+    preflight, client = clients
+    assert preflight.trust_env and preflight.is_closed
+    assert not client.trust_env and client.is_closed
     assert response.is_closed
-    assert client.is_closed
 
 
 @pytest.mark.parametrize(
@@ -421,8 +429,7 @@ async def test_doctor_limits_decoded_health_body_and_finishes(
             yield b""
 
     response = httpx.Response(200, headers={"Content-Encoding": "gzip"}, stream=Chunks())
-    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response))
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client)
+    clients = _record_clients(monkeypatch, lambda request: response)
     report = await doctor.run_doctor(paths, environ={environment_name(): "present"})
 
     expected = (
@@ -432,7 +439,10 @@ async def test_doctor_limits_decoded_health_body_and_finishes(
     )
     assert report.checks[-1] == _member_health(expected)
     assert consumed_tail is (extra == 0)
-    assert response.is_closed and client.is_closed
+    preflight, client = clients
+    assert preflight.trust_env and preflight.is_closed
+    assert not client.trust_env and client.is_closed
+    assert response.is_closed
 
 
 async def test_health_rejects_success_if_parsing_crosses_deadline(

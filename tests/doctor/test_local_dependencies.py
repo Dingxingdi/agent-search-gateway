@@ -1,13 +1,17 @@
-"""Executable dependency checks shared by doctor and foreground startup."""
+"""Local dependency checks shared by doctor and foreground startup."""
 
 import asyncio
 import os
+import socket
+import ssl
 import subprocess
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 from agent_search_gateway.contracts.instances import InstanceKey
@@ -52,6 +56,7 @@ async def _startup_failure(paths: RuntimePaths, env: dict[str, str]) -> str:
     with pytest.raises(ConfigFailure) as failure:
         await asyncio.wait_for(daemon.start(), timeout=3)
     assert failure.value.code is ErrorCode.CONFIG_ERROR
+    assert failure.value.__cause__ is failure.value.__context__ is None
     assert not daemon.ready.is_set() and daemon._runtime is None
     assert not paths.socket_file.exists()
     return failure.value.message
@@ -247,3 +252,176 @@ async def test_unset_and_empty_paths_do_not_consult_host_path(
     env["PATH"] = ""
     assert (await run_doctor(paths, environ=env)).exit_code == 1
     assert "credentials[0].command" in await _startup_failure(paths, env)
+
+
+@pytest.fixture
+def local_http(monkeypatch: pytest.MonkeyPatch, no_launch: None) -> Iterator[None]:
+    names = ("http_proxy", "https_proxy", "all_proxy", "no_proxy", "ssl_cert_file", "ssl_cert_dir")
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+    dns = Mock(side_effect=AssertionError("unexpected DNS lookup"))
+    send = AsyncMock(side_effect=AssertionError("unexpected HTTP request"))
+    monkeypatch.setattr(socket, "getaddrinfo", dns)
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    yield
+    dns.assert_not_called()
+    send.assert_not_called()
+
+
+def _http_paths(
+    home: Path, *, primary_proxy: bool = False, arxiv: bool = True, resolver: bool = True
+) -> RuntimePaths:
+    paths = RuntimePaths.from_home(home)
+    write_instance_config(paths.config_file)
+    config = paths.config_file.read_text().replace(
+        "[providers.primary]", f"[providers.primary]\nuse_proxy = {str(primary_proxy).lower()}"
+    )
+    paths.config_file.write_text(
+        config
+        + f"""
+        [providers.arxiv]
+        use_proxy = false
+        [[providers.arxiv.credentials]]
+        [[providers.arxiv.instances]]
+        name = "papers"
+        interface = "academic"
+        endpoint = "query"
+        enabled = {str(arxiv).lower()}
+
+        [providers.unpaywall]
+        use_proxy = true
+        [[providers.unpaywall.credentials]]
+        contact_email_env = "TEST_CONTACT"
+        [[providers.unpaywall.instances]]
+        name = "doi"
+        interface = "resolve"
+        endpoint = "doi"
+        enabled = {str(resolver).lower()}
+        """
+    )
+    return paths
+
+
+@pytest.mark.usefixtures("local_http")
+async def test_mixed_http_modes_report_one_failure_per_active_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _http_paths(tmp_path)
+    env = {environment_name(): "present", "TEST_CONTACT": "test@example.org"}
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "private-ca"))
+    monkeypatch.setenv("HTTPS_PROXY", "unknown://user:private-pass@private-proxy.invalid")
+
+    report = await run_doctor(paths, environ=env)
+    failures = [c.message for c in report.checks if c.status is DoctorStatus.FAIL]
+    assert len(failures) == 2
+    assert "direct" in failures[0] and "TLS" in failures[0]
+    assert "proxy" in failures[1]
+    assert report.exit_code == 1
+    assert await _startup_failure(paths, env) == failures[0]
+    assert "private-" not in repr(report)
+
+
+@pytest.mark.usefixtures("local_http")
+@pytest.mark.parametrize("mode", ["direct", "proxy", "mixed"])
+async def test_http_preflight_reuses_direct_context_and_closes_only_temporary_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    paths = _http_paths(
+        tmp_path, primary_proxy=mode == "proxy", arxiv=mode != "proxy", resolver=mode != "direct"
+    )
+    env = {environment_name(): "present", "TEST_CONTACT": "test@example.org"}
+    if mode == "direct":
+        # The disabled resolver cannot trigger an environment-proxy check.
+        monkeypatch.setenv("https_proxy", "invalid://private-proxy.invalid")
+    else:
+        monkeypatch.setenv("https_proxy", "http://proxy.invalid:3128")
+
+    contexts: list[ssl.SSLContext] = []
+    clients: list[httpx.AsyncClient] = []
+    closed: list[httpx.AsyncClient] = []
+    create_context = httpx.create_ssl_context
+    initialize = httpx.AsyncClient.__init__
+    close = httpx.AsyncClient.aclose
+
+    def direct_context(**kwargs: Any) -> ssl.SSLContext:
+        context = create_context(**kwargs)
+        assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+        contexts.append(context)
+        return context
+
+    def record_client(client: httpx.AsyncClient, **kwargs: Any) -> None:
+        initialize(client, **kwargs)
+        clients.append(client)
+        limits = kwargs["limits"]
+        assert limits.max_connections is None and limits.max_keepalive_connections == 20
+        if client.trust_env:
+            assert kwargs.keys() == {"limits"}
+        else:
+            assert kwargs["verify"] is contexts[-1]
+
+    async def record_close(client: httpx.AsyncClient) -> None:
+        closed.append(client)
+        await close(client)
+
+    monkeypatch.setattr(httpx, "create_ssl_context", direct_context)
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", record_client)
+    monkeypatch.setattr(httpx.AsyncClient, "aclose", record_close)
+    direct_checks = int(mode != "proxy")
+    proxy_checks = int(mode != "direct")
+    assert (await run_doctor(paths, environ=env)).exit_code == 0
+    assert len(contexts) == direct_checks
+    assert len(clients) == proxy_checks and closed == clients
+
+    async with _running(ForegroundDaemon(paths, environ=env)):
+        # Each invocation prepares the active modes independently.
+        assert len(contexts) == 2 * direct_checks
+        assert len(closed) == 2 * proxy_checks
+        assert closed == clients[: len(closed)]
+        assert all(client.is_closed and client.trust_env for client in closed)
+        business = clients[len(closed) :]
+        assert len(business) == (3 if mode == "mixed" else 2)
+        assert all(not client.is_closed for client in business)
+        assert sum(not client.trust_env for client in business) == (0 if mode == "proxy" else 2)
+    assert len(closed) == len(clients) and set(closed) == set(clients)
+
+
+@pytest.mark.usefixtures("local_http")
+@pytest.mark.parametrize("fault", ["invalid-port", "missing-socks", "proxy-error", "invalid-ca"])
+async def test_proxy_initialization_failure_is_safe_and_shared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    paths = _http_paths(tmp_path, primary_proxy=True, arxiv=False)
+    env = {environment_name(): "present", "TEST_CONTACT": "test@example.org"}
+    if fault == "invalid-port":
+        monkeypatch.setenv("all_proxy", "http://private-user@proxy.invalid:private-port")
+    elif fault == "invalid-ca":
+        ca = tmp_path / "private-ca"
+        ca.write_text("broken")
+        monkeypatch.setenv("SSL_CERT_FILE", str(ca))
+    else:
+        error = ImportError if fault == "missing-socks" else httpx.ProxyError
+        monkeypatch.setattr(httpx, "AsyncClient", Mock(side_effect=error("private-exception")))
+
+    report = await run_doctor(paths, environ=env)
+    failures = [c.message for c in report.checks if c.status is DoctorStatus.FAIL]
+    assert len(failures) == 1 and "proxy" in failures[0]
+    assert await _startup_failure(paths, env) == failures[0]
+    assert "private-" not in repr(report)
+
+
+@pytest.mark.usefixtures("local_http")
+async def test_explicit_ca_file_precedes_invalid_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _http_paths(tmp_path)
+    env = {environment_name(): "present", "TEST_CONTACT": "test@example.org"}
+    ca = httpx.create_ssl_context(trust_env=False).get_ca_certs(binary_form=True)[0]
+    bundle = tmp_path / "private-ca"
+    bundle.write_text(ssl.DER_cert_to_PEM_cert(ca))
+    monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path / "missing"))
+
+    assert (await run_doctor(paths, environ=env)).exit_code == 0
+    async with _running(ForegroundDaemon(paths, environ=env)):
+        assert paths.socket_file.is_socket()

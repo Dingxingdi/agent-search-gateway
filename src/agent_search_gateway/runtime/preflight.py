@@ -1,19 +1,24 @@
 """Prepare local dependencies without running an Agent or building business clients."""
 
 import os
+import ssl
 import stat
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
+import httpx
+
 from ..config.diagnostics import ConfigIssue, Validation
 from ..config.resolve import DependencyTargets
+from .resources import _create_http_client, _prepare_direct_ssl_context
 
 
 @dataclass(frozen=True, slots=True)
 class PreparedDependencies:
     commands: Mapping[tuple[str, int], str] = field(repr=False)
+    direct_ssl_context: ssl.SSLContext | None = field(default=None, repr=False)
 
 
 def startup_cwd() -> Path | None:
@@ -54,6 +59,20 @@ def _find_command(
     return None, reason
 
 
+async def _check_proxy() -> ConfigIssue | None:
+    # Use the same limits and default trust_env as a business client, without sending.
+    try:
+        client = _create_http_client(
+            httpx.AsyncClient, use_proxy=True, direct_ssl_context=None, label="environment proxy"
+        )
+    except (OSError, ValueError, ImportError, httpx.InvalidURL, httpx.ProxyError):
+        return ConfigIssue(
+            "http.proxy", "initialization", "Invalid TLS or proxy environment for HTTP providers"
+        )
+    await client.aclose()
+    return None
+
+
 async def prepare_local(
     targets: DependencyTargets, environ: Mapping[str, str], cwd: Path | None, validation: Validation
 ) -> PreparedDependencies:
@@ -64,4 +83,14 @@ async def prepare_local(
             validation.add(ConfigIssue(target.path, "executable", f"{target.path}: {reason}"))
         else:
             commands[target.provider, target.index] = entry
-    return PreparedDependencies(MappingProxyType(commands))
+
+    # HTTPX reads proxy and CA settings from the process, not the credential snapshot.
+    direct = None
+    for use_proxy in targets.http_modes:
+        if use_proxy:
+            issue = await _check_proxy()
+            if issue is not None:
+                validation.add(issue)
+        else:
+            direct = validation.check("http.direct", "tls", _prepare_direct_ssl_context)
+    return PreparedDependencies(MappingProxyType(commands), direct)

@@ -496,7 +496,7 @@ async def test_doctor_and_status_are_independent_of_gateway_socket_state(
         pytest.fail("diagnostic must not initialize runtime or invoke an unrelated operation")
 
     monkeypatch.setattr(Runtime, "build", forbidden)
-    monkeypatch.setattr(httpx, "AsyncClient", forbidden)
+    monkeypatch.setattr(httpx.AsyncClient, "send", forbidden)
     monkeypatch.setattr(httpx, "Client", forbidden)
 
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -570,6 +570,7 @@ async def test_doctor_and_status_are_independent_of_gateway_socket_state(
 
         status_stdout, status_stderr = StringIO(), StringIO()
         with monkeypatch.context() as status_guard:
+            status_guard.setattr(httpx, "AsyncClient", forbidden)
             if entry_type == "symlink":
                 status_guard.setattr(
                     asyncio.get_running_loop(), "create_unix_connection", forbidden
