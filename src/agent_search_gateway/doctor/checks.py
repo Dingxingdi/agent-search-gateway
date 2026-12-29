@@ -7,7 +7,7 @@ from pathlib import Path
 from ..config.connections import ResolvedCredential
 from ..config.declarations import AgentProviderConfig
 from ..config.loader import load_toml
-from ..config.resolve import resolve_config
+from ..config.resolve import collect_config
 from ..config.validation import can_display_env_name, diagnostic_text
 from ..errors import ConfigFailure
 from ..providers.native.registry import builtin_definitions
@@ -66,17 +66,19 @@ def _configuration_checks(config_file: Path, environ: Mapping[str, str]) -> _Doc
     except ConfigFailure as exc:
         prefix = "config parse failed: " if exc.reason == "toml_parse" else ""
         return _DoctorConfiguration((DoctorCheck(DoctorStatus.FAIL, prefix + exc.message),))
-    try:
-        providers = resolve_config(data, builtin_definitions(), environ).providers
-    except ConfigFailure as exc:
+    result = collect_config(data, builtin_definitions(), environ)
+    if result.config is None:
         return _DoctorConfiguration(
-            (DoctorCheck(DoctorStatus.FAIL, f"configuration invalid: {exc.message}"),)
+            tuple(
+                DoctorCheck(DoctorStatus.FAIL, f"configuration invalid: {issue.message}")
+                for issue in result.issues
+            )
         )
 
     checks = [DoctorCheck(DoctorStatus.OK, "configuration valid")]
     env_names: set[str] = set()
     open_websearch: tuple[ResolvedCredential, ...] = ()
-    for provider in providers:
+    for provider in result.config.providers:
         if not provider.active:
             continue
         label = f"providers.{diagnostic_text(provider.name)}"

@@ -1103,9 +1103,11 @@ async def test_status_does_not_load_configuration_or_runtime(
         environ = None
 
     monkeypatch.setattr(cli, "request_from_args", forbidden)
-    for module in (config, daemon, doctor):
+    for module in (config, daemon):
         monkeypatch.setattr(module, "load_toml", forbidden)
         monkeypatch.setattr(module, "resolve_config", forbidden)
+    monkeypatch.setattr(doctor, "load_toml", forbidden)
+    monkeypatch.setattr(doctor, "collect_config", forbidden)
     monkeypatch.setattr(httpx, "AsyncClient", forbidden)
     monkeypatch.setattr(httpx, "Client", forbidden)
     monkeypatch.setattr(Runtime, "build", forbidden)

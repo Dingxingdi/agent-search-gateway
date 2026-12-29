@@ -7,7 +7,8 @@ from pathlib import Path
 
 from ..credentials.retry import RetryPolicy
 from ..errors import ConfigFailure, ErrorCode
-from .validation import _config_error, _positive_float, _positive_int, _require_mapping
+from .diagnostics import Validation
+from .validation import _config_error, _numeric_table
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,39 +17,61 @@ class ResolvedInputLimits:
     agent_prompt_bytes: int = 98304
 
 
-def resolve_retry_policy(data: Mapping[str, object]) -> RetryPolicy:
-    retry_table = _require_mapping(data.get("retry", {}), "retry")
-    return RetryPolicy(
-        max_attempts=_positive_int(retry_table.get("max_attempts", 3), "retry.max_attempts"),
-        base_delay_seconds=_positive_float(
-            retry_table.get("base_delay_seconds", 0.25),
-            "retry.base_delay_seconds",
-        ),
-        max_delay_seconds=_positive_float(
-            retry_table.get("max_delay_seconds", 2.0),
-            "retry.max_delay_seconds",
-        ),
-        request_timeout_seconds=_positive_float(
-            retry_table.get("request_timeout_seconds", 30.0),
-            "retry.request_timeout_seconds",
-        ),
+def _retry_policy(raw: object, validation: Validation) -> RetryPolicy | None:
+    fields = _numeric_table(
+        raw,
+        "retry",
+        validation,
+        integers=("max_attempts",),
+        seconds=("base_delay_seconds", "max_delay_seconds", "request_timeout_seconds"),
     )
+    if fields is None:
+        return None
+    counts, seconds = fields
+    return RetryPolicy(
+        max_attempts=counts.get("max_attempts", 3),
+        base_delay_seconds=seconds.get("base_delay_seconds", 0.25),
+        max_delay_seconds=seconds.get("max_delay_seconds", 2.0),
+        request_timeout_seconds=seconds.get("request_timeout_seconds", 30.0),
+    )
+
+
+def _input_limits(raw: object, validation: Validation) -> ResolvedInputLimits | None:
+    fields = _numeric_table(
+        raw,
+        "input_limits",
+        validation,
+        integers=("llm_request_body_bytes", "agent_prompt_bytes"),
+    )
+    if fields is None:
+        return None
+    counts, _ = fields
+    return ResolvedInputLimits(**counts)
+
+
+def validate_globals(
+    data: Mapping[str, object], validation: Validation
+) -> tuple[RetryPolicy | None, ResolvedInputLimits | None]:
+    # Only omitted tables may take defaults. Keep the declared tables in TOML order.
+    names = dict.fromkeys((*data, "retry", "input_limits"))
+    for name in names:
+        if name == "retry":
+            retry = _retry_policy(data.get(name, {}), validation)
+        elif name == "input_limits":
+            limits = _input_limits(data.get(name, {}), validation)
+    return retry, limits
+
+
+def resolve_retry_policy(data: Mapping[str, object]) -> RetryPolicy:
+    policy = _retry_policy(data.get("retry", {}), Validation("first"))
+    assert policy is not None
+    return policy
 
 
 def resolve_input_limits(data: Mapping[str, object]) -> ResolvedInputLimits:
-    table = _require_mapping(data.get("input_limits", {}), "input_limits")
-    if set(table) - {"llm_request_body_bytes", "agent_prompt_bytes"}:
-        raise _config_error(
-            "input_limits only accepts llm_request_body_bytes and agent_prompt_bytes"
-        )
-    return ResolvedInputLimits(
-        llm_request_body_bytes=_positive_int(
-            table.get("llm_request_body_bytes", 131072), "input_limits.llm_request_body_bytes"
-        ),
-        agent_prompt_bytes=_positive_int(
-            table.get("agent_prompt_bytes", 98304), "input_limits.agent_prompt_bytes"
-        ),
-    )
+    limits = _input_limits(data.get("input_limits", {}), Validation("first"))
+    assert limits is not None
+    return limits
 
 
 def load_toml(path: Path) -> dict[str, object]:

@@ -215,9 +215,10 @@ def _provider_tables(
     data: Mapping[str, object],
     catalog: Mapping[str, ProviderDefinition],
 ) -> Iterator[tuple[str, Mapping[str, object], ProviderKind]]:
-    check_roots(data)
     providers = _require_mapping(data.get("providers", {}), "providers")
     for index, (name, raw) in enumerate(providers.items()):
+        if name == "default_max_concurrency" and not isinstance(raw, dict):
+            continue  # Already diagnosed during root migration.
         if (
             name not in catalog
             and name != ANTIGRAVITY
@@ -253,7 +254,14 @@ class _InstanceRow:
 def parse_declarations(
     data: Mapping[str, object], catalog: Mapping[str, ProviderDefinition]
 ) -> tuple[ProviderDeclaration, ...]:
-    """Validate every explicit declaration before checking activation requirements."""
+    check_roots(data)
+    return validate_declarations(data, catalog)
+
+
+def validate_declarations(
+    data: Mapping[str, object], catalog: Mapping[str, ProviderDefinition]
+) -> tuple[ProviderDeclaration, ...]:
+    """Validate every explicit declaration after the shared root checks."""
     providers: list[ProviderDeclaration] = []
     tables = tuple(_provider_tables(data, catalog))
     for name, table, kind in tables:

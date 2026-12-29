@@ -5,6 +5,8 @@ from collections.abc import Mapping
 
 from ..credentials.rate_limit import ResolvedRatePolicy, ResolvedRateWindow
 from ..errors import ConfigFailure, ErrorCode
+from .diagnostics import Validation
+from .diagnostics import diagnostic_text as diagnostic_text
 
 WEB_ENDPOINT_KEYS = frozenset({"api_url", "search_api_url", "fetch_api_url"})
 _NATIVE_INSTANCE_FIELDS = {"name", "interface", "enabled", "endpoint", "extra_body"}
@@ -47,11 +49,6 @@ _DIAGNOSTIC_FIELDS = (
         "sort_order",
     }
 )
-
-
-def diagnostic_text(text: str) -> str:
-    """Keep printable names intact and escape controls only at the display boundary."""
-    return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in text)
 
 
 def can_display_env_name(name: str) -> bool:
@@ -112,6 +109,38 @@ def _positive_float(value: object, label: str) -> float:
         except OverflowError:
             pass
     raise _config_error(f"{label} must be a positive number")
+
+
+def _numeric_table(
+    raw: object,
+    path: str,
+    validation: Validation,
+    *,
+    integers: tuple[str, ...],
+    seconds: tuple[str, ...] = (),
+) -> tuple[dict[str, int], dict[str, float]] | None:
+    """Validate explicit fields in source order, leaving defaults to the caller."""
+    table = validation.check(path, "table", _require_mapping, raw, path)
+    if table is None:
+        return None
+    counts: dict[str, int] = {}
+    durations: dict[str, float] = {}
+    for index, (key, value) in enumerate(table.items()):
+        if key in integers:
+            label = f"{path}.{key}"
+            count = validation.check(label, "positive_int", _positive_int, value, label)
+            if count is not None:
+                counts[key] = count
+        elif key in seconds:
+            label = f"{path}.{key}"
+            duration = validation.check(label, "positive_float", _positive_float, value, label)
+            if duration is not None:
+                durations[key] = duration
+        else:
+            validation.unknown(path, index, (*integers, *seconds))
+    if len(counts) + len(durations) != len(table):
+        return None
+    return counts, durations
 
 
 def _resolve_credential_limits(

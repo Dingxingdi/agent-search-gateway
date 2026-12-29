@@ -3,6 +3,7 @@
 from collections.abc import Iterator, Mapping
 
 from ..contracts.instances import ProviderDefinition
+from .diagnostics import ConfigIssue, Validation
 from .validation import (
     _CONNECTION_FIELDS,
     _CREDENTIAL_FIELDS,
@@ -12,6 +13,7 @@ from .validation import (
     _reject_removed_default_limit,
 )
 
+_ALLOWED_ROOTS = {"providers", "input_limits", "fetch", "fetch_llm", "retry"}
 _ROOTS = {
     "web_providers": '[[providers.<name>.instances]], interface = "web" plus fetch.order',
     "academic_providers": '[[providers.<name>.instances]] with interface = "academic"',
@@ -46,19 +48,28 @@ def check_processing_fields(value: object, path: str, *, entry: bool = False) ->
                 )
 
 
-def check_roots(data: Mapping[str, object]) -> None:
-    errors = [
-        f"{key} was removed. Migrate to {target}." for key, target in _ROOTS.items() if key in data
-    ]
+def check_roots(data: Mapping[str, object], validation: Validation | None = None) -> None:
+    if validation is None:
+        validation = Validation("first")
+    # Keep the combined migration guide so even first-error callers see all replacements.
+    errors = [f"{key} was removed. Migrate to {_ROOTS[key]}." for key in data if key in _ROOTS]
     if errors:
-        raise _config_error(" ".join(errors))
+        validation.add(ConfigIssue("root", "removed_roots", " ".join(errors)))
     providers = data.get("providers")
     if isinstance(providers, dict) and not isinstance(
         providers.get("default_max_concurrency", {}), dict
     ):
-        raise _config_error(
-            "providers.default_max_concurrency was removed. Configure credentials individually."
+        validation.add(
+            ConfigIssue(
+                "providers.default_max_concurrency",
+                "removed",
+                "providers.default_max_concurrency was removed.",
+                hint="Configure credentials individually.",
+            )
         )
+    for index, key in enumerate(data):
+        if key not in _ALLOWED_ROOTS and key not in _ROOTS:
+            validation.unknown("root", index, _ALLOWED_ROOTS)
 
 
 def _check_credential_field(key: str, path: str, label: str) -> None:

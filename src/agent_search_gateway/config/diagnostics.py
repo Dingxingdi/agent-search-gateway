@@ -1,0 +1,67 @@
+"""Safe configuration diagnostics shared by startup and doctor."""
+
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from typing import Literal, ParamSpec, TypeVar
+
+from ..errors import ConfigFailure, ErrorCode
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+def diagnostic_text(text: str) -> str:
+    """Keep printable names intact and escape controls only at the display boundary."""
+    return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in text)
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigIssue:
+    """A display-safe diagnosis. Never store arbitrary keys, values or exceptions."""
+
+    path: str
+    rule: str
+    reason: str
+    related: str | None = None
+    hint: str | None = None
+
+    @property
+    def message(self) -> str:
+        parts = [self.reason]
+        if self.related:
+            parts.append(f"(see {self.related})")
+        if self.hint:
+            parts.append(self.hint)
+        return diagnostic_text(" ".join(parts))
+
+
+class Validation:
+    """One ordered traversal. Unknown keys are identified only by source ordinal."""
+
+    def __init__(self, mode: Literal["first", "collect"]) -> None:
+        self.mode = mode
+        self._issues: dict[tuple[str, str, int | None], ConfigIssue] = {}
+
+    @property
+    def issues(self) -> tuple[ConfigIssue, ...]:
+        return tuple(self._issues.values())
+
+    def add(self, issue: ConfigIssue, *, position: int | None = None) -> None:
+        if self.mode == "first":
+            raise ConfigFailure(ErrorCode.CONFIG_ERROR, issue.message)
+        self._issues.setdefault((issue.path, issue.rule, position), issue)
+
+    def unknown(self, path: str, position: int, allowed: Iterable[str]) -> None:
+        reason = f"{path} only accepts {', '.join(sorted(allowed))}"
+        self.add(ConfigIssue(path, "unknown_key", reason), position=position)
+
+    def check(
+        self, path: str, rule: str, check: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs
+    ) -> _T | None:
+        """Adapt a first-error leaf. Only its safe configuration errors are expected."""
+        try:
+            return check(*args, **kwargs)
+        except ConfigFailure as exc:
+            issue = ConfigIssue(path, rule, exc.message)
+        self.add(issue)
+        return None

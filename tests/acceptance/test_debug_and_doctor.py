@@ -720,9 +720,11 @@ async def test_status_is_independent_of_invalid_configuration(
 
         status_stdout, status_stderr = StringIO(), StringIO()
         with monkeypatch.context() as status_guard:
-            for module in (config, daemon, doctor):
+            for module in (config, daemon):
                 status_guard.setattr(module, "load_toml", forbidden)
                 status_guard.setattr(module, "resolve_config", forbidden)
+            status_guard.setattr(doctor, "load_toml", forbidden)
+            status_guard.setattr(doctor, "collect_config", forbidden)
             status_guard.setattr(os, "environ", UnreadableEnvironment())
             status_guard.setattr(SecretValue, "reveal", forbidden)
             status_guard.setattr(httpx, "AsyncClient", forbidden)

@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from agent_search_gateway.config.loader import load_toml
-from agent_search_gateway.config.resolve import resolve_config
+from agent_search_gateway.config.resolve import collect_config, resolve_config
 from agent_search_gateway.daemon.server import ForegroundDaemon
 from agent_search_gateway.doctor import DoctorCheck, DoctorStatus, render_doctor
 from agent_search_gateway.doctor import checks as doctor
@@ -417,15 +417,18 @@ async def test_doctor_resolves_config_once_and_passes_enabled_target(
             "[[providers.open_websearch.credentials]]\n"
             'api_url = "http://example.test"\n'
         )
-    resolve = Mock(wraps=resolve_config)
-    monkeypatch.setattr(doctor, "resolve_config", resolve)
+    collect = Mock(wraps=collect_config)
+    monkeypatch.setattr(doctor, "collect_config", collect)
+    load = Mock(wraps=load_toml)
+    monkeypatch.setattr(doctor, "load_toml", load)
     healthy = DoctorCheck(DoctorStatus.OK, "open-webSearch daemon healthy")
     probe = AsyncMock(return_value=healthy)
     monkeypatch.setattr(doctor, "_probe_open_websearch_health", probe)
 
     report = await run_doctor(paths, environ={environment_name(): "present"})
 
-    resolve.assert_called_once()
+    load.assert_called_once_with(paths.config_file)
+    collect.assert_called_once()
     probe.assert_awaited_once_with("http://example.test")
     assert report.checks[0] == DoctorCheck(DoctorStatus.OK, "configuration valid")
     assert (
@@ -675,12 +678,12 @@ async def test_doctor_validates_second_credential_of_every_fetch_only_reference(
     else:
         members[1]["max_concurrency"] = 0
     monkeypatch.setattr(doctor, "load_toml", lambda path: data)
-    resolve = Mock(wraps=resolve_config)
-    monkeypatch.setattr(doctor, "resolve_config", resolve)
+    collect = Mock(wraps=collect_config)
+    monkeypatch.setattr(doctor, "collect_config", collect)
 
     report = await run_doctor(paths, environ={environment_name(): "synthetic-value"})
 
-    resolve.assert_called_once()
+    collect.assert_called_once()
     assert report.exit_code == 1
     assert report.checks[0].status is DoctorStatus.FAIL
     assert "providers.fetch_only.credentials[1]" in report.checks[0].message
